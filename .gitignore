@@ -1,0 +1,16 @@
+.build/
+DerivedData/
+*.app
+*.dmg
+*.zip
+*.log
+*.flac
+*.wav
+.DS_Store
+.signing-identity
+.env
+.env.*
+*.p12
+*.p8
+*.mobileprovision
+*.keychain*

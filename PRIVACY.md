@@ -1,0 +1,8 @@
+# SoundShelf privacy and network connections
+
+- **Your music server.** SoundShelf sends OpenSubsonic requests for authentication, browsing and artwork, playback, and changes you request such as saves, favorites, and ratings. Authentication uses a salted token and username. HTTPS protects that exchange from network observers. An explicitly enabled private-network HTTP connection sends it without transport encryption.
+- **Your local network.** DLNA discovery uses multicast. Known receiver addresses and identifiers are saved locally for faster reconnection. A selected receiver receives playback metadata and a temporary URL for the audio relay. The relay limits incoming connections to that receiver’s network address and serves only the requested stream. The receiver can fetch audio without receiving the music server’s authenticated URL. Denon standby wake uses local receiver controls.
+- **Release information and artwork.** The New Releases view queries MusicBrainz using artist names or MusicBrainz identifiers. Artwork requests can go to Cover Art Archive and Internet Archive. MusicBrainz identifiers are included in these requests.
+- **Lyrics.** Looking up lyrics sends the song and artist names to LRCLIB. A lookup can also include album and duration when available.
+- **Local storage.** Remembered server credentials are stored in macOS Keychain. Preferences, remembered receivers, listening history and caches stay on the Mac. Development builds use their own preferences and Keychain namespace.
+- **Diagnostics.** The app writes local system logs for playback and connection failures. It has no analytics or crash reporting service. Before sharing diagnostics, check for private track details, addresses, and credentials.

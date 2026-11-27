@@ -1,0 +1,186 @@
+import Darwin
+import Foundation
+
+struct CheckFailure: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
+func require(_ condition: Bool, _ message: String) throws {
+    if !condition { throw CheckFailure(message) }
+}
+
+@main struct Checks {
+    @MainActor static func main() async {
+        do {
+            let origin = URL(string: CommandLine.arguments[1])!
+            try connectionChecks()
+            try await relayChecks()
+            try await recoveryChecks(origin)
+            try await replacementCheck(origin)
+            try await handoffCheck(origin)
+            print("All SoundShelf checks passed.")
+        } catch {
+            print("FAIL:", error.localizedDescription)
+            exit(1)
+        }
+    }
+
+    static func connectionChecks() throws {
+        func connect(_ address: String, allowHTTP: Bool = false) -> Server? {
+            try? Server(address: address, username: "tester", password: "fixture-password", allowLocalHTTP: allowHTTP)
+        }
+        try require(connect("music.example.com:8443")?.root.absoluteString == "https://music.example.com:8443",
+                    "Bare addresses must default to HTTPS.")
+        try require(connect("http://192.168.1.10:4533") == nil, "HTTP must require opt-in.")
+        try require(connect("http://192.168.1.10:4533", allowHTTP: true) != nil,
+                    "An opted-in private IPv4 server must work.")
+        try require(connect("http://public.example.com", allowHTTP: true) == nil, "Plaintext DNS hosts must be rejected.")
+        try require(connect("http://203.0.113.20", allowHTTP: true) == nil, "Plaintext public IPs must be rejected.")
+        try require(connect("https://user:password@music.example.com") == nil, "URL credentials must be rejected.")
+        let url = connect("https://music.example.com")?.url("ping")
+        try require(url?.absoluteString.contains("fixture-password") == false, "The password must not appear in the URL.")
+        print("Connection policy passed.")
+    }
+
+    static func relayChecks() async throws {
+        let file = URL(fileURLWithPath: CommandLine.arguments[2])
+        let relay = try await DLNARelay.prepare(resource: DLNAResource(source: file, contentType: "audio/flac", suffix: "flac"),
+                                               peer: "127.0.0.1")
+        defer { relay.stop() }
+        let url = try await relay.start()
+        var stalled: [Int32] = []
+        defer { for fd in stalled { close(fd) } }
+        var peer = sockaddr_in()
+        peer.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        peer.sin_family = sa_family_t(AF_INET)
+        peer.sin_port = UInt16(url.port!).bigEndian
+        _ = inet_pton(AF_INET, "127.0.0.1", &peer.sin_addr)
+        for _ in 0..<12 {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            try require(fd >= 0, "Fixture socket could not open.")
+            stalled.append(fd)
+            let connected = withUnsafePointer(to: &peer) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            try require(connected == 0, "Fixture client could not reach the local relay.")
+            let incoming = Array("GET ".utf8)
+            _ = incoming.withUnsafeBytes { send(fd, $0.baseAddress, $0.count, 0) }
+        }
+        for fd in stalled {
+            var connection = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&connection, 1, 8_000)
+            var byte: UInt8 = 0
+            try require(ready == 1 && recv(fd, &byte, 1, 0) <= 0,
+                        "Each incomplete header should be closed by the relay deadline.")
+        }
+        var request = URLRequest(url: url)
+        request.setValue("bytes=0-15", forHTTPHeaderField: "Range")
+        let (body, reply) = try await URLSession.shared.data(for: request)
+        try require((reply as? HTTPURLResponse)?.statusCode == 206 && body.count == 16,
+                    "A valid range must still work after the stalled connection is closed.")
+        print("Relay deadline and byte range passed.")
+    }
+
+    static func renderer(_ origin: URL, route: String) async throws -> DLNARenderer {
+        let endpoint = origin.appendingPathComponent(route).appendingPathComponent("description")
+        guard let device = await DLNARenderer.reconnect(endpoint, expectedID: "A001AD00-ABCD-4000-8000-D00100000001")
+        else { throw CheckFailure("Could not connect to fixture renderer.") }
+        return device
+    }
+
+    struct Counts: Decodable {
+        let loads: Int
+        let plays: Int
+        let stops: Int
+        let playedOld: Bool
+    }
+
+    static func counts(_ origin: URL, route: String) async throws -> Counts {
+        let (body, _) = try await URLSession.shared.data(from: origin.appendingPathComponent(route).appendingPathComponent("counts"))
+        return try JSONDecoder().decode(Counts.self, from: body)
+    }
+
+    @MainActor static func recoveryChecks(_ origin: URL) async throws {
+        let file = URL(fileURLWithPath: CommandLine.arguments[2])
+        let resource = DLNAResource(source: file, contentType: "audio/flac", suffix: "flac")
+        for (route, loads, plays) in [("missing-uri", 2, 1), ("missing-play", 1, 2), ("lost-reply", 1, 1)] {
+            let device = try await renderer(origin, route: route)
+            let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1")
+            defer { relay.stop() }
+            let stream = try await relay.start()
+            let sample = try await device.startAfterDenonWake(stream, mime: resource.mime, title: "Fixture", artist: nil,
+                relay: relay, wokeAt: ContinuousClock.now.advanced(by: .seconds(-15)), didSubmit: {})
+            let count = try await counts(origin, route: route)
+            try require(sample.belongs(to: stream) && (sample.position ?? 0) > 0,
+                        "Recovery must verify advancing position for the chosen stream.")
+            try require(count.loads == loads && count.plays == plays && !count.playedOld,
+                        "Unexpected commands or the wrong stream played in \(route).")
+            print("Receiver recovery passed:", route)
+        }
+    }
+
+    @MainActor static func replacementCheck(_ origin: URL) async throws {
+        for route in ["replace", "pause", "switch-output"] {
+            let device = try await renderer(origin, route: route)
+            let session = DLNAPlaybackSession()
+            let file = URL(fileURLWithPath: CommandLine.arguments[2])
+            let resource = DLNAResource(source: file, contentType: "audio/flac", suffix: "flac")
+            var abandonedCompleted = false
+            let first = Track(id: "first", title: "First")
+            let second = Track(id: "second", title: "Second")
+            session.start(first, resource: resource, on: device, at: 0) { _ in abandonedCompleted = true }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while try await counts(origin, route: route).plays == 0 {
+                try require(ContinuousClock.now < deadline, "The first Play did not reach the test receiver.")
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            try require(session.cancelStart(), "The pending playback should be cancellable.")
+            await session.whenIdle()
+            if route == "replace" {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    session.start(second, resource: resource, on: device, at: 0) { result in
+                        continuation.resume(with: result.map { _ in () })
+                    }
+                }
+            }
+            let state = try await counts(origin, route: route)
+            try require(!abandonedCompleted && state.stops == 1 && state.plays == (route == "replace" ? 2 : 1),
+                        "Cancelled playback must stop once and never complete or retry.")
+            session.stopTransport()
+            print("Pending playback cancellation passed:", route)
+        }
+    }
+
+    @MainActor static func handoffCheck(_ origin: URL) async throws {
+        let device = try await renderer(origin, route: "handoff")
+        let session = DLNAPlaybackSession()
+        let file = URL(fileURLWithPath: CommandLine.arguments[2])
+        let resource = DLNAResource(source: file, contentType: "audio/flac", suffix: "flac")
+        let first = Track(id: "first", title: "First")
+        let second = Track(id: "second", title: "Second")
+        defer { session.stopTransport(); session.clearUpcoming() }
+        let started = try await withCheckedThrowingContinuation { continuation in
+            session.start(first, resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
+        }
+        session.prepareUpcoming(second, resource: resource, device: device)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !session.hasQueueUpdate {
+            try require(ContinuousClock.now < deadline, "The next relay did not become ready.")
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        await session.updateQueue(on: device)
+        guard let armed = session.armed, let stream = armed.stream else { throw CheckFailure("The receiver did not arm the next relay.") }
+        try require(stream != started.stream, "Queued audio must have its own URL.")
+        _ = try await URLSession.shared.data(from: origin.appendingPathComponent("handoff").appendingPathComponent("advance"))
+        let sample = try await device.playbackSample()
+        try require(sample.belongs(to: stream) && sample.state == "PLAYING" && session.adopt(armed),
+                    "The session must adopt the receiver’s native transition.")
+        let count = try await counts(origin, route: "handoff")
+        try require(count.plays == 1 && count.stops == 0, "A native handoff must leave playback uninterrupted.")
+        print("Native receiver handoff passed.")
+    }
+
+}

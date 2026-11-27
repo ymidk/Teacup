@@ -1,0 +1,1248 @@
+import Darwin
+import Foundation
+import Network
+import OSLog
+import UniformTypeIdentifiers
+
+let playbackLog = Logger(subsystem: "local.soundshelf.player", category: "DLNA")
+
+private struct DLNAReplyTrace {
+    let action: String
+    let body: Data
+    let byteCount: Int
+    let status: Int?
+    let mime: String?
+    let parsed: Bool
+    let values: [String: String]
+
+    func summary(expected stream: URL) -> String {
+        let reply = DLNAReplyXML(expected: stream)
+        let reader = XMLParser(data: body)
+        reader.shouldResolveExternalEntities = false
+        reader.delegate = reply
+        let complete = reader.parse()
+        let failure = complete ? "" : " XML read stopped at \(reader.lineNumber):\(reader.columnNumber)"
+        let fields = ["CurrentTransportState", "CurrentTransportStatus", "TrackURI", "RelTime", "TrackDuration", "errorCode"]
+            .map { "\($0)=\(DLNAReplyXML.safeValue(values[$0], field: $0, expected: stream))" }
+            .joined(separator: " ")
+        return "\(action) HTTP \(status.map(String.init) ?? "?") \(mime ?? "?") \(byteCount)B; app parser \(parsed ? "accepted" : "rejected") \(fields); wire \(reply.output)\(failure)"
+    }
+}
+
+// Read the wire XML separately so a bug in the playback parser cannot erase the evidence.
+private final class DLNAReplyXML: NSObject, XMLParserDelegate {
+    private static let fields: Set<String> = [
+        "CurrentTransportState", "CurrentTransportStatus", "CurrentSpeed", "Track", "TrackURI",
+        "RelTime", "AbsTime", "TrackDuration", "RelCount", "AbsCount", "errorCode"
+    ]
+    private let expected: URL
+    private var entries: [(tag: String, field: String, text: String)] = []
+    private(set) var output = ""
+
+    init(expected: URL) { self.expected = expected }
+
+    static func safeValue(_ value: String?, field: String, expected: URL) -> String {
+        guard let value else { return "[absent]" }
+        let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return "[empty]" }
+        if field == "TrackURI" {
+            if clean == "NOT_IMPLEMENTED" { return clean }
+            return clean == expected.absoluteString ? "[expected stream URL]" : "[different URL]"
+        }
+        if clean == "NOT_IMPLEMENTED" { return clean }
+        if field == "CurrentTransportState" || field == "CurrentTransportStatus" {
+            return ["STOPPED", "PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK", "PAUSED_RECORDING",
+                    "RECORDING", "NO_MEDIA_PRESENT", "OK", "ERROR_OCCURRED"].contains(clean) ? clean : "[unrecognized]"
+        }
+        return clean.count <= 32 && clean.utf8.allSatisfy { (48...57).contains($0) || [43, 45, 46, 58].contains($0) }
+            ? clean : "[unrecognized]"
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        let tag = String(elementName.prefix(80))
+        let field = String(tag.split(separator: ":").last ?? "")
+        entries.append((tag, field, ""))
+        if output.count < 1400 { output += "<\(tag)>" }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        guard let index = entries.indices.last, Self.fields.contains(entries[index].field) else { return }
+        if entries[index].text.count < 2048 { entries[index].text += String(string.prefix(2048)) }
+    }
+
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        if let value = String(data: CDATABlock.prefix(2048), encoding: .utf8) {
+            self.parser(parser, foundCharacters: value)
+        }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        guard let entry = entries.popLast(), output.count < 1400 else { return }
+        if Self.fields.contains(entry.field) {
+            output += Self.safeValue(entry.text, field: entry.field, expected: expected)
+        } else if ["TrackMetaData", "CurrentURIMetaData", "NextURIMetaData"].contains(entry.field) {
+            output += "[redacted]"
+        }
+        output += "</\(entry.tag)>"
+    }
+}
+
+struct DLNAError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+struct DLNAPlaybackSample {
+    let state: String?
+    let trackURI: String?
+    let position: Double?
+    let duration: Double?
+
+    func belongs(to stream: URL) -> Bool {
+        trackURI == stream.absoluteString
+    }
+
+    var hasEmptyTransport: Bool {
+        state == nil && trackURI == nil && position == nil && duration == nil
+    }
+
+    func allowsStartRetry(for stream: URL) -> Bool {
+        hasEmptyTransport || state == "STOPPED" || state == "NO_MEDIA_PRESENT" ||
+            (belongs(to: stream) && state != "PAUSED_PLAYBACK")
+    }
+
+    enum StartRecovery {
+        case play, loadAndPlay
+    }
+
+    func startRecovery(for stream: URL) -> StartRecovery? {
+        guard state == "STOPPED" || state == "NO_MEDIA_PRESENT" else { return nil }
+        return belongs(to: stream) ? .play : .loadAndPlay
+    }
+
+    func confirmsStart(of stream: URL, at requestedTime: Double, elapsed: Duration, audioSent: Bool = false) -> Bool {
+        guard state == "PLAYING", belongs(to: stream), let position else { return false }
+        let elapsedSeconds = Double(elapsed.components.seconds)
+        let needsPositionAdvance = (requestedTime > 0 || !audioSent) && (duration ?? 3) > requestedTime + 2
+        let lowerBound = floor(requestedTime) + (needsPositionAdvance ? 1 : 0)
+        return position >= lowerBound && position <= requestedTime + elapsedSeconds + 2
+    }
+
+    func stoppedPosition(lastKnown: Double, elapsed: Duration) -> Double {
+        let upperBound = lastKnown + Double(elapsed.components.seconds) + 3
+        guard let position, position <= upperBound else { return lastKnown }
+        return max(lastKnown, position)
+    }
+}
+
+struct DLNAStartTimeout: LocalizedError {
+    let receiver: String
+    var sample: DLNAPlaybackSample? = nil
+    var stream: URL? = nil
+    var errorDescription: String? { "\(receiver) didn’t start this track. Press Play to try again." }
+}
+
+struct DLNARenderer: Identifiable, Equatable, Sendable {
+    let name: String
+    let address: String
+    let control: URL
+    let service: String
+    let descriptionURL: URL
+    private let udn: UUID?
+    private let audioControl: Control?
+    var id: URL { control }
+    var rememberedID: String { udn?.uuidString ?? control.absoluteString }
+    var supportsVolume: Bool { audioControl != nil }
+
+    private struct Control: Equatable, Sendable {
+        let endpoint: URL
+        let service: String
+        let schema: URL
+    }
+
+    private static let http = URLSession(
+        configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil
+    )
+
+    static func discover(onFound: @escaping @Sendable (Self) async -> Void = { _ in }) async throws -> [Self] {
+        let (responses, continuation) = AsyncThrowingStream.makeStream(of: (url: URL, peer: String).self)
+        let scan = Task.detached {
+            do {
+                try search { continuation.yield($0) }
+                continuation.finish()
+            } catch { continuation.finish(throwing: error) }
+        }
+        continuation.onTermination = { _ in scan.cancel() }
+        defer { scan.cancel() }
+        return try await withThrowingTaskGroup(of: Self?.self, returning: [Self].self) { group in
+            for try await device in responses {
+                group.addTask {
+                    let found = await describe(device.url, peer: device.peer)
+                    if let found { await onFound(found) }
+                    return found
+                }
+            }
+            var found: [Self] = []
+            for try await result in group {
+                if let result, !found.contains(where: { $0.id == result.id }) { found.append(result) }
+            }
+            return found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+    }
+
+    private static func search(yield: ((url: URL, peer: String)) -> Void) throws {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { throw DLNAError(message: "Couldn’t open local network discovery.") }
+        defer { close(fd) }
+        var ttl: UInt8 = 2
+        _ = setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, socklen_t(MemoryLayout.size(ofValue: ttl)))
+        var target = ipv4("239.255.255.250", port: 1900)
+        let request = [
+            "M-SEARCH * HTTP/1.1", "HOST: 239.255.255.250:1900", "MAN: \"ssdp:discover\"",
+            "MX: 2", "ST: urn:schemas-upnp-org:device:MediaRenderer:1", "", ""
+        ].joined(separator: "\r\n")
+        let sent = Data(request.utf8).withUnsafeBytes { bytes in
+            withUnsafePointer(to: &target) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+                    sendto(fd, bytes.baseAddress, bytes.count, 0, address, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        guard sent > 0 else {
+            let failure = errno
+            if [EPERM, EACCES, EHOSTUNREACH, ENETUNREACH].contains(failure) {
+                throw DLNAError(message: "DLNA discovery is blocked. Check your network connection and allow SoundShelf in System Settings → Privacy & Security → Local Network.")
+            }
+            let detail = String(cString: strerror(failure))
+            throw DLNAError(message: "Couldn’t send DLNA discovery: \(detail).")
+        }
+
+        var results = Set<URL>()
+        let deadline = DispatchTime.now().uptimeNanoseconds + 3_000_000_000
+        while !Task.isCancelled, DispatchTime.now().uptimeNanoseconds < deadline, results.count < 24 {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { break }
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&descriptor, 1, min(250, Int32((deadline - now) / 1_000_000 + 1)))
+            if ready < 0 && errno != EINTR { break }
+            guard ready > 0, descriptor.revents & Int16(POLLIN) != 0 else { continue }
+            var peer = sockaddr_in()
+            var peerLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            let received = withUnsafeMutablePointer(to: &peer) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+                    buffer.withUnsafeMutableBytes {
+                        recvfrom(fd, $0.baseAddress, $0.count, 0, address, &peerLength)
+                    }
+                }
+            }
+            guard received > 0, let sender = dotted(peer.sin_addr), isLocalAddress(peer.sin_addr),
+                  let reply = String(bytes: buffer.prefix(received), encoding: .utf8),
+                  reply.hasPrefix("HTTP/1.1 200") else { continue }
+            let location = reply.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("location:") }
+            guard let value = location?.dropFirst("location:".count).trimmingCharacters(in: .whitespaces),
+                  let url = URL(string: value), safeEndpoint(url, peer: sender) else { continue }
+            if results.insert(url).inserted { yield((url, sender)) }
+        }
+    }
+
+    private static func safeEndpoint(_ url: URL, peer: String) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return false }
+        return parts.host == peer && (parts.scheme == "http" || parts.scheme == "https")
+            && parts.user == nil && parts.password == nil && parts.fragment == nil
+    }
+
+    static func reconnect(_ url: URL, expectedID: String) async -> Self? {
+        var ip = in_addr()
+        guard let host = url.host, inet_pton(AF_INET, host, &ip) == 1, isLocalAddress(ip),
+              safeEndpoint(url, peer: host),
+              let device = await describe(url, peer: host, timeout: 1),
+              device.rememberedID == expectedID else { return nil }
+        return device
+    }
+
+    private static func describe(_ url: URL, peer: String, timeout: TimeInterval = 3) async -> Self? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = timeout
+        guard let (body, response) = try? await http.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200, body.count <= 256_000 else { return nil }
+        let description = UPnPDescription()
+        guard description.parse(body) else { return nil }
+        let base = description.values["URLBase"].flatMap { URL(string: $0) }
+        let deviceRoot = base.flatMap { safeEndpoint($0, peer: peer) ? $0 : nil } ?? url
+        guard let item = description.services.first(where: { $0.type.hasPrefix("urn:schemas-upnp-org:service:AVTransport:") }),
+              let control = URL(string: item.path, relativeTo: deviceRoot)?.absoluteURL,
+              safeEndpoint(control, peer: peer) else { return nil }
+        let name = description.name.isEmpty ? peer : String(description.name.prefix(100))
+        let audioControl = description.services.first { $0.type.hasPrefix("urn:schemas-upnp-org:service:RenderingControl:") }
+            .flatMap { item -> Control? in
+                guard let endpoint = URL(string: item.path, relativeTo: deviceRoot)?.absoluteURL,
+                      let schemaPath = item.schema,
+                      let schema = URL(string: schemaPath, relativeTo: deviceRoot)?.absoluteURL,
+                      safeEndpoint(endpoint, peer: peer), safeEndpoint(schema, peer: peer) else { return nil }
+                return Control(endpoint: endpoint, service: item.type, schema: schema)
+            }
+        return Self(name: name, address: peer, control: control, service: item.type,
+                    descriptionURL: url, udn: description.udn, audioControl: audioControl)
+    }
+
+    func isSelectable() async -> Bool {
+        if let reply = try? await call("GetTransportInfo", timeout: 0.8),
+           let state = reply["CurrentTransportState"], !state.isEmpty {
+            return true
+        }
+        // A reachable Denon in standby can be selected and woken by the output picker.
+        guard supportsDenonWake, !Task.isCancelled else { return false }
+        return await DenonMainZone.command(.status, at: address) == "ZMOFF"
+    }
+
+    func call(_ action: String, _ fields: [(String, String)] = [], timeout: TimeInterval = 5) async throws -> [String: String] {
+        try await request(action, fields, endpoint: control, service: service, timeout: timeout)
+    }
+
+    func volumeRange() async throws -> DLNAVolumeRange {
+        guard let audioControl else { throw DLNAError(message: "\(name) does not report a volume control.") }
+        var request = URLRequest(url: audioControl.schema)
+        request.timeoutInterval = 4
+        let (data, response) = try await Self.http.data(for: request)
+        let schema = UPnPVolumeSchema()
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              data.count <= 256_000, schema.parse(data), let range = schema.range else {
+            throw DLNAError(message: "\(name) did not report a usable volume range.")
+        }
+        return range
+    }
+
+    func volume() async throws -> Int {
+        guard let audioControl else { throw DLNAError(message: "\(name) does not report a volume control.") }
+        let reply = try await request("GetVolume", [("Channel", "Master")],
+                                      endpoint: audioControl.endpoint, service: audioControl.service)
+        guard let raw = reply["CurrentVolume"], let value = Int(raw) else {
+            throw DLNAError(message: "\(name) did not report its current volume.")
+        }
+        return value
+    }
+
+    func setVolume(_ value: Int) async throws {
+        guard let audioControl else { throw DLNAError(message: "\(name) does not report a volume control.") }
+        _ = try await request("SetVolume", [("Channel", "Master"), ("DesiredVolume", String(value))],
+                              endpoint: audioControl.endpoint, service: audioControl.service)
+    }
+
+    private func request(_ action: String, _ fields: [(String, String)],
+                         endpoint: URL, service: String, timeout: TimeInterval = 5,
+                         recordReply: ((DLNAReplyTrace) -> Void)? = nil) async throws -> [String: String] {
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeout
+        request.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
+        request.setValue("\"\(service)#\(action)\"", forHTTPHeaderField: "SOAPACTION")
+        let tags = ([("InstanceID", "0")] + fields).map { "<\($0.0)>\(xml($0.1))</\($0.0)>" }.joined()
+        request.httpBody = Data("""
+        <?xml version="1.0" encoding="utf-8"?>
+        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+        <s:Body><u:\(action) xmlns:u="\(xml(service))">\(tags)</u:\(action)></s:Body></s:Envelope>
+        """.utf8)
+        let (body, response) = try await Self.http.data(for: request)
+        let parser = UPnPValues()
+        let parsed = body.count <= 256_000 && parser.parse(body)
+        let statusCode = (response as? HTTPURLResponse)?.statusCode
+        if let recordReply {
+            recordReply(DLNAReplyTrace(action: action, body: Data(body.prefix(16_384)), byteCount: body.count,
+                                       status: statusCode, mime: response.mimeType, parsed: parsed, values: parser.values))
+        }
+        guard parsed, let status = statusCode else {
+            throw DLNAError(message: "\(name) sent an unreadable DLNA response.")
+        }
+        if !(200..<300).contains(status) || parser.values["errorCode"] != nil {
+            let code = parser.values["errorCode"] ?? String(status)
+            throw DLNAError(message: "\(name) couldn’t complete \(action) (DLNA error \(code)).")
+        }
+        return parser.values
+    }
+
+    func playbackSample() async throws -> DLNAPlaybackSample {
+        try await playbackSample(recordReply: nil)
+    }
+
+    private func playbackSample(timeout: TimeInterval = 5, recordReply: ((DLNAReplyTrace) -> Void)?) async throws -> DLNAPlaybackSample {
+        let state = try await request("GetTransportInfo", [], endpoint: control, service: service,
+                                      timeout: timeout, recordReply: recordReply)["CurrentTransportState"]
+        let position = try await request("GetPositionInfo", [], endpoint: control, service: service,
+                                         timeout: timeout, recordReply: recordReply)
+        return DLNAPlaybackSample(state: state, trackURI: position["TrackURI"],
+                                  position: dlnaSeconds(position["RelTime"]), duration: dlnaSeconds(position["TrackDuration"]))
+    }
+
+    private func waitForPlayback(_ stream: URL, from requestedTime: Double,
+                                 relay: DLNARelay? = nil, window: Duration = .seconds(8),
+                                 retryEarly: Bool = false) async throws -> DLNAPlaybackSample {
+        let start = ContinuousClock.now
+        let deadline = start.advanced(by: window)
+        var observations: [String] = []
+        var firstReplies: [DLNAReplyTrace] = []
+        var lastReplies: [DLNAReplyTrace] = []
+        var lastSample: DLNAPlaybackSample?
+        while ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(200))
+            let elapsed = start.duration(to: .now)
+            var replies: [DLNAReplyTrace] = []
+            let sample = try? await playbackSample(timeout: 1.5) { replies.append($0) }
+            try Task.checkCancellation()
+            if let sample {
+                lastSample = sample
+                if sample.confirmsStart(of: stream, at: requestedTime, elapsed: start.duration(to: .now),
+                                        audioSent: relay?.audioTransferStarted == true) {
+                    if let relay {
+                        playbackLog.notice("Stream \(relay.traceID, privacy: .public) confirmed PLAYING at \(sample.position ?? 0, privacy: .public)s.")
+                    }
+                    return sample
+                }
+            }
+            if !replies.isEmpty {
+                if firstReplies.isEmpty { firstReplies = replies }
+                lastReplies = replies
+            }
+            let millis = elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000
+            if let sample {
+                let state = sample.state ?? "missing"
+                let uri = sample.belongs(to: stream) ? "matches" : (sample.trackURI?.isEmpty == false ? "different" : "missing")
+                let position = sample.position.map { String($0) } ?? "missing"
+                observations.append("\(millis)ms \(state) uri=\(uri) position=\(position)")
+            } else {
+                observations.append("\(millis)ms status read failed")
+            }
+            if retryEarly, let sample {
+                let grace = relay?.audioTransferStarted == true ? Duration.milliseconds(2200) : .seconds(1)
+                if start.duration(to: .now) >= grace,
+                   sample.hasEmptyTransport || sample.state == "NO_MEDIA_PRESENT" ||
+                   (sample.state == "STOPPED" && !sample.belongs(to: stream)) { break }
+            }
+        }
+        let trace = observations.joined(separator: " | ")
+        playbackLog.error("Start confirmation timed out at requested position \(requestedTime, privacy: .public). \(trace, privacy: .public)")
+        for (poll, replies) in [("first", firstReplies), ("last", lastReplies)] {
+            for reply in replies {
+                playbackLog.error("Startup SOAP \(poll, privacy: .public) poll: \(reply.summary(expected: stream), privacy: .public)")
+            }
+        }
+        throw DLNAStartTimeout(receiver: name, sample: lastSample, stream: stream)
+    }
+
+    private func play(_ url: URL, mime: String, title: String, artist: String?, relay: DLNARelay) async throws {
+        let description = metadata(url, mime: mime, title: title, artist: artist)
+        playbackLog.notice("Stream \(relay.traceID, privacy: .public) sending SetAVTransportURI.")
+        _ = try await call("SetAVTransportURI", [("CurrentURI", url.absoluteString), ("CurrentURIMetaData", description)], timeout: 2.5)
+        try Task.checkCancellation()
+        playbackLog.notice("Stream \(relay.traceID, privacy: .public) URI acknowledged; sending Play.")
+        _ = try await call("Play", [("Speed", "1")], timeout: 2.5)
+        playbackLog.notice("Stream \(relay.traceID, privacy: .public) Play acknowledged.")
+    }
+
+    var supportsDenonWake: Bool {
+        name.localizedCaseInsensitiveContains("Denon")
+    }
+
+    func wakeDenonIfInStandby() async -> ContinuousClock.Instant? {
+        guard supportsDenonWake,
+              await DenonMainZone.command(.status, at: address) == "ZMOFF",
+              !Task.isCancelled else { return nil }
+        let wake = ContinuousClock.now
+        _ = await DenonMainZone.command(.wake, at: address)
+        guard !Task.isCancelled else { return nil }
+        _ = await DenonMainZone.command(.network, at: address)
+        playbackLog.notice("Denon standby wake requested.")
+        return wake
+    }
+
+    @MainActor func startAfterDenonWake(
+        _ stream: URL, mime: String, title: String, artist: String?, relay: DLNARelay,
+        wokeAt: ContinuousClock.Instant, didSubmit: () -> Void
+    ) async throws -> DLNAPlaybackSample {
+        let metadata = metadata(stream, mime: mime, title: title, artist: artist)
+        func command(_ name: String, _ fields: [(String, String)]) async throws -> Bool {
+            try Task.checkCancellation()
+            do {
+                _ = try await call(name, fields, timeout: 2.5)
+                return true
+            } catch let error as URLError where [.timedOut, .networkConnectionLost].contains(error.code) {
+                playbackLog.notice("Denon \(name, privacy: .public) outcome unknown; checking actual transport.")
+                return false
+            }
+        }
+
+        let fields = [("CurrentURI", stream.absoluteString), ("CurrentURIMetaData", metadata)]
+        try await Task.sleep(until: wokeAt.advanced(by: .seconds(14)), clock: .continuous)
+        let submitted = ContinuousClock.now
+        didSubmit()
+        playbackLog.notice("Denon cold start submitting the selected stream.")
+        if try await command("SetAVTransportURI", fields) {
+            _ = try await command("Play", [("Speed", "1")])
+        }
+        let recoveryAt = max(submitted.advanced(by: .seconds(5)), wokeAt.advanced(by: .seconds(19)))
+        let deadline = submitted.advanced(by: .seconds(24))
+        var recovered = false
+        var lastSample: DLNAPlaybackSample?
+        while ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            if let sample = try? await playbackSample(timeout: 0.8, recordReply: nil) {
+                try Task.checkCancellation()
+                lastSample = sample
+                if sample.confirmsStart(of: stream, at: 0, elapsed: submitted.duration(to: .now)) {
+                    playbackLog.notice("Denon cold start confirmed with advancing position.")
+                    return sample
+                }
+                if !recovered, ContinuousClock.now >= recoveryAt, let recovery = sample.startRecovery(for: stream) {
+                    if recovery == .loadAndPlay {
+                        guard try await command("SetAVTransportURI", fields) else {
+                            try await Task.sleep(for: .milliseconds(300))
+                            continue
+                        }
+                    }
+                    _ = try await command("Play", [("Speed", "1")])
+                    recovered = true
+                }
+            }
+            try await Task.sleep(for: .milliseconds(300))
+        }
+        throw DLNAStartTimeout(receiver: name, sample: lastSample, stream: stream)
+    }
+
+    func startPlayback(_ url: URL, mime: String, title: String, artist: String?, resumeAt: Double,
+                       relay: DLNARelay) async throws
+        -> (sample: DLNAPlaybackSample, resumed: Bool, relay: DLNARelay, stream: URL) {
+        var activeRelay = relay
+        var stream = url
+        var succeeded = false
+        defer {
+            if activeRelay !== relay && !succeeded { activeRelay.stop() }
+        }
+
+        try await play(stream, mime: mime, title: title, artist: artist, relay: activeRelay)
+        let started: DLNAPlaybackSample
+        do {
+            started = try await waitForPlayback(stream, from: 0, relay: relay, window: .seconds(4), retryEarly: true)
+        } catch let failure as DLNAStartTimeout {
+            guard let sample = failure.sample, sample.allowsStartRetry(for: stream) else { throw failure }
+            try Task.checkCancellation()
+            playbackLog.notice("Retrying receiver startup with a fresh URL for the prepared audio.")
+            activeRelay = try relay.freshListener()
+            stream = try await activeRelay.start()
+            try await play(stream, mime: mime, title: title, artist: artist, relay: activeRelay)
+            started = try await waitForPlayback(stream, from: 0, relay: activeRelay, window: .seconds(6))
+        }
+        let (sample, resumed) = try await resumePlayback(stream, from: started, at: resumeAt)
+        succeeded = true
+        return (sample, resumed, activeRelay, stream)
+    }
+
+    func resumePlayback(_ stream: URL, from started: DLNAPlaybackSample, at time: Double)
+        async throws -> (DLNAPlaybackSample, Bool) {
+        guard time >= 1 else { return (started, true) }
+        try Task.checkCancellation()
+        do {
+            _ = try await call("Seek", [("Unit", "REL_TIME"), ("Target", dlnaClock(time))])
+            return (try await waitForPlayback(stream, from: time), true)
+        } catch {
+            try Task.checkCancellation()
+            let sample = try await playbackSample()
+            guard sample.belongs(to: stream), sample.state == "PLAYING", let position = sample.position else {
+                throw DLNAStartTimeout(receiver: name, sample: sample, stream: stream)
+            }
+            return (sample, abs(position - time) <= 2)
+        }
+    }
+
+    func setNext(_ url: URL, mime: String, title: String, artist: String?) async throws {
+        let description = metadata(url, mime: mime, title: title, artist: artist)
+        _ = try await call("SetNextAVTransportURI", [("NextURI", url.absoluteString), ("NextURIMetaData", description)])
+    }
+
+    func clearNext() async throws {
+        _ = try await call("SetNextAVTransportURI", [("NextURI", ""), ("NextURIMetaData", "")])
+    }
+
+    private func metadata(_ url: URL, mime: String, title: String, artist: String?) -> String {
+        """
+        <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
+        <item id="sound-shelf" parentID="0" restricted="1"><dc:title>\(xml(title))</dc:title><upnp:artist>\(xml(artist ?? ""))</upnp:artist><upnp:class>object.item.audioItem.musicTrack</upnp:class><res protocolInfo="http-get:*:\(xml(mime)):*">\(xml(url.absoluteString))</res></item></DIDL-Lite>
+        """
+    }
+}
+
+private class UPnPValues: NSObject, XMLParserDelegate {
+    var values: [String: String] = [:]
+    private var text: [String] = []
+
+    func parse(_ data: Data) -> Bool {
+        let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = self
+        return parser.parse()
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        text.append("")
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        guard !text.isEmpty else { return }
+        text[text.count - 1] += string
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        let value = text.popLast()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !value.isEmpty { values[elementName] = value }
+    }
+}
+
+private final class UPnPDescription: UPnPValues {
+    var name = ""
+    var udn: UUID?
+    var services: [(type: String, path: String, schema: String?)] = []
+
+    override func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                         qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        if elementName == "service" {
+            values["serviceType"] = nil
+            values["controlURL"] = nil
+            values["SCPDURL"] = nil
+        }
+        super.parser(parser, didStartElement: elementName, namespaceURI: namespaceURI, qualifiedName: qName, attributes: attributeDict)
+    }
+
+    override func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        super.parser(parser, didEndElement: elementName, namespaceURI: namespaceURI, qualifiedName: qName)
+        if elementName == "friendlyName" && name.isEmpty { name = values[elementName] ?? "" }
+        if elementName == "UDN", udn == nil, let value = values[elementName], value.lowercased().hasPrefix("uuid:") {
+            udn = UUID(uuidString: String(value.dropFirst(5)))
+        }
+        if elementName == "service", let type = values["serviceType"], let path = values["controlURL"] {
+            services.append((type, path, values["SCPDURL"]))
+        }
+    }
+}
+
+struct DLNAVolumeRange: Sendable {
+    let minimum: Int
+    let maximum: Int
+    let step: Int
+
+    func fraction(for value: Int) -> Double {
+        Double(min(maximum, max(minimum, value)) - minimum) / Double(maximum - minimum)
+    }
+
+    func value(at fraction: Double) -> Int {
+        let offset = min(1, max(0, fraction)) * Double(maximum - minimum)
+        return min(maximum, minimum + Int((offset / Double(step)).rounded()) * step)
+    }
+}
+
+private final class UPnPVolumeSchema: UPnPValues {
+    var range: DLNAVolumeRange?
+
+    override func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                         qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        if elementName == "stateVariable" {
+            for key in ["name", "minimum", "maximum", "step"] { values[key] = nil }
+        }
+        super.parser(parser, didStartElement: elementName, namespaceURI: namespaceURI, qualifiedName: qName, attributes: attributeDict)
+    }
+
+    override func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        super.parser(parser, didEndElement: elementName, namespaceURI: namespaceURI, qualifiedName: qName)
+        guard elementName == "stateVariable", values["name"] == "Volume",
+              let low = values["minimum"].flatMap(UInt16.init),
+              let high = values["maximum"].flatMap(UInt16.init), high > low else { return }
+        let step = Int(values["step"].flatMap(UInt16.init) ?? 1)
+        range = DLNAVolumeRange(minimum: Int(low), maximum: Int(high), step: max(1, min(step, Int(high - low))))
+    }
+}
+
+private func xml(_ value: String) -> String {
+    value.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+        .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
+        .replacingOccurrences(of: "'", with: "&apos;")
+}
+
+func dlnaSeconds(_ time: String?) -> Double? {
+    guard let time else { return nil }
+    let parts = time.split(separator: ":").compactMap { Double($0) }
+    guard parts.count == 3, parts.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return nil }
+    return parts[0] * 3600 + parts[1] * 60 + parts[2]
+}
+
+func dlnaClock(_ seconds: Double) -> String {
+    let time = Int(max(0, min(seconds, 86_400_000)))
+    return String(format: "%02d:%02d:%02d", time / 3600, (time / 60) % 60, time % 60)
+}
+
+private enum DenonMainZone {
+    enum Command: String, Sendable {
+        case status = "ZM?", wake = "ZMON", network = "SINET"
+
+        func matches(_ reply: String) -> Bool {
+            switch self {
+            case .status: reply == "ZMON" || reply == "ZMOFF"
+            case .wake: reply == "ZMON"
+            case .network: reply == "SINET"
+            }
+        }
+    }
+
+    static func command(_ command: Command, at peer: String) async -> String? {
+        await Task.detached { exchange(command, peer: peer) }.value
+    }
+
+    private static func exchange(_ command: Command, peer: String) -> String? {
+        var endpoint = ipv4(peer, port: 23)
+        guard isLocalAddress(endpoint.sin_addr) else { return nil }
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return nil }
+        var suppressSIGPIPE: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &suppressSIGPIPE,
+                         socklen_t(MemoryLayout<Int32>.size)) == 0 else { return nil }
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(900))
+        let connected = withUnsafePointer(to: &endpoint) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if connected != 0 {
+            guard errno == EINPROGRESS, ready(fd, events: Int16(POLLOUT), before: deadline) else { return nil }
+            var error: Int32 = 0
+            var size = socklen_t(MemoryLayout<Int32>.size)
+            guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0, error == 0 else { return nil }
+        }
+        let payload = Array((command.rawValue + "\r").utf8)
+        guard payload.withUnsafeBytes({ send(fd, $0.baseAddress, $0.count, 0) }) == payload.count else { return nil }
+        var line: [UInt8] = []
+        var buffer = [UInt8](repeating: 0, count: 256)
+        while ready(fd, events: Int16(POLLIN), before: deadline) {
+            let count = recv(fd, &buffer, buffer.count, 0)
+            guard count > 0 else { return nil }
+            for byte in buffer.prefix(count) {
+                if byte == 13 {
+                    let reply = String(decoding: line, as: UTF8.self)
+                    if command.matches(reply) { return reply }
+                    line.removeAll(keepingCapacity: true)
+                } else if byte != 10 {
+                    guard line.count < 256 else { return nil }
+                    line.append(byte)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func ready(_ fd: Int32, events: Int16, before deadline: ContinuousClock.Instant) -> Bool {
+        let remaining = ContinuousClock.now.duration(to: deadline)
+        guard remaining > .zero else { return false }
+        let millis = remaining.components.seconds * 1000 + remaining.components.attoseconds / 1_000_000_000_000_000
+        var descriptor = pollfd(fd: fd, events: events, revents: 0)
+        return poll(&descriptor, 1, Int32(max(1, millis))) > 0 && descriptor.revents & events != 0
+    }
+}
+
+private func ipv4(_ host: String, port: UInt16) -> sockaddr_in {
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = port.bigEndian
+    _ = inet_pton(AF_INET, host, &address.sin_addr)
+    return address
+}
+
+private func dotted(_ ip: in_addr) -> String? {
+    var address = ip
+    var output = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+    guard inet_ntop(AF_INET, &address, &output, socklen_t(output.count)) != nil else { return nil }
+    return String(decoding: output.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+}
+
+private func isLocalAddress(_ ip: in_addr) -> Bool {
+    let value = UInt32(bigEndian: ip.s_addr)
+    let a = value >> 24
+    let b = (value >> 16) & 255
+    return a == 10 || a == 127 || (a == 192 && b == 168) || (a == 172 && (16...31).contains(b))
+        || (a == 169 && b == 254) || (a == 100 && (64...127).contains(b))
+}
+
+private func sourceAddress(for peer: String) -> String? {
+    let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    var target = ipv4(peer, port: 1900)
+    let status = withUnsafePointer(to: &target) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard status == 0 else { return nil }
+    var local = sockaddr_in()
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let result = withUnsafeMutablePointer(to: &local) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+    }
+    return result == 0 ? dotted(local.sin_addr) : nil
+}
+
+struct DLNAResource: Sendable {
+    let source: URL
+    let mime: String
+    let suffix: String
+
+    init(source: URL, contentType: String?, suffix: String?) {
+        self.source = source
+        let extensionName = (suffix ?? source.pathExtension).lowercased()
+        let formats = [
+            "aac": "audio/aac", "aif": "audio/aiff", "aiff": "audio/aiff",
+            "flac": "audio/flac", "m4a": "audio/mp4", "mp3": "audio/mpeg",
+            "oga": "audio/ogg", "ogg": "audio/ogg", "opus": "audio/ogg",
+            "wav": "audio/wav", "wma": "audio/x-ms-wma"
+        ]
+        self.suffix = formats[extensionName] == nil ? "audio" : extensionName
+        mime = formats[extensionName] ?? contentType.flatMap { $0.hasPrefix("audio/") ? $0 : nil } ?? "application/octet-stream"
+    }
+}
+
+private final class AudioDownload: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionDownloadTask?
+    private var cancelled = false
+
+    func start(_ task: URLSessionDownloadTask) {
+        lock.withLock {
+            if cancelled { task.cancel() }
+            else {
+                self.task = task
+                task.resume()
+            }
+        }
+    }
+
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            task?.cancel()
+        }
+    }
+}
+
+private final class DLNAAudioFile: @unchecked Sendable {
+    private static let blockSize: UInt64 = 512 * 1024
+    let length: UInt64
+    private let handle: FileHandle
+    private let ranges: RemoteAudioRanges?
+
+    private init(_ url: URL, totalLength: UInt64? = nil, ranges: RemoteAudioRanges? = nil) throws {
+        let handle = try FileHandle(forReadingFrom: url)
+        self.handle = handle
+        self.ranges = ranges
+        let size = try handle.seekToEnd()
+        length = totalLength ?? size
+        guard size > 0 else { throw DLNAError(message: "The audio file is empty.") }
+    }
+
+    static func prepare(_ source: URL, using session: URLSession, fullyBuffered: Bool) async throws -> DLNAAudioFile {
+        if source.isFileURL { return try DLNAAudioFile(source) }
+        do {
+            return try await open(source, using: session, probeRange: !fullyBuffered)
+        } catch is InvalidInitialRange where !fullyBuffered {
+            return try await open(source, using: session, probeRange: false)
+        }
+    }
+
+    private struct InvalidInitialRange: Error {}
+
+    private static func open(_ source: URL, using session: URLSession, probeRange: Bool) async throws -> DLNAAudioFile {
+        var request = URLRequest(url: source, timeoutInterval: 30)
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if probeRange { request.setValue("bytes=0-\(blockSize - 1)", forHTTPHeaderField: "Range") }
+        let download = AudioDownload()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.downloadTask(with: request) { temporaryURL, response, error in
+                    do {
+                        if let error = error as? URLError {
+                            if error.code == .cancelled { throw CancellationError() }
+                            throw ServerTransportError(code: error.code)
+                        }
+                        if error != nil { throw DLNAError(message: "Couldn’t download the track.") }
+                        guard let response = response as? HTTPURLResponse else { throw InvalidInitialRange() }
+                        if probeRange && [400, 405, 416, 501].contains(response.statusCode) { throw InvalidInitialRange() }
+                        guard let temporaryURL, let type = response.mimeType,
+                              type.hasPrefix("audio/") || type == "application/octet-stream" else {
+                            throw DLNAError(message: "The music server did not return a playable audio file.")
+                        }
+                        if response.statusCode == 206, probeRange {
+                            guard let span = RemoteAudioRanges.span(response), span.start == 0,
+                                  span.end == min(blockSize, span.length) - 1,
+                                  response.value(forHTTPHeaderField: "Content-Encoding").map({ $0.lowercased() == "identity" }) ?? true else {
+                                throw InvalidInitialRange()
+                            }
+                            let first = try Data(contentsOf: temporaryURL)
+                            guard UInt64(first.count) == span.end + 1 else { throw InvalidInitialRange() }
+                            let etag = response.value(forHTTPHeaderField: "ETag")
+                            let validator = etag.flatMap { $0.hasPrefix("\"") ? $0 : nil }
+                                ?? response.value(forHTTPHeaderField: "Last-Modified")
+                            let ranges = RemoteAudioRanges(url: source, session: session, length: span.length,
+                                                           blockSize: blockSize, first: first, validator: validator)
+                            continuation.resume(returning: try DLNAAudioFile(temporaryURL, totalLength: span.length, ranges: ranges))
+                        } else {
+                            guard response.statusCode == 200 else {
+                                throw DLNAError(message: "The music server did not return a playable audio file.")
+                            }
+                            let file = try DLNAAudioFile(temporaryURL)
+                            if response.expectedContentLength > 0 && UInt64(response.expectedContentLength) != file.length {
+                                throw DLNAError(message: "The music server returned an incomplete audio file.")
+                            }
+                            continuation.resume(returning: file)
+                        }
+                    } catch { continuation.resume(throwing: error) }
+                }
+                download.start(task)
+            }
+        } onCancel: { download.cancel() }
+    }
+
+    func read(at offset: UInt64, count: Int) async throws -> Data {
+        if let ranges { return try await ranges.read(at: offset, count: count) }
+        var data = Data(count: count)
+        let received = data.withUnsafeMutableBytes { buffer in
+            while true {
+                let received = pread(handle.fileDescriptor, buffer.baseAddress, count, off_t(offset))
+                if received != -1 || errno != EINTR { return received }
+            }
+        }
+        guard received > 0 else { throw DLNAError(message: "Couldn’t read the prepared audio file.") }
+        return received == count ? data : Data(data.prefix(received))
+    }
+}
+
+private actor RemoteAudioRanges {
+    private let url: URL
+    private let session: URLSession
+    private let length: UInt64
+    private let blockSize: UInt64
+    private let validator: String?
+    private var blocks: [UInt64: Data]
+    private var pending: [UInt64: Task<Data, Error>] = [:]
+
+    init(url: URL, session: URLSession, length: UInt64, blockSize: UInt64, first: Data, validator: String?) {
+        self.url = url
+        self.session = session
+        self.length = length
+        self.blockSize = blockSize
+        self.validator = validator
+        blocks = [0: first]
+    }
+
+    nonisolated static func span(_ response: HTTPURLResponse) -> (start: UInt64, end: UInt64, length: UInt64)? {
+        guard let text = response.value(forHTTPHeaderField: "Content-Range"), text.hasPrefix("bytes ") else { return nil }
+        let parts = text.dropFirst(6).split(whereSeparator: { $0 == "-" || $0 == "/" })
+        guard parts.count == 3, let start = UInt64(parts[0]), let end = UInt64(parts[1]),
+              let length = UInt64(parts[2]), start <= end, end < length, length <= UInt64(Int64.max) else { return nil }
+        return (start, end, length)
+    }
+
+    func read(at offset: UInt64, count: Int) async throws -> Data {
+        let start = offset / blockSize * blockSize
+        let block: Data
+        if let cached = blocks[start] { block = cached }
+        else if let task = pending[start] { block = try await task.value }
+        else {
+            let end = min(start + blockSize, length) - 1
+            var request = URLRequest(url: url, timeoutInterval: 12)
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+            if let validator { request.setValue(validator, forHTTPHeaderField: "If-Range") }
+            let rangeRequest = request
+            let task = Task { [session, length] in
+                let (bytes, response) = try await session.data(for: rangeRequest)
+                guard let http = response as? HTTPURLResponse, http.statusCode == 206,
+                      let span = Self.span(http), span.start == start, span.end == end, span.length == length,
+                      UInt64(bytes.count) == end - start + 1 else {
+                    throw DLNAError(message: "The music server sent an incomplete audio range.")
+                }
+                return bytes
+            }
+            pending[start] = task
+            defer { pending[start] = nil }
+            block = try await task.value
+            if blocks.count >= 6, let oldest = blocks.keys.filter({ $0 != 0 }).min() { blocks[oldest] = nil }
+            blocks[start] = block
+        }
+        let index = Int(offset - start)
+        return block.subdata(in: index..<min(index + count, block.count))
+    }
+}
+
+final class DLNARelay: @unchecked Sendable {
+    private static let http = URLSession(
+        configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil
+    )
+    private let listener: NWListener
+    private let peer: String
+    private let local: String
+    private let audio: DLNAAudioFile
+    var byteCount: UInt64 { audio.length }
+    private let mime: String
+    private let suffix: String
+    let traceID = UUID().uuidString
+    private let path: String
+    private let work = DispatchQueue(label: "local.soundshelf.dlna-relay")
+    private static let headerTimeout = DispatchTimeInterval.seconds(5)
+    private static let writeTimeout = DispatchTimeInterval.seconds(10)
+    private let lock = NSLock()
+    private var connections: [ObjectIdentifier: NWConnection] = [:]
+    private var stopped = false
+    private var requestedAudio = false
+    private var sentAudio = false
+    var audioTransferStarted: Bool { lock.withLock { sentAudio } }
+
+    static func prepare(resource: DLNAResource, peer: String, fullyBuffered: Bool = false) async throws -> DLNARelay {
+        let audio: DLNAAudioFile
+        if fullyBuffered || resource.source.isFileURL {
+            audio = try await DLNAAudioFile.prepare(resource.source, using: http, fullyBuffered: fullyBuffered)
+        } else {
+            audio = try await withThrowingTaskGroup(of: DLNAAudioFile.self) { tasks in
+                tasks.addTask { try await DLNAAudioFile.prepare(resource.source, using: http, fullyBuffered: fullyBuffered) }
+                tasks.addTask {
+                    try await Task.sleep(for: .seconds(8))
+                    throw DLNAError(message: "The music server took too long to open this track. Press Play to try again.")
+                }
+                defer { tasks.cancelAll() }
+                guard let prepared = try await tasks.next() else { throw CancellationError() }
+                return prepared
+            }
+        }
+        return try DLNARelay(audio: audio, mime: resource.mime, suffix: resource.suffix, peer: peer)
+    }
+
+    func freshListener() throws -> DLNARelay {
+        try DLNARelay(audio: audio, mime: mime, suffix: suffix, peer: peer)
+    }
+
+    private init(audio: DLNAAudioFile, mime: String, suffix: String, peer: String) throws {
+        guard let local = sourceAddress(for: peer) else {
+            throw DLNAError(message: "Couldn’t find a network route to the DLNA device.")
+        }
+        self.audio = audio
+        self.mime = mime
+        self.suffix = suffix
+        self.peer = peer
+        self.local = local
+        path = "/" + UUID().uuidString + "." + suffix
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(local), port: .any)
+        listener = try NWListener(using: parameters)
+    }
+
+    func start() async throws -> URL {
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { connection.cancel(); return }
+            self.accept(connection)
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            listener.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    self.listener.stateUpdateHandler = nil
+                    if let port = self.listener.port,
+                       let url = URL(string: "http://\(self.local):\(port.rawValue)\(self.path)") {
+                        continuation.resume(returning: url)
+                    } else {
+                        continuation.resume(throwing: DLNAError(message: "Couldn’t open the DLNA audio relay."))
+                    }
+                case .failed(let error), .waiting(let error):
+                    self.listener.stateUpdateHandler = nil
+                    continuation.resume(throwing: error)
+                case .cancelled:
+                    self.listener.stateUpdateHandler = nil
+                    continuation.resume(throwing: CancellationError())
+                default: break
+                }
+            }
+            listener.start(queue: work)
+        }
+    }
+
+    func stop() {
+        let active = lock.withLock {
+            stopped = true
+            let active = Array(connections.values)
+            connections = [:]
+            return active
+        }
+        listener.cancel()
+        active.forEach { $0.cancel() }
+    }
+
+    private func accept(_ connection: NWConnection) {
+        guard case .hostPort(let host, _) = connection.endpoint,
+              String(describing: host) == peer else { connection.cancel(); return }
+        let id = ObjectIdentifier(connection)
+        let accepted = lock.withLock {
+            guard !stopped, connections.count < 12 else { return false }
+            connections[id] = connection
+            return true
+        }
+        guard accepted else { connection.cancel(); return }
+        connection.start(queue: work)
+        Task {
+            defer {
+                connection.cancel()
+                lock.withLock { connections[id] = nil }
+            }
+            do {
+                try await respond(to: connection)
+                try await finish(connection)
+            } catch {
+                // Receivers may close a request early when seeking or starting another request.
+            }
+        }
+    }
+
+    private func respond(to connection: NWConnection) async throws {
+        guard let text = try await requestHeader(from: connection) else { return }
+        let lines = text.components(separatedBy: "\r\n")
+        let request = lines.first?.split(separator: " ") ?? []
+        guard request.count == 3, request[0] == "GET" || request[0] == "HEAD", request[1] == path else {
+            try await writeHeader("404 Not Found", ["Content-Length": "0"], to: connection)
+            return
+        }
+        let head = request[0] == "HEAD"
+        if !head {
+            let firstRequest = lock.withLock {
+                guard !requestedAudio else { return false }
+                requestedAudio = true
+                return true
+            }
+            if firstRequest { playbackLog.notice("Stream \(self.traceID, privacy: .public) receiver requested audio.") }
+        }
+        let range = lines.first { $0.lowercased().hasPrefix("range:") }?
+            .dropFirst("range:".count).trimmingCharacters(in: .whitespaces)
+        let length = audio.length
+        guard let bytes = ByteSpan(range: range, length: length) else {
+            try await writeHeader("416 Range Not Satisfiable", [
+                "Content-Range": "bytes */\(length)", "Content-Length": "0"
+            ], to: connection)
+            return
+        }
+        var headers = ["Accept-Ranges": "bytes", "Content-Length": String(bytes.count)]
+        if range != nil { headers["Content-Range"] = "bytes \(bytes.start)-\(bytes.start + bytes.count - 1)/\(length)" }
+        try await writeHeader(range == nil ? "200 OK" : "206 Partial Content", headers, to: connection)
+        guard !head else { return }
+        var offset = bytes.start
+        let endOffset = bytes.start + bytes.count
+        while offset < endOffset {
+            let data: Data
+            do {
+                data = try await audio.read(at: offset, count: Int(min(endOffset - offset, 65_536)))
+            } catch {
+                let failure = error as NSError
+                playbackLog.error("Audio read failed at byte \(offset, privacy: .public); error \(failure.domain, privacy: .public) \(failure.code, privacy: .public)")
+                throw error
+            }
+            try await send(data, to: connection)
+            if offset == bytes.start { lock.withLock { sentAudio = true } }
+            offset += UInt64(data.count)
+        }
+    }
+
+    private func connectionDeadline(_ interval: DispatchTimeInterval, for connection: NWConnection) -> DispatchWorkItem {
+        let timeout = DispatchWorkItem { [weak connection] in connection?.cancel() }
+        work.asyncAfter(deadline: .now() + interval, execute: timeout)
+        return timeout
+    }
+
+    private func requestHeader(from connection: NWConnection) async throws -> String? {
+        let timeout = connectionDeadline(Self.headerTimeout, for: connection)
+        defer { timeout.cancel() }
+        var header = Data()
+        let end = Data("\r\n\r\n".utf8)
+        let limit = 16_384
+        while header.count < limit {
+            let next = try await receive(connection)
+            guard !next.isEmpty else { return nil }
+            header.append(next)
+            if let boundary = header.range(of: end) {
+                guard boundary.upperBound <= limit else { return nil }
+                return String(data: header.prefix(upTo: boundary.lowerBound), encoding: .utf8)
+            }
+        }
+        return nil
+    }
+
+    private func finish(_ connection: NWConnection) async throws {
+        try await send(nil, to: connection, final: true)
+        // Let the receiver consume the final bytes and close its end of the connection.
+        let timeout = connectionDeadline(.seconds(3), for: connection)
+        defer { timeout.cancel() }
+        _ = try await receive(connection)
+    }
+
+    private func writeHeader(_ status: String, _ headers: [String: String], to connection: NWConnection) async throws {
+        let extra = headers.filter { !$0.value.contains("\r") && !$0.value.contains("\n") }
+            .map { "\($0.key): \($0.value)\r\n" }.joined()
+        let mime = mime.filter { !$0.isNewline }
+        try await send(Data(("HTTP/1.1 \(status)\r\nContent-Type: \(mime)\r\nConnection: close\r\n"
+                            + "transferMode.dlna.org: Streaming\r\n"
+                            + extra + "\r\n").utf8), to: connection)
+    }
+
+    private func receive(_ connection: NWConnection) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume(returning: data ?? Data()) }
+            }
+        }
+    }
+
+    private func send(_ data: Data?, to connection: NWConnection, final: Bool = false) async throws {
+        let timeout = connectionDeadline(Self.writeTimeout, for: connection)
+        defer { timeout.cancel() }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: data, contentContext: final ? .finalMessage : .defaultMessage,
+                            isComplete: true, completion: .contentProcessed { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            })
+        }
+    }
+}
+
+struct ByteSpan {
+    let start: UInt64
+    let count: UInt64
+
+    init?(range: String?, length: UInt64) {
+        guard let range else { self.start = 0; self.count = length; return }
+        guard length > 0, range.hasPrefix("bytes=") else { return nil }
+        let fields = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
+        guard fields.count == 2 else { return nil }
+        if fields[0].isEmpty {
+            guard let suffix = UInt64(fields[1]), suffix > 0 else { return nil }
+            count = min(suffix, length)
+            start = length - count
+        } else {
+            guard let from = UInt64(fields[0]), from < length else { return nil }
+            let to: UInt64
+            if fields[1].isEmpty { to = length - 1 }
+            else {
+                guard let last = UInt64(fields[1]), last >= from else { return nil }
+                to = min(last, length - 1)
+            }
+            start = from
+            count = to - from + 1
+        }
+    }
+}

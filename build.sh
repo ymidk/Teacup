@@ -1,0 +1,34 @@
+#!/bin/bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+mode="${1:-dev}"
+case "$mode" in
+  dev) identity=-; identifier=local.soundshelf.dev; build_dir=.build/dev; optimization=-Onone ;;
+  release)
+    identity="${SIGNING_IDENTITY:?Set SIGNING_IDENTITY to a Developer ID Application identity}"
+    identifier=local.soundshelf.player; build_dir=.build/release; optimization=-O ;;
+  *) printf 'Usage: %s [dev|release]\n' "$0" >&2; exit 2 ;;
+esac
+app="$build_dir/SoundShelf.app"
+mkdir -p "$app/Contents/MacOS"
+architectures=()
+if [[ "$mode" == release ]]; then architectures=(arm64 x86_64); else architectures=("$(uname -m)"); fi
+binaries=()
+for arch in "${architectures[@]}"; do
+  binary="$build_dir/SoundShelf-$arch"
+  xcrun swiftc -swift-version 6 "$optimization" -parse-as-library -target "$arch-apple-macosx14.0" \
+    -module-cache-path "$build_dir/modules-$arch" -module-name SoundShelf Sources/*.swift -o "$binary"
+  binaries+=("$binary")
+done
+xcrun lipo -create "${binaries[@]}" -output "$app/Contents/MacOS/SoundShelf"
+cp Sources/Info.plist "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $identifier" "$app/Contents/Info.plist"
+if [[ "$mode" == dev ]]; then
+  /usr/libexec/PlistBuddy -c 'Set :CFBundleName SoundShelf Dev' "$app/Contents/Info.plist"
+  /usr/bin/codesign --force --sign - "$app"
+else
+  /usr/bin/codesign --force --sign "$identity" --options runtime --timestamp "$app"
+  /usr/bin/codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$app"
+fi
+/usr/bin/codesign --verify --strict "$app"
+printf '%s\n' "$PWD/$app"

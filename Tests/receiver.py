@@ -1,0 +1,134 @@
+"""Local fixture for SoundShelf's Swift integration checks."""
+import json
+import subprocess
+import sys
+import threading
+import time
+import xml.etree.ElementTree as ET
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+SERVICE = "urn:schemas-upnp-org:service:AVTransport:1"
+DEVICE_ID = "A001AD00-ABCD-4000-8000-D00100000001"
+CANCELLATION_CASES = {"replace", "pause", "switch-output"}
+
+
+class Renderer:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.loads = self.plays = self.stops = 0
+        self.uri = "http://127.0.0.1/previous-track"
+        self.started = None
+        self.next_uri = None
+        self.played_old = False
+
+    def command(self, mode, action, fields):
+        with self.lock:
+            if action == "SetAVTransportURI":
+                self.loads += 1
+                if mode == "missing-uri" and self.loads == 1:
+                    return 3.1, {}
+                self.uri = fields["CurrentURI"]
+                self.started = None
+            elif action == "SetNextAVTransportURI":
+                self.next_uri = fields["NextURI"]
+            elif action == "Play":
+                self.plays += 1
+                if mode == "missing-play" and self.plays == 1:
+                    return 3.1, {}
+                if mode in CANCELLATION_CASES and self.plays == 1:
+                    return 2.0, {}
+                self.played_old |= self.uri.endswith("/previous-track")
+                self.started = time.monotonic()
+                if mode == "lost-reply" and self.plays == 1:
+                    return 3.1, {}
+            elif action == "Stop":
+                self.stops += 1
+                self.started = None
+            elif action == "GetTransportInfo":
+                return 0, {"CurrentTransportState": "PLAYING" if self.started is not None else "STOPPED"}
+            elif action == "GetPositionInfo":
+                elapsed = int(time.monotonic() - self.started) if self.started is not None else 0
+                return 0, {"TrackURI": self.uri, "RelTime": f"00:00:{elapsed:02d}", "TrackDuration": "00:00:30"}
+            return 0, {}
+
+    def advance(self):
+        with self.lock:
+            self.uri = self.next_uri
+            self.next_uri = None
+            self.started = time.monotonic()
+
+    def counts(self):
+        with self.lock:
+            return {"loads": self.loads, "plays": self.plays, "stops": self.stops, "playedOld": self.played_old}
+
+
+class Fixture(BaseHTTPRequestHandler):
+    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", *CANCELLATION_CASES)}
+
+    def log_message(self, *_):
+        pass
+
+    def reply(self, body, kind="text/xml"):
+        encoded = body.encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        parts = self.path.strip("/").split("/")
+        if self.path.startswith("/rest/"):
+            self.reply('{"subsonic-response":{"status":"ok","version":"1.16.1","type":"fixture"}}', "application/json")
+            return
+        if len(parts) != 2 or parts[0] not in self.renderers:
+            self.send_error(404)
+            return
+        mode, endpoint = parts
+        if endpoint == "counts":
+            self.reply(json.dumps(self.renderers[mode].counts()), "application/json")
+        elif endpoint == "advance" and mode == "handoff":
+            self.renderers[mode].advance()
+            self.reply("{}", "application/json")
+        elif endpoint == "description":
+            self.reply(
+                f"<root><device><friendlyName>Test Receiver</friendlyName><UDN>uuid:{DEVICE_ID}</UDN>"
+                f"<serviceList><service><serviceType>{SERVICE}</serviceType><controlURL>/{mode}/control</controlURL>"
+                "</service></serviceList></device></root>"
+            )
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        mode = self.path.strip("/").split("/")[0]
+        if mode not in self.renderers:
+            self.send_error(404)
+            return
+        action = self.headers["SOAPAction"].strip('"').split("#")[-1]
+        doc = ET.fromstring(self.rfile.read(int(self.headers["Content-Length"])))
+        fields = {element.tag.rsplit("}", 1)[-1]: element.text for element in doc.iter()}
+        delay, response = self.renderers[mode].command(mode, action, fields)
+        time.sleep(delay)
+        body = "".join(f"<{key}>{escape(value)}</{key}>" for key, value in response.items())
+        self.reply(
+            '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>'
+            f'<u:{action}Response xmlns:u="{SERVICE}">{body}</u:{action}Response></s:Body></s:Envelope>'
+        )
+
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+        address = f"http://127.0.0.1:{server.server_port}"
+        if sys.argv[1:] == ["--server-only"]:
+            print(address, flush=True)
+            server.serve_forever()
+        else:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            audio = Path(".build/tests/fixture.flac").resolve()
+            audio.write_bytes(bytes(range(256)) * 256)
+            sys.exit(subprocess.call([sys.argv[1], address, str(audio)]))

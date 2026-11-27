@@ -1,0 +1,227 @@
+import Foundation
+import OSLog
+
+/// Owns the receiver transport and the relays it is allowed to play.
+@MainActor final class DLNAPlaybackSession {
+    struct Started {
+        let sample: DLNAPlaybackSample
+        let resumed: Bool
+        let stream: URL
+    }
+
+    @MainActor final class Upcoming {
+        let track: Track
+        let device: DLNARenderer
+        let resource: DLNAResource
+        fileprivate var task: Task<DLNARelay?, Never>?
+        fileprivate(set) var relay: DLNARelay?
+        fileprivate(set) var stream: URL?
+        fileprivate var attempted = false
+
+        init(track: Track, device: DLNARenderer, resource: DLNAResource) {
+            self.track = track
+            self.device = device
+            self.resource = resource
+            task = Task { [weak self] in
+                guard let relay = try? await DLNARelay.prepare(resource: resource, peer: device.address, fullyBuffered: true),
+                      !Task.isCancelled else { return nil }
+                self?.relay = relay
+                return relay
+            }
+        }
+    }
+
+    private var startTask: Task<Void, Never>?
+    private var cleanup: Task<Void, Never>?
+    private var wakeTask: Task<ContinuousClock.Instant?, Never>?
+    private var wakeStarted: ContinuousClock.Instant?
+    private var pollTask: Task<Void, Never>?
+    private(set) var relay: DLNARelay?
+    private(set) var upcoming: Upcoming?
+    private(set) var armed: Upcoming?
+    var interruptedPosition: Double?
+
+    func scheduleWake(_ device: DLNARenderer) {
+        guard device.supportsDenonWake, wakeTask == nil else { return }
+        wakeTask = Task { await device.wakeDenonIfInStandby() }
+    }
+
+    func resetWake() {
+        wakeTask?.cancel()
+        wakeTask = nil
+        wakeStarted = nil
+    }
+
+    @discardableResult
+    func cancelStart() -> Bool {
+        guard let task = startTask else { return false }
+        task.cancel()
+        startTask = nil
+        cleanup = task
+        stopTransport()
+        playbackLog.notice("Cancelled pending DLNA playback.")
+        return true
+    }
+
+    var hasPendingCleanup: Bool { cleanup != nil }
+
+    func whenIdle() async {
+        await cleanup?.value
+    }
+
+    func start(_ track: Track, resource: DLNAResource, on device: DLNARenderer, at resumeAt: Double,
+               completion: @escaping (Result<Started, Error>) -> Void) {
+        cancelStart()
+        let prepared = takeUpcoming(for: track, on: device)
+        stopTransport()
+        let previous = cleanup
+        startTask = Task {
+            var submitted = false
+            defer { if !Task.isCancelled { startTask = nil } }
+            do {
+                await previous?.value
+                try Task.checkCancellation()
+                cleanup = nil
+                if wakeStarted.map({ $0.duration(to: .now) >= .seconds(25) }) != false {
+                    scheduleWake(device)
+                    if let task = wakeTask {
+                        let started = await task.value
+                        try Task.checkCancellation()
+                        wakeTask = nil
+                        wakeStarted = started
+                    }
+                }
+                let audio: DLNARelay
+                if let prefetched = await prepared?.task?.value {
+                    audio = prefetched
+                } else {
+                    audio = try await DLNARelay.prepare(resource: resource, peer: device.address)
+                }
+                try Task.checkCancellation()
+                relay = audio
+                let stream: URL
+                if let prefetchedURL = prepared?.stream { stream = prefetchedURL }
+                else { stream = try await audio.start() }
+
+                let result: Started
+                if let wakeStarted, wakeStarted.duration(to: .now) < .seconds(25) {
+                    let started = try await device.startAfterDenonWake(stream, mime: resource.mime, title: track.title,
+                        artist: track.artist, relay: audio, wokeAt: wakeStarted) { submitted = true }
+                    let (sample, resumed) = try await device.resumePlayback(stream, from: started, at: resumeAt)
+                    result = Started(sample: sample, resumed: resumed, stream: stream)
+                } else {
+                    submitted = true
+                    let confirmed = try await device.startPlayback(stream, mime: resource.mime, title: track.title,
+                        artist: track.artist, resumeAt: resumeAt, relay: audio)
+                    try Task.checkCancellation()
+                    if confirmed.relay !== audio {
+                        audio.stop()
+                        relay = confirmed.relay
+                    }
+                    result = Started(sample: confirmed.sample, resumed: confirmed.resumed, stream: confirmed.stream)
+                }
+                try Task.checkCancellation()
+                completion(.success(result))
+            } catch {
+                if Task.isCancelled {
+                    if submitted {
+                        await Task.detached { _ = try? await device.call("Stop", timeout: 2.5) }.value
+                    }
+                    return
+                }
+                stopTransport()
+                if let failure = error as? DLNAStartTimeout, let stream = failure.stream,
+                   let sample = failure.sample, sample.belongs(to: stream), sample.state != "PAUSED_PLAYBACK" {
+                    _ = try? await device.call("Stop", timeout: 1)
+                }
+                if !Task.isCancelled { completion(.failure(error)) }
+            }
+        }
+    }
+
+    func control(_ action: String, fields: [(String, String)], on device: DLNARenderer) async throws {
+        await whenIdle()
+        try Task.checkCancellation()
+        _ = try await device.call(action, fields)
+    }
+
+    func observe(_ operation: @escaping () async -> Void) {
+        pollTask?.cancel()
+        pollTask = Task { await operation() }
+    }
+
+    func stopTransport() {
+        interruptedPosition = nil
+        pollTask?.cancel()
+        pollTask = nil
+        relay?.stop()
+        relay = nil
+        armed?.relay?.stop()
+        armed = nil
+    }
+
+    func clearUpcoming() {
+        upcoming?.task?.cancel()
+        upcoming = nil
+    }
+
+    func prepareUpcoming(_ track: Track, resource: DLNAResource, device: DLNARenderer) {
+        if upcoming?.track.id == track.id && upcoming?.device == device { return }
+        clearUpcoming()
+        upcoming = Upcoming(track: track, device: device, resource: resource)
+    }
+
+    private func takeUpcoming(for track: Track, on device: DLNARenderer) -> Upcoming? {
+        guard let item = upcoming, item.track.id == track.id, item.device == device,
+              item.relay != nil, !item.attempted || item.stream != nil else {
+            clearUpcoming()
+            return nil
+        }
+        upcoming = nil
+        if armed === item { armed = nil }
+        return item
+    }
+
+    var hasQueueUpdate: Bool {
+        armed !== upcoming && (armed != nil || (upcoming?.relay != nil && upcoming?.attempted == false))
+    }
+
+    func updateQueue(on device: DLNARenderer) async {
+        guard hasQueueUpdate else { return }
+        if let next = upcoming, !next.attempted, let prepared = next.relay {
+            next.attempted = true
+            do {
+                let stream = try await prepared.start()
+                next.stream = stream
+                try Task.checkCancellation()
+                guard upcoming === next else { return }
+                try await device.setNext(stream, mime: next.resource.mime, title: next.track.title, artist: next.track.artist)
+                try Task.checkCancellation()
+                armed?.relay?.stop()
+                armed = next
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+            }
+        }
+        if let armed {
+            do {
+                try await device.clearNext()
+                try Task.checkCancellation()
+                armed.relay?.stop()
+                self.armed = nil
+            } catch {
+                // Keep the old URI available until the receiver accepts a replacement or is stopped.
+            }
+        }
+    }
+
+    func adopt(_ item: Upcoming) -> Bool {
+        guard upcoming === item, let prepared = item.relay else { return false }
+        upcoming = nil
+        armed = nil
+        relay?.stop()
+        relay = prepared
+        return true
+    }
+}

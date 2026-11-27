@@ -1,0 +1,5869 @@
+import AppKit
+import AVFoundation
+import AVKit
+import CoreAudio
+import CryptoKit
+import Darwin
+import ImageIO
+import OSLog
+import Security
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct Track: Codable, Identifiable, Sendable {
+    struct Genre: Codable, Sendable { let name: String }
+    struct ReplayGain: Codable, Sendable {
+        let trackGain: Double?
+        let trackPeak: Double?
+
+        var multiplier: Double {
+            guard let trackGain, trackGain.isFinite else { return 1 }
+            let requested = pow(10, min(30, max(-30, trackGain)) / 20)
+            guard let trackPeak, trackPeak.isFinite, trackPeak > 0 else { return requested }
+            return min(requested, 1 / trackPeak)
+        }
+    }
+    let id: String
+    let title: String
+    var artist: String? = nil
+    var album: String? = nil
+    var albumId: String? = nil
+    var duration: Double? = nil
+    var coverArt: String? = nil
+    var contentType: String? = nil
+    var suffix: String? = nil
+    var artistId: String? = nil
+    var genre: String? = nil
+    var genres: [Genre]? = nil
+    var bpm: Double? = nil
+    var isVideo: Bool? = nil
+    var starred: String? = nil
+    var userRating: Int? = nil
+    var playCount: Int? = nil
+    var artists: [Artist]? = nil
+    var isDir: Bool? = nil
+    var bitRate: Int? = nil
+    var bitDepth: Int? = nil
+    var samplingRate: Int? = nil
+    var channelCount: Int? = nil
+    var replayGain: ReplayGain? = nil
+
+    var localURL: URL? {
+        guard id.hasPrefix("file:") else { return nil }
+        return URL(string: id)
+    }
+}
+
+struct AudioStreamDetails {
+    let format: String?
+    let kilobitsPerSecond: Int?
+
+    var text: String? {
+        let parts = [format, kilobitsPerSecond.map { "\($0) kbps" }].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    static func kbps(_ bitsPerSecond: Double) -> Int? {
+        guard bitsPerSecond.isFinite, (500...1_000_000_000).contains(bitsPerSecond) else { return nil }
+        return Int((bitsPerSecond / 1000).rounded())
+    }
+
+    static func codec(_ value: FourCharCode) -> String? {
+        switch value {
+        case kAudioFormatFLAC: return "FLAC"
+        case kAudioFormatAppleLossless: return "ALAC"
+        case kAudioFormatMPEGLayer3: return "MP3"
+        case kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2: return "AAC"
+        case kAudioFormatOpus: return "Opus"
+        case kAudioFormatLinearPCM: return "PCM"
+        default: return nil
+        }
+    }
+}
+
+struct Album: Decodable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let artist: String?
+    let artistId: String?
+    let artists: [Artist]?
+    let coverArt: String?
+    let genre: String?
+    let year: Int?
+    let originalReleaseDate: ReleaseDate?
+    let musicBrainzId: String?
+    private let releaseTypes: [String]?
+    private let releaseDateTag: ReleaseDate?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, artist, artistId, artists, coverArt, genre, year, originalReleaseDate, musicBrainzId, releaseTypes
+        case releaseDateTag = "releaseDate"
+    }
+
+    var hasReleaseType: Bool { releaseTypes?.isEmpty == false }
+    var isAlbum: Bool { releaseTypes?.contains { $0.localizedCaseInsensitiveCompare("album") == .orderedSame } == true }
+
+    enum ArtistSection: String, CaseIterable, Identifiable {
+        case album = "Albums", ep = "EPs", single = "Singles", featured = "Featured On"
+        var id: Self { self }
+    }
+
+    func section(for artist: Artist) -> ArtistSection {
+        if let credits = artists, !credits.isEmpty {
+            if !credits.contains(where: { $0.id == artist.id }) { return .featured }
+        } else if let artistId, !artistId.isEmpty, artistId != artist.id {
+            return .featured
+        } else if artistId == nil, let credited = self.artist,
+                  ReleaseCatalog.normalizedName(credited) != ReleaseCatalog.normalizedName(artist.name) {
+            return .featured
+        }
+        if releaseTypes?.contains(where: { $0.caseInsensitiveCompare("EP") == .orderedSame }) == true { return .ep }
+        if releaseTypes?.contains(where: { $0.caseInsensitiveCompare("single") == .orderedSame }) == true { return .single }
+        return .album
+    }
+
+    var releaseDate: ReleaseDate {
+        if let original = originalReleaseDate, original.isValid {
+            if original.day == nil, let tagged = releaseDateTag, tagged.isValid, tagged.year == original.year,
+               original.month == nil || tagged.month == original.month, tagged > original {
+                return tagged
+            }
+            return original
+        }
+        if let released = releaseDateTag, released.isValid { return released }
+        return ReleaseDate(year: year)
+    }
+}
+
+struct Artist: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let coverArt: String?
+    let albumCount: Int?
+    let musicBrainzId: String?
+}
+
+struct MusicPlaylist: Decodable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let songCount: Int?
+    let owner: String?
+}
+
+struct LibraryGenre: Decodable, Identifiable, Hashable, Sendable {
+    let value: String
+    let songCount: Int?
+    var id: String { value }
+}
+
+struct Reply: Decodable, Sendable {
+    struct Directory: Decodable, Sendable { let child: [Track]? }
+    struct Playlists: Decodable, Sendable { let playlist: [MusicPlaylist]? }
+    struct PlaylistDetail: Decodable, Sendable { let entry: [Track]? }
+    struct Genres: Decodable, Sendable { let genre: [LibraryGenre]? }
+    struct ArtistIndex: Decodable, Sendable {
+        struct Group: Decodable, Sendable { let artist: [Artist] }
+        let index: [Group]?
+    }
+    struct ArtistDetail: Decodable, Sendable {
+        let album: [Album]?
+        let musicBrainzId: String?
+        let name: String?
+        let coverArt: String?
+        let albumCount: Int?
+    }
+    struct ArtistInfo: Decodable, Sendable {
+        let musicBrainzId: String?
+        let similarArtist: [Artist]?
+    }
+    struct AlbumList: Decodable, Sendable { let album: [Album]? }
+    struct AlbumDetail: Decodable, Sendable {
+        let record: Album?
+        let song: [Track]?
+
+        private enum CodingKeys: String, CodingKey { case song }
+
+        init(from decoder: Decoder) throws {
+            record = try? Album(from: decoder)
+            song = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent([Track].self, forKey: .song)
+        }
+    }
+    struct Search: Decodable, Sendable {
+        let song: [Track]?
+        let album: [Album]?
+        let artist: [Artist]?
+    }
+    struct SongList: Decodable, Sendable { let song: [Track]? }
+    struct SonicMatch: Decodable, Sendable { let entry: Track }
+    struct ServerError: Decodable, Sendable { let code: Int }
+    let status: String
+    let type: String?
+    let error: ServerError?
+    let albumList2: AlbumList?
+    let artists: ArtistIndex?
+    let artist: ArtistDetail?
+    let artistInfo2: ArtistInfo?
+    let album: AlbumDetail?
+    let song: Track?
+    let searchResult3: Search?
+    let sonicMatch: [SonicMatch]?
+    let similarSongs2: SongList?
+    let topSongs: SongList?
+    let randomSongs: SongList?
+    let playlists: Playlists?
+    let playlist: PlaylistDetail?
+    let starred2: SongList?
+    let genres: Genres?
+    let songsByGenre: SongList?
+    let indexes: ArtistIndex?
+    let directory: Directory?
+}
+
+struct Envelope: Decodable {
+    let response: Reply
+    enum CodingKeys: String, CodingKey { case response = "subsonic-response" }
+}
+
+struct MusicError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+struct ServerTransportError: LocalizedError {
+    let code: URLError.Code
+
+    var canRetry: Bool {
+        switch code {
+        case .notConnectedToInternet, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .timedOut:
+            true
+        default:
+            false
+        }
+    }
+
+    var errorDescription: String? {
+        "Couldn’t reach the server. Check that it is running and that SoundShelf has Local Network access."
+    }
+}
+
+private actor CoverCache {
+    static let shared = CoverCache()
+    private let images = NSCache<NSString, NSData>()
+    private var pending: [String: Task<Data?, Never>] = [:]
+
+    init() { images.totalCostLimit = 48 * 1024 * 1024 }
+
+    func data(for key: String, load: @escaping @Sendable () async -> Data?) async -> Data? {
+        if let cached = images.object(forKey: key as NSString) { return cached as Data }
+        if let request = pending[key] { return await request.value }
+        let request = Task { await load() }
+        pending[key] = request
+        let result = await request.value
+        pending[key] = nil
+        if let result { images.setObject(result as NSData, forKey: key as NSString, cost: result.count) }
+        return result
+    }
+}
+
+private actor AlbumDetailCache {
+    static let shared = AlbumDetailCache()
+    private var saved: [String: (value: Reply.AlbumDetail, time: ContinuousClock.Instant)] = [:]
+    private var pending: [String: Task<Reply.AlbumDetail?, Error>] = [:]
+
+    func detail(on server: Server, id: String) async throws -> Reply.AlbumDetail? {
+        let key = server.historyKey + "|" + id
+        if let entry = saved[key], entry.time.duration(to: .now) < .seconds(90) { return entry.value }
+        if let task = pending[key] { return try await task.value }
+        let task = Task { try await server.request("getAlbum", ["id": id], timeout: 5).album }
+        pending[key] = task
+        defer { pending[key] = nil }
+        let detail = try await task.value
+        if let detail {
+            if saved.count >= 24, let oldest = saved.min(by: { $0.value.time < $1.value.time })?.key {
+                saved[oldest] = nil
+            }
+            saved[key] = (detail, .now)
+        }
+        return detail
+    }
+}
+
+struct Server: Codable, Sendable {
+    private static let session = URLSession(
+        configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil
+    )
+    let root: URL
+    let username: String
+    let password: String
+
+    init(address: String, username: String, password: String, allowLocalHTTP: Bool = false) throws {
+        let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withScheme = address.contains("://") ? address : "https://" + address
+        guard let parts = URLComponents(string: withScheme), let root = parts.url,
+              Self.validEndpoint(root) else {
+            throw MusicError(message: "Enter an HTTPS server URL or an HTTP URL with a private network IP address.")
+        }
+        if root.scheme?.lowercased() == "http", !allowLocalHTTP {
+            throw MusicError(message: "Enable unencrypted HTTP for this local server to continue.")
+        }
+        guard !username.isEmpty, !password.isEmpty else {
+            throw MusicError(message: "Enter your server username and password.")
+        }
+        self.root = root
+        self.username = username
+        self.password = password
+    }
+
+    private static func validEndpoint(_ root: URL) -> Bool {
+        guard let parts = URLComponents(url: root, resolvingAgainstBaseURL: false),
+              let host = parts.host?.lowercased(), !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else { return false }
+        if parts.scheme?.lowercased() == "https" { return true }
+        guard parts.scheme?.lowercased() == "http" else { return false }
+        if ["localhost", "[::1]", "::1"].contains(host) { return true }
+        // Require numeric private IPv4 addresses to avoid trusting DNS for plaintext credentials.
+        var ip = in_addr()
+        guard inet_pton(AF_INET, host, &ip) == 1 else { return false }
+        let bytes = UInt32(bigEndian: ip.s_addr)
+        let first = bytes >> 24
+        let second = (bytes >> 16) & 255
+        return first == 10 || first == 127 || (first == 172 && (16...31).contains(second))
+            || (first == 192 && second == 168) || (first == 169 && second == 254)
+    }
+
+    func url(_ endpoint: String, _ parameters: [String: String] = [:]) -> URL? {
+        guard Self.validEndpoint(root) else { return nil }
+        let salt = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let token = Insecure.MD5.hash(data: Data((password + salt).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        let path = root.appendingPathComponent("rest").appendingPathComponent(endpoint + ".view")
+        guard var parts = URLComponents(url: path, resolvingAgainstBaseURL: false) else { return nil }
+        let auth = ["u": username, "t": token, "s": salt, "v": "1.16.1", "c": "SoundShelf", "f": "json"]
+        parts.queryItems = auth.merging(parameters) { original, _ in original }
+            .sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return parts.url
+    }
+
+    func pingForReconnect() async throws -> Reply {
+        let delays: [Duration] = [.milliseconds(700), .seconds(2), .seconds(4)]
+        for delay in delays {
+            do {
+                return try await request("ping", timeout: 4)
+            } catch let error as ServerTransportError where error.canRetry {
+                try await Task.sleep(for: delay)
+            }
+        }
+        return try await request("ping", timeout: 4)
+    }
+
+    func request(_ endpoint: String, _ parameters: [String: String] = [:],
+                 timeout: TimeInterval = 15, form: [URLQueryItem]? = nil) async throws -> Reply {
+        guard let url = url(endpoint, parameters) else { throw MusicError(message: "Invalid server URL.") }
+        var request = URLRequest(url: url)
+        if let form, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            parts.queryItems = (parts.queryItems ?? []) + form
+            let body = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+            parts.query = nil
+            request.url = parts.url
+            request.httpMethod = "POST"
+            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body.map { Data($0.utf8) }
+        }
+        request.timeoutInterval = timeout
+        let result: (Data, URLResponse)
+        do {
+            result = try await Self.session.data(for: request)
+        } catch let error as URLError {
+            if error.code == .cancelled { throw CancellationError() }
+            throw ServerTransportError(code: error.code)
+        }
+        guard let response = result.1 as? HTTPURLResponse, (200..<300).contains(response.statusCode) else {
+            throw MusicError(message: "The server did not accept the request. Check the address, including any server subpath.")
+        }
+        guard let reply = try? JSONDecoder().decode(Envelope.self, from: result.0).response else {
+            throw MusicError(message: "That address did not return an OpenSubsonic response.")
+        }
+        guard reply.status == "ok" else {
+            throw MusicError(message: "The server rejected the request (code \(reply.error?.code ?? 0)).")
+        }
+        return reply
+    }
+
+    func newLibraryReleases() async throws -> [Album] {
+        let now = Date.now
+        let year = Calendar(identifier: .gregorian).component(.year, from: now)
+        let pageSize = 500
+        var offset = 0
+        var albums: [Album] = []
+        var seen = Set<String>()
+        while true {
+            let reply = try await request("getAlbumList2", [
+                "type": "byYear", "fromYear": String(year), "toYear": String(year - 1),
+                "size": String(pageSize), "offset": String(offset)
+            ])
+            let rows = reply.albumList2?.album ?? []
+            let unique = rows.filter { seen.insert($0.id).inserted }
+            albums.append(contentsOf: unique.filter { $0.releaseDate.isRecent(asOf: now) })
+            guard rows.count == pageSize, !unique.isEmpty else { break }
+            offset += rows.count
+        }
+        return albums.sorted {
+            $0.releaseDate == $1.releaseDate
+                ? $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                : $0.releaseDate > $1.releaseDate
+        }
+    }
+
+    func savePlaylist(_ name: String, tracks: [Track]) async throws {
+        guard !tracks.isEmpty, tracks.allSatisfy({ $0.localURL == nil }) else {
+            throw MusicError(message: "Server playlists can only contain songs from the connected library.")
+        }
+        let fields = [URLQueryItem(name: "name", value: name)] +
+            tracks.map { URLQueryItem(name: "songId", value: $0.id) }
+        _ = try await request("createPlaylist", form: fields)
+    }
+
+    var historyKey: String {
+        let digest = SHA256.hash(data: Data((root.absoluteString + "\n" + username).utf8))
+        return "server-history-" + digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func recentlyPlayedAlbums(from history: [Track]) async -> [Album] {
+        var seenAlbums = Set<String>()
+        var albums: [Album] = []
+        let tracks = Array(history.prefix(48))
+        for offset in stride(from: 0, to: tracks.count, by: 6) {
+            if Task.isCancelled { return [] }
+            let batch = tracks[offset..<min(offset + 6, tracks.count)]
+            let matches = await withTaskGroup(of: (Int, String?).self, returning: [String].self) { group in
+                for (index, track) in batch.enumerated() {
+                    group.addTask {
+                        if let albumID = track.albumId, !albumID.isEmpty { return (index, albumID) }
+                        let result = try? await request("getSong", ["id": track.id], timeout: 4)
+                        return (index, result?.song?.albumId)
+                    }
+                }
+                var ordered = Array<String?>(repeating: nil, count: batch.count)
+                for await (index, id) in group { ordered[index] = id }
+                return ordered.compactMap { $0 }.filter { !$0.isEmpty }
+            }
+            let fresh = matches.filter { seenAlbums.insert($0).inserted }
+            let details = await withTaskGroup(of: (Int, Album?).self, returning: [Album].self) { group in
+                for (index, id) in fresh.enumerated() {
+                    group.addTask {
+                        let detail = try? await AlbumDetailCache.shared.detail(on: self, id: id)
+                        return (index, detail?.record)
+                    }
+                }
+                var ordered = Array<Album?>(repeating: nil, count: fresh.count)
+                for await (index, album) in group { ordered[index] = album }
+                return ordered.compactMap { $0 }
+            }
+            albums.append(contentsOf: details)
+            if albums.count >= 8 { break }
+        }
+        return Array(albums.prefix(8))
+    }
+
+    func featuredAlbums(for artist: Artist, beside existing: [Album]) async -> [Album] {
+        let result = try? await request("search3", [
+            "query": artist.name, "artistCount": "0", "albumCount": "0", "songCount": "120"
+        ], timeout: 6)
+        var seen = Set(existing.map(\.id))
+        let name = ReleaseCatalog.normalizedName(artist.name)
+        let ids = (result?.searchResult3?.song ?? []).compactMap { track -> String? in
+            guard let id = track.albumId,
+                  (track.artistId == artist.id || track.artists?.contains { $0.id == artist.id } == true ||
+                    (track.artistId == nil && track.artist.map(ReleaseCatalog.normalizedName) == name)),
+                  seen.insert(id).inserted else { return nil }
+            return id
+        }
+        return await withTaskGroup(of: Album?.self, returning: [Album].self) { group in
+            for id in ids.prefix(12) {
+                group.addTask { try? await request("getAlbum", ["id": id], timeout: 5).album?.record }
+            }
+            var albums: [Album] = []
+            for await result in group {
+                if let result, result.section(for: artist) == .featured { albums.append(result) }
+            }
+            return albums
+        }
+    }
+
+    func catalogTracks(from albums: [Album]) async throws -> [Track] {
+        var tracks: [Track] = []
+        var seen = Set<String>()
+        for offset in stride(from: 0, to: albums.count, by: 4) {
+            let count = min(4, albums.count - offset)
+            let group = try await withThrowingTaskGroup(of: (Int, [Track]).self) { group in
+                for relativeIndex in 0..<count {
+                    let albumID = albums[offset + relativeIndex].id
+                    group.addTask {
+                        let response = try await request("getAlbum", ["id": albumID])
+                        guard let album = response.album else {
+                            throw MusicError(message: "The server didn’t return one of the artist’s albums.")
+                        }
+                        return (relativeIndex, album.song ?? [])
+                    }
+                }
+                var ordered = Array(repeating: [Track](), count: count)
+                for try await (relativeIndex, songs) in group { ordered[relativeIndex] = songs }
+                return ordered.flatMap { $0 }
+            }
+            tracks.append(contentsOf: group.filter { $0.isVideo != true && seen.insert($0.id).inserted })
+        }
+        return tracks
+    }
+
+    func coverData(_ id: String, size: Int?) async -> Data? {
+        var parameters = ["id": id]
+        if let size { parameters["size"] = String(size) }
+        guard let url = url("getCoverArt", parameters) else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        let coverRequest = request
+        let key = historyKey + "|" + id + "|" + (size.map(String.init) ?? "original")
+        return await CoverCache.shared.data(for: key) {
+            guard let (bytes, response) = try? await Self.session.data(for: coverRequest),
+                  (response as? HTTPURLResponse)?.statusCode == 200, bytes.count < 24_000_000,
+                  CGImageSourceCreateWithData(bytes as CFData, nil) != nil else { return nil }
+            return bytes
+        }
+    }
+
+    func artwork(_ id: String, size: Int) async -> NSImage? {
+        guard let data = await coverData(id, size: size) else { return nil }
+        return NSImage(data: data)
+    }
+}
+
+enum SavedServer {
+    private static func identity(_ account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "local.soundshelf.dev") + ".server",
+            kSecAttrAccount as String: account
+        ]
+    }
+
+    static func read() throws -> Server? {
+        try read(Server.self, account: "selected-server")
+    }
+
+    static func additional() throws -> [Server] {
+        try read([Server].self, account: "other-servers") ?? []
+    }
+
+    private static func read<Value: Decodable>(_ type: Value.Type, account: String) throws -> Value? {
+        var query = identity(account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        try check(status)
+        guard let data = result as? Data else {
+            throw MusicError(message: "SoundShelf couldn’t read the saved server from Keychain.")
+        }
+        return try JSONDecoder().decode(type, from: data)
+    }
+
+    static func save(_ server: Server) throws {
+        if let selected = try read(), selected.historyKey != server.historyKey {
+            var others = try additional()
+            others.removeAll { $0.historyKey == selected.historyKey }
+            others.insert(selected, at: 0)
+            try write(others, account: "other-servers")
+        }
+        try write(server, account: "selected-server")
+    }
+
+    private static func write<Value: Encodable>(_ value: Value, account: String) throws {
+        let data = try JSONEncoder().encode(value)
+        let attributes = [kSecValueData as String: data]
+        let status = SecItemUpdate(identity(account) as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var query = identity(account)
+            query[kSecValueData as String] = data
+            query[kSecAttrLabel as String] = "SoundShelf Music Servers"
+            try check(SecItemAdd(query as CFDictionary, nil))
+        } else {
+            try check(status)
+        }
+    }
+
+    static func forget(_ server: Server) throws {
+        let others = try additional()
+        let remaining = others.filter { $0.historyKey != server.historyKey }
+        if remaining.count != others.count {
+            try write(remaining, account: "other-servers")
+        }
+        if try read()?.historyKey == server.historyKey {
+            let status = SecItemDelete(identity("selected-server") as CFDictionary)
+            if status != errSecItemNotFound { try check(status) }
+        }
+    }
+
+    private static func check(_ status: OSStatus) throws {
+        guard status == errSecSuccess else {
+            throw MusicError(message: "SoundShelf couldn’t access Keychain (\(status)).")
+        }
+    }
+}
+
+@MainActor final class Library: ObservableObject {
+    enum MacTransition: String, CaseIterable, Identifiable {
+        case standard = "Standard", gapless = "Gapless", crossfade = "Crossfade"
+        var id: Self { self }
+    }
+
+    enum RepeatMode: String, CaseIterable, Identifiable {
+        case off = "Repeat Off", all = "Repeat Queue", one = "Repeat Song"
+        var id: Self { self }
+    }
+
+    enum Page: String, CaseIterable, Identifiable {
+        case home = "Home", search = "Search", artists = "Artists", albums = "Albums"
+        case songs = "Songs", files = "Local Files", settings = "Settings"
+        case genres = "Genres", playlists = "Playlists", favorites = "Favorites", history = "History"
+        case decades = "Decades", folders = "Folders"
+        var id: Self { self }
+        var icon: String {
+            switch self {
+            case .home: "house"
+            case .search: "magnifyingglass"
+            case .artists: "person.2"
+            case .albums: "square.stack"
+            case .songs: "music.note"
+            case .genres: "guitars"
+            case .playlists: "music.note.list"
+            case .favorites: "heart"
+            case .history: "clock.arrow.circlepath"
+            case .decades: "calendar"
+            case .folders: "folder.fill"
+            case .files: "folder"
+            case .settings: "gearshape"
+            }
+        }
+    }
+
+    enum Route: Hashable {
+        case page(Page), album(Album), artist(Artist), playlist(MusicPlaylist), genre(LibraryGenre)
+        case decade(Int), directory(id: String, title: String)
+
+        enum Key: Hashable {
+            case page(Page), album(String), artist(String), playlist(String), genre(String), decade(Int), directory(String)
+        }
+
+        var key: Key {
+            switch self {
+            case .page(let page): .page(page)
+            case .album(let album): .album(album.id)
+            case .artist(let artist): .artist(artist.id)
+            case .playlist(let playlist): .playlist(playlist.id)
+            case .genre(let genre): .genre(genre.id)
+            case .decade(let year): .decade(year)
+            case .directory(let id, _): .directory(id)
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .page(let page): page.rawValue
+            case .album(let album): album.name
+            case .artist(let artist): artist.name
+            case .playlist(let playlist): playlist.name
+            case .genre(let genre): genre.value
+            case .decade(let year): "\(year)s"
+            case .directory(_, let title): title
+            }
+        }
+
+        var needsServer: Bool {
+            switch self {
+            case .page(.home), .page(.search), .page(.files), .page(.settings): false
+            default: true
+            }
+        }
+    }
+
+    @Published private(set) var route = Route.page(.home)
+    @Published private(set) var recentRoutes: [Route] = [.page(.home)]
+    @Published private(set) var backStack: [Route] = []
+    @Published private(set) var forwardStack: [Route] = []
+    @Published private(set) var profile: Server?
+    @Published private(set) var otherServers: [Server] = []
+    @Published private(set) var restoring = false
+    @Published private(set) var readingSavedPassword = false
+    var connectionStatus: String { readingSavedPassword ? "Reading saved password…" : "Connecting…" }
+    @Published private(set) var revision = 0
+    @Published private(set) var playlistRevision = 0
+    @Published private(set) var history: [Track] = []
+    @Published private(set) var homeReleases: [HomeRelease] = []
+    @Published private(set) var checkingHomeReleases = false
+    @Published private(set) var homeReleasesIncomplete = false
+    @Published private(set) var homeReleaseProgress: (checked: Int, total: Int)?
+    private var homeReleaseScan: UUID?
+
+    private struct ReleaseSnapshot: Codable {
+        let artists: [String]
+        let savedAt: Date
+        let releases: [ArtistRelease]
+    }
+
+    @Published private(set) var favoriteOverrides: [String: Bool] = [:]
+    @Published private(set) var favoriteRevision = 0
+    @Published private(set) var ratingOverrides: [String: Int] = [:]
+    private var songMutations = Set<String>()
+    @Published var files: [Track] = []
+    @Published var searchText = ""
+    @Published private(set) var searchFocusRequest = 0
+    @Published var notice: String?
+    @Published var server: Server?
+    @Published private(set) var serverName: String?
+    @Published var queue: [Track] = []
+    @Published var index: Int?
+    @Published var playing = false
+    @Published var position = 0.0
+    @Published var length = 0.0
+    @Published var volume = 0.8 { didSet { updateMacVolume() } }
+    @Published var replayGainEnabled = UserDefaults.standard.bool(forKey: "mac-replay-gain") {
+        didSet {
+            UserDefaults.standard.set(replayGainEnabled, forKey: "mac-replay-gain")
+            updateMacVolume()
+        }
+    }
+    @Published var showQueue = false
+    @Published var repeatMode: RepeatMode = .off {
+        didSet {
+            prepareAutoplay()
+            prepareNextCast()
+            prepareMacUpcoming()
+        }
+    }
+    @Published var macTransition = MacTransition(rawValue: UserDefaults.standard.string(forKey: "mac-transition") ?? "") ?? .gapless {
+        didSet {
+            UserDefaults.standard.set(macTransition.rawValue, forKey: "mac-transition")
+            clearMacUpcoming()
+            prepareMacUpcoming()
+        }
+    }
+    @Published var equalizerEnabled = UserDefaults.standard.bool(forKey: "equalizer-enabled") {
+        didSet {
+            UserDefaults.standard.set(equalizerEnabled, forKey: "equalizer-enabled")
+            applyEqualizer()
+        }
+    }
+    @Published var equalizerGains: [Double] = {
+        let gains = UserDefaults.standard.array(forKey: "equalizer-bands") as? [Double] ?? []
+        return gains.count == EqualizerTap.frequencies.count ? gains : Array(repeating: 0, count: EqualizerTap.frequencies.count)
+    }()
+    private var equalizerRevision = 0
+    @Published var crossfadeSeconds = UserDefaults.standard.object(forKey: "mac-crossfade") as? Double ?? 4 {
+        didSet { UserDefaults.standard.set(crossfadeSeconds, forKey: "mac-crossfade") }
+    }
+    @Published private(set) var radioActive = false
+    @Published private(set) var shuffleEnabled = false
+    @Published private(set) var autoplayTracks: [RelatedTrack] = []
+    @Published private(set) var autoplayLoading = false
+    private var autoplaySeed: Track?
+    private var autoplayTask: Task<Void, Never>?
+    private var waitingForAutoplay = false
+
+    private static let selectedOutputKey = "selected-dlna-output"
+    private static let selectedOutputAddressKey = "selected-dlna-description"
+    private var preferredOutput = UserDefaults.standard.string(forKey: Library.selectedOutputKey)
+    @Published private(set) var restoringOutput = false
+    @Published private(set) var renderer: DLNARenderer?
+    @Published private var verifiedOutputs: [DLNARenderer] = []
+    private static let knownOutputKey = "known-dlna-output-addresses"
+    private var outputVerifiedAt: [String: ContinuousClock.Instant] = [:]
+
+    var outputs: [DLNARenderer] {
+        let now = ContinuousClock.now
+        return verifiedOutputs.filter { device in
+            outputVerifiedAt[device.rememberedID].map { $0.duration(to: now) < .seconds(8) } ?? false
+        }
+    }
+    @Published private(set) var scanningOutputs = false
+    private var lastOutputScan: ContinuousClock.Instant?
+    @Published private(set) var outputError: String?
+    @Published private(set) var outputBusy = false
+    @Published private(set) var preparingCast = false
+    private let dlna = DLNAPlaybackSession()
+    @Published private(set) var receiverVolume: Double?
+    private var receiverVolumeRange: DLNAVolumeRange?
+    private var confirmedReceiverVolume: Int?
+    private var pendingReceiverVolume: Int?
+    private var volumeMonitor: Task<Void, Never>?
+    private var volumeWriter: Task<Void, Never>?
+    private var player = AVQueuePlayer()
+    private struct MacUpcoming {
+        let index: Int
+        let item: AVPlayerItem
+        let overlap: AVQueuePlayer?
+    }
+    private var macUpcoming: MacUpcoming?
+    private var macCurrentItem: AVPlayerItem?
+    @Published private var macStreamDetails: AudioStreamDetails?
+    private var fadeBeginning: Double?
+    private var fadeDuration = 0.0
+    private var currentItemObserver: NSKeyValueObservation?
+    private var timeObserver: Any?
+    private var endObserver: NSObjectProtocol?
+    private var itemObserver: NSKeyValueObservation?
+    @Published private var audioLevels: (url: URL, trace: AudioLevelTrace)?
+    private var playbackObserver: NSKeyValueObservation?
+
+    fileprivate var currentAudioLevels: AudioLevelTrace? {
+        guard let audioLevels, current?.localURL == audioLevels.url else { return nil }
+        return audioLevels.trace
+    }
+
+    fileprivate func prepareAudioLevels(for url: URL?) async {
+        guard let url, audioLevels?.url != url, let trace = await AudioLevelTrace.sample(url),
+              !Task.isCancelled, current?.localURL == url else { return }
+        audioLevels = (url, trace)
+    }
+    private var attemptedRestore = false
+    private var recordedCurrentTrack = false
+    var current: Track? { index.flatMap { queue.indices.contains($0) ? queue[$0] : nil } }
+    var sourceDetails: AudioStreamDetails? {
+        guard let current else { return nil }
+        return AudioStreamDetails(
+            format: current.suffix?.uppercased() ?? current.contentType?.replacingOccurrences(of: "audio/", with: "").uppercased(),
+            kilobitsPerSecond: current.bitRate.flatMap { $0 > 0 ? $0 : nil }
+        )
+    }
+
+    var streamDetails: AudioStreamDetails? {
+        if renderer != nil {
+            guard let relay = dlna.relay, let current else { return nil }
+            let rate = current.duration.flatMap { AudioStreamDetails.kbps(Double(relay.byteCount) * 8 / $0) }
+            return AudioStreamDetails(format: sourceDetails?.format, kilobitsPerSecond: rate)
+        }
+        return macCurrentItem == nil ? nil : macStreamDetails
+    }
+
+    var firstUpcoming: Int { index.map { $0 + 1 } ?? 0 }
+
+    var autoplayPreview: ArraySlice<RelatedTrack> {
+        guard repeatMode == .off else { return [] }
+        return autoplayTracks.prefix(max(0, 10 - (queue.count - firstUpcoming)))
+    }
+    var macAudioPlayer: AVPlayer { player }
+    var canStartPlayback: Bool { (!outputBusy || preparingCast) && !restoringOutput }
+    var canSelectOutput: Bool { !outputBusy || preparingCast }
+    var canAdvance: Bool {
+        guard !queue.isEmpty, canStartPlayback else { return false }
+        return firstUpcoming < queue.count || repeatMode == .all || (repeatMode == .off && !autoplayTracks.isEmpty)
+    }
+
+    init() {
+        restoringOutput = preferredOutput != nil
+        if let data = UserDefaults.standard.data(forKey: "local-library"),
+           let tracks = try? JSONDecoder().decode([Track].self, from: data) { files = tracks }
+        updateMacVolume()
+        attachMacObservers()
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
+        ) { [weak self] event in
+            guard let item = event.object as? AVPlayerItem else { return }
+            let finished = ObjectIdentifier(item)
+            MainActor.assumeIsolated {
+                guard let self, self.renderer == nil, !self.outputBusy, let current = self.macCurrentItem,
+                      ObjectIdentifier(current) == finished else { return }
+                self.endMacTrack()
+            }
+        }
+    }
+
+    private func attachMacObservers() {
+        currentItemObserver = player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.adoptGaplessItem() }
+        }
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.06, preferredTimescale: 600), queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.renderer == nil, !self.outputBusy else { return }
+                self.adoptGaplessItem()
+                let time = self.player.currentTime().seconds
+                if time.isFinite { self.position = max(0, time) }
+                self.applyCrossfade(at: time)
+                if let duration = self.player.currentItem?.duration.seconds, duration.isFinite, duration > 0 {
+                    self.length = duration
+                }
+            }
+        }
+        playbackObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self, self.renderer == nil, !self.outputBusy else { return }
+                self.playing = self.player.timeControlStatus != .paused
+                if self.player.timeControlStatus == .playing { self.recordListening() }
+            }
+        }
+    }
+
+    func importFiles(_ urls: [URL]) async {
+        var additions: [Track] = []
+        var known = Set(files.map(\.id))
+        for url in urls {
+            let url = url.standardizedFileURL
+            guard known.insert(url.absoluteString).inserted else { continue }
+            let asset = AVURLAsset(url: url)
+            guard let tracks = try? await asset.loadTracks(withMediaType: .audio), !tracks.isEmpty else { continue }
+            let metadata = (try? await asset.load(.commonMetadata)) ?? []
+            var tags: [AVMetadataKey: String] = [:]
+            for item in metadata {
+                if let key = item.commonKey, let value = try? await item.load(.stringValue) {
+                    tags[key] = value
+                }
+            }
+            let duration = (try? await asset.load(.duration))?.seconds
+            additions.append(Track(
+                id: url.absoluteString, title: tags[.commonKeyTitle] ?? url.deletingPathExtension().lastPathComponent,
+                artist: tags[.commonKeyArtist], album: tags[.commonKeyAlbumName],
+                duration: duration.flatMap { $0.isFinite ? $0 : nil }
+            ))
+        }
+        let existing = Set(files.map(\.id))
+        files.append(contentsOf: additions.filter { !existing.contains($0.id) })
+        saveFiles()
+        if urls.count > 0 && additions.isEmpty { notice = "No new playable audio files were added." }
+        navigate(.page(.files))
+    }
+
+    func removeLocal(_ track: Track) {
+        files.removeAll { $0.id == track.id }
+        saveFiles()
+    }
+
+    private func saveFiles() {
+        if let data = try? JSONEncoder().encode(files) { UserDefaults.standard.set(data, forKey: "local-library") }
+    }
+
+    var section: Page {
+        for candidate in [route] + backStack.reversed() {
+            if case .page(let page) = candidate { return page }
+        }
+        return .home
+    }
+
+    func navigate(_ next: Route) {
+        guard next.key != route.key else { return }
+        backStack.append(route)
+        forwardStack = []
+        show(next)
+    }
+
+    private func show(_ next: Route) {
+        recentRoutes.removeAll { $0.key == next.key }
+        recentRoutes.append(next)
+        if recentRoutes.count > 8 { recentRoutes.removeFirst() }
+        route = next
+    }
+
+    func focusSearch() {
+        searchFocusRequest += 1
+        navigate(.page(.search))
+    }
+
+    func openArtist(_ name: String, id: String? = nil, catalogID: UUID? = nil) async {
+        let origin = server
+        let from = route
+        if let id, !id.isEmpty, origin != nil {
+            let artist = Artist(id: id, name: name, coverArt: nil, albumCount: nil, musicBrainzId: catalogID?.uuidString)
+            if case .artist(let current) = route, current.id == artist.id { return }
+            navigate(.artist(artist))
+            return
+        }
+
+        if let origin {
+            let results = try? await origin.request("search3", [
+                "query": name, "artistCount": "50", "albumCount": "0", "songCount": "0"
+            ], timeout: 5).searchResult3?.artist
+            guard !Task.isCancelled, server?.historyKey == origin.historyKey, route == from else { return }
+            let matchingID = catalogID.flatMap { id in
+                results?.first { $0.musicBrainzId.flatMap(UUID.init(uuidString:)) == id }
+            }
+            let target = ReleaseCatalog.normalizedName(name)
+            let exact = results?.filter { ReleaseCatalog.normalizedName($0.name) == target } ?? []
+            let artists = exact.filter { artist in
+                guard let catalogID, let linked = artist.musicBrainzId.flatMap(UUID.init(uuidString:)) else { return true }
+                return linked == catalogID
+            }
+            if let artist = matchingID ?? (artists.count == 1 ? artists.first : nil) {
+                if case .artist(let current) = route, current.id == artist.id { return }
+                navigate(.artist(artist))
+                return
+            }
+        }
+        if let catalogID {
+            let url = URL(string: "https://musicbrainz.org/artist/" + catalogID.uuidString.lowercased())!
+            NSWorkspace.shared.open(url)
+        } else {
+            searchText = name
+            focusSearch()
+        }
+    }
+
+    func goBack() {
+        guard let previous = backStack.popLast() else { return }
+        forwardStack.append(route)
+        show(previous)
+    }
+
+    func goForward() {
+        guard let next = forwardStack.popLast() else { return }
+        backStack.append(route)
+        show(next)
+    }
+
+    func restore() async {
+        guard !attemptedRestore else { return }
+        attemptedRestore = true
+        restoring = true
+        readingSavedPassword = true
+        do {
+            let saved = try await Task.detached { try SavedServer.read() }.value
+            if server == nil { profile = saved }
+        } catch {
+            if server == nil { notice = error.localizedDescription }
+        }
+        readingSavedPassword = false
+        restoring = false
+        if !Task.isCancelled { await reconnectSavedServer() }
+    }
+
+    func reconnectSavedServer() async {
+        guard let profile, server == nil, !restoring else { return }
+        restoring = true
+        notice = nil
+        defer { restoring = false }
+        do {
+            let ping = try await profile.pingForReconnect()
+            try Task.checkCancellation()
+            apply(profile, name: ping.type)
+        } catch is CancellationError {
+            return
+        } catch {
+            notice = "Couldn’t reconnect to the saved server. \(error.localizedDescription)"
+        }
+    }
+
+    func connect(_ candidate: Server, remember: Bool) async throws {
+        let ping = try await candidate.request("ping")
+        guard !outputBusy else { throw MusicError(message: "Wait for the current playback change to finish.") }
+        if remember {
+            try await Task.detached { try SavedServer.save(candidate) }.value
+            profile = candidate
+        }
+        apply(candidate, name: ping.type)
+        navigate(.page(.home))
+    }
+
+    func loadOtherServers() async {
+        do {
+            let servers = try await Task.detached { try SavedServer.additional() }.value
+            otherServers = servers.filter { $0.historyKey != profile?.historyKey }
+        } catch {
+            notice = "Couldn’t load the other saved servers. \(error.localizedDescription)"
+        }
+    }
+
+    func switchServer(_ selected: Server) async {
+        guard !restoring, !outputBusy else { return }
+        restoring = true
+        defer { restoring = false }
+        do {
+            let ping = try await selected.pingForReconnect()
+            guard !outputBusy else { throw MusicError(message: "Wait for the current playback change to finish.") }
+            try await Task.detached { try SavedServer.save(selected) }.value
+            profile = selected
+            apply(selected, name: ping.type)
+            navigate(.page(.home))
+        } catch {
+            notice = "Couldn’t switch music servers. \(error.localizedDescription)"
+        }
+    }
+
+    func forget(_ selected: Server) async throws {
+        try await Task.detached { try SavedServer.forget(selected) }.value
+        if profile?.historyKey == selected.historyKey { profile = nil }
+        otherServers.removeAll { $0.historyKey == selected.historyKey }
+    }
+
+    func disconnect() {
+        guard server != nil, !outputBusy else { return }
+        server = nil
+        serverName = nil
+        clearHomeReleases()
+        history = []
+        favoriteOverrides = [:]
+        ratingOverrides = [:]
+        clearRemotePlayback()
+        resetNavigation()
+        revision += 1
+    }
+
+    private func apply(_ candidate: Server, name: String?) {
+        if server != nil {
+            clearRemotePlayback()
+            resetNavigation()
+        }
+        serverName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if serverName?.isEmpty == true { serverName = nil }
+        server = candidate
+        clearHomeReleases()
+        history = UserDefaults.standard.data(forKey: candidate.historyKey)
+            .flatMap { try? JSONDecoder().decode([Track].self, from: $0) } ?? []
+        favoriteOverrides = [:]
+        ratingOverrides = [:]
+        notice = nil
+        revision += 1
+    }
+
+    private func clearHomeReleases() {
+        homeReleaseScan = nil
+        homeReleases = []
+        checkingHomeReleases = false
+        homeReleasesIncomplete = false
+        homeReleaseProgress = nil
+    }
+
+    func loadHomeReleases(refresh: Bool = false) async {
+        guard let server, !checkingHomeReleases else { return }
+        let scan = UUID()
+        homeReleaseScan = scan
+        checkingHomeReleases = true
+        homeReleasesIncomplete = false
+        homeReleaseProgress = nil
+        defer {
+            if homeReleaseScan == scan {
+                checkingHomeReleases = false
+                homeReleaseProgress = nil
+            }
+        }
+
+        let cacheKey = "new-release-albums:" + server.historyKey
+        let cached = UserDefaults.standard.data(forKey: cacheKey)
+            .flatMap { try? JSONDecoder().decode(ReleaseSnapshot.self, from: $0) }
+        let savedReleases = cached?.releases.filter { $0.date.isRecent() } ?? []
+        if homeReleases.isEmpty {
+            homeReleases = HomeRelease.merge(albums: [], catalog: savedReleases)
+        }
+
+        async let owned = try? server.newLibraryReleases()
+        async let index = try? server.request("getArtists")
+        let local = await owned
+        guard homeReleaseScan == scan, !Task.isCancelled else { return }
+        if let local {
+            let visibleCatalog = homeReleases.compactMap(\.catalog)
+            homeReleases = HomeRelease.merge(albums: local, catalog: visibleCatalog)
+        }
+        guard let reply = await index else {
+            if homeReleaseScan == scan && !Task.isCancelled { homeReleasesIncomplete = true }
+            return
+        }
+        guard homeReleaseScan == scan, !Task.isCancelled else { return }
+        let artists = (reply.artists?.index?.flatMap(\.artist) ?? []).filter {
+            let name = ReleaseCatalog.normalizedName($0.name)
+            return !name.isEmpty && name != "various artists" && name != "[unknown]"
+        }
+        let artistKeys = artists.map { "\($0.id)|\($0.musicBrainzId ?? $0.name)" }.sorted()
+        let sameArtists = cached?.artists == artistKeys
+        let former = sameArtists ? savedReleases : []
+        if cached != nil && !sameArtists {
+            homeReleases = HomeRelease.merge(albums: local ?? [], catalog: [])
+        }
+        if !refresh, let cached, sameArtists, Date.now.timeIntervalSince(cached.savedAt) < 21600 {
+            homeReleasesIncomplete = local == nil
+            return
+        }
+
+        let priority = Set(history.prefix(30).compactMap(\.artist).map(ReleaseCatalog.normalizedName))
+            .union((local ?? []).compactMap(\.artist).map(ReleaseCatalog.normalizedName))
+        let ordered = artists.sorted {
+            let left = priority.contains(ReleaseCatalog.normalizedName($0.name))
+            let right = priority.contains(ReleaseCatalog.normalizedName($1.name))
+            if left != right { return left }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+
+        let scanStarted = Date.now
+        let albums = local ?? []
+        let batchSize = 40
+        let batches = stride(from: 0, to: ordered.count, by: batchSize).map {
+            Array(ordered[$0..<min($0 + batchSize, ordered.count)])
+        }
+        var releases: [ArtistRelease] = []
+        var coveredArtists = 0
+        homeReleaseProgress = (0, ordered.count)
+
+        func collect(_ batches: [[Artist]]) async -> [[Artist]] {
+            var failed: [[Artist]] = []
+            await withTaskGroup(of: ([Artist], [ArtistRelease]?).self) { group in
+                var pending = batches.makeIterator()
+                func submit(_ batch: [Artist]) {
+                    group.addTask {
+                        let entries = try? await ReleaseCatalog.shared.recentReleases(
+                            for: batch, on: server, ownedAlbums: albums
+                        )
+                        return (batch, entries)
+                    }
+                }
+                for _ in 0..<2 { if let batch = pending.next() { submit(batch) } }
+                for await (batch, entries) in group {
+                    guard homeReleaseScan == scan, !Task.isCancelled else {
+                        group.cancelAll()
+                        return
+                    }
+                    if let entries {
+                        releases += entries
+                        coveredArtists += batch.count
+                        homeReleaseProgress = (coveredArtists, ordered.count)
+                        homeReleases = HomeRelease.merge(albums: albums, catalog: releases + former)
+                    } else {
+                        failed.append(batch)
+                    }
+                    if let next = pending.next() { submit(next) }
+                }
+            }
+            return failed
+        }
+
+        let failed = await collect(batches)
+        guard homeReleaseScan == scan, !Task.isCancelled else { return }
+        if !failed.isEmpty, failed.count < batches.count {
+            // Retry only the unfinished part, in smaller queries.
+            let retryBatches = failed.flatMap { batch -> [[Artist]] in
+                let middle = max(1, batch.count / 2)
+                return [Array(batch.prefix(middle)), Array(batch.dropFirst(middle))].filter { !$0.isEmpty }
+            }
+            _ = await collect(retryBatches)
+        }
+        guard homeReleaseScan == scan, !Task.isCancelled else { return }
+        let incomplete = coveredArtists < ordered.count
+        homeReleases = HomeRelease.merge(albums: albums, catalog: incomplete ? releases + former : releases)
+        homeReleasesIncomplete = incomplete || local == nil
+        let seconds = Date.now.timeIntervalSince(scanStarted)
+        Logger(subsystem: "local.soundshelf.player", category: "releases").notice(
+            "Release scan covered \(coveredArtists, privacy: .public)/\(ordered.count, privacy: .public) artists in \(seconds, privacy: .public) seconds"
+        )
+        if !incomplete {
+            var seen = Set<UUID>()
+            let saved = ReleaseSnapshot(artists: artistKeys, savedAt: .now,
+                                        releases: releases.filter { seen.insert($0.id).inserted })
+            if let data = try? JSONEncoder().encode(saved) { UserDefaults.standard.set(data, forKey: cacheKey) }
+        }
+    }
+
+    private func resetNavigation() {
+        backStack = []
+        forwardStack = []
+        recentRoutes = [.page(.home)]
+        route = .page(.home)
+    }
+
+    var savableQueue: [Track] {
+        let active = Array(queue.dropFirst(index ?? 0))
+        return server != nil && active.allSatisfy { $0.localURL == nil } ? active : []
+    }
+
+    func saveQueue(_ tracks: [Track], as name: String) async {
+        guard let server else { return }
+        do {
+            try await createPlaylist(tracks, as: name, on: server)
+            notice = "Saved “\(name)” to Playlists."
+        } catch {
+            notice = "Couldn’t save the playlist. \(error.localizedDescription)"
+        }
+    }
+
+    func createPlaylist(_ tracks: [Track], as name: String, on server: Server) async throws {
+        guard self.server?.historyKey == server.historyKey else {
+            throw MusicError(message: "Reconnect to the playlist’s music server.")
+        }
+        try await server.savePlaylist(name, tracks: tracks)
+        if self.server?.historyKey == server.historyKey { playlistRevision += 1 }
+    }
+
+    func addToPlaylist(_ track: Track, playlist: MusicPlaylist) async throws {
+        guard let server, track.localURL == nil else {
+            throw MusicError(message: "Connect to the song’s music server to add it to a playlist.")
+        }
+        _ = try await server.request("updatePlaylist", form: [
+            URLQueryItem(name: "playlistId", value: playlist.id),
+            URLQueryItem(name: "songIdToAdd", value: track.id)
+        ])
+        if self.server?.historyKey == server.historyKey { playlistRevision += 1 }
+    }
+
+    func setFavorite(_ track: Track, to value: Bool) async {
+        await annotate(track, endpoint: value ? "star" : "unstar", parameters: ["id": track.id]) {
+            favoriteOverrides[track.id] = value
+            favoriteRevision += 1
+        }
+    }
+
+    func setRating(_ track: Track, to value: Int) async {
+        await annotate(track, endpoint: "setRating", parameters: ["id": track.id, "rating": String(value)]) {
+            ratingOverrides[track.id] = value
+        }
+    }
+
+    private func annotate(_ track: Track, endpoint: String, parameters: [String: String],
+                          update: @MainActor () -> Void) async {
+        guard let server, track.localURL == nil else { return }
+        let key = server.historyKey + track.id
+        guard songMutations.insert(key).inserted else { return }
+        defer { songMutations.remove(key) }
+        do {
+            _ = try await server.request(endpoint, parameters)
+            if self.server?.historyKey == server.historyKey { update() }
+        } catch {
+            notice = "Couldn’t update the song. \(error.localizedDescription)"
+        }
+    }
+
+    private func recordListening() {
+        guard !recordedCurrentTrack, let track = current, track.localURL == nil, let server else { return }
+        recordedCurrentTrack = true
+        history.removeAll { $0.id == track.id }
+        history.insert(track, at: 0)
+        if history.count > 100 { history.removeLast(history.count - 100) }
+        if let data = try? JSONEncoder().encode(history) {
+            UserDefaults.standard.set(data, forKey: server.historyKey)
+        }
+    }
+
+    private func clearRemotePlayback() {
+        guard queue.contains(where: { $0.localURL == nil }) else { return }
+        radioActive = false
+        resetAutoplay()
+        clearNextCast()
+        stopRelay()
+        if let renderer {
+            outputBusy = true
+            Task {
+                _ = try? await renderer.call("Stop")
+                outputBusy = false
+            }
+        }
+        clearMacUpcoming()
+        player.pause()
+        playing = false
+        player.removeAllItems()
+        macCurrentItem = nil
+        queue = []
+        index = nil
+        position = 0
+        length = 0
+    }
+
+    func play(_ tracks: [Track], at index: Int = 0) {
+        guard canStartPlayback, tracks.indices.contains(index), let url = playableURL(for: tracks[index]) else { return }
+        radioActive = false
+        resetAutoplay()
+        if shuffleEnabled {
+            queue = Array(tracks.prefix(index + 1)) + tracks.dropFirst(index + 1).shuffled()
+        } else {
+            queue = tracks
+        }
+        start(index, url: url)
+    }
+
+    func enqueue(_ tracks: [Track], next: Bool = false) {
+        guard !tracks.isEmpty else { return }
+        let shouldStart = waitingForAutoplay
+        let insertion = next ? firstUpcoming : queue.count
+        resetAutoplay()
+        queue.insert(contentsOf: shuffleEnabled && !next ? tracks.shuffled() : tracks, at: insertion)
+        showQueue = true
+        if shouldStart { start(firstUpcoming) }
+        else {
+            prepareAutoplay()
+            prepareNextCast()
+            prepareMacUpcoming()
+        }
+    }
+
+    func addNext(_ track: Track) {
+        enqueue([track], next: true)
+    }
+
+    func changeUpcoming(at source: Int, to destination: Int?) {
+        guard source >= firstUpcoming, queue.indices.contains(source) else { return }
+        if let destination {
+            guard destination >= firstUpcoming, queue.indices.contains(destination), source != destination else { return }
+            queue.insert(queue.remove(at: source), at: destination)
+        } else {
+            queue.remove(at: source)
+        }
+        resetAutoplay()
+        prepareAutoplay()
+        prepareNextCast()
+        prepareMacUpcoming()
+    }
+
+    func cycleRepeat() {
+        switch repeatMode {
+        case .off: repeatMode = .all
+        case .all: repeatMode = .one
+        case .one: repeatMode = .off
+        }
+    }
+
+    func toggleShuffle() {
+        shuffleEnabled.toggle()
+        guard shuffleEnabled, queue.count - firstUpcoming > 1 else { return }
+        let upcoming = queue[firstUpcoming...].shuffled()
+        queue.replaceSubrange(firstUpcoming..., with: upcoming)
+        resetAutoplay()
+        prepareNextCast()
+        prepareMacUpcoming()
+    }
+
+    func startRadio(_ seed: Track) {
+        guard seed.localURL == nil, server != nil, canStartPlayback else { return }
+        play([seed])
+        radioActive = true
+        prepareAutoplay()
+        showQueue = true
+    }
+
+    func replayFromHistory(_ track: Track) {
+        guard canStartPlayback, let url = playableURL(for: track) else { return }
+        let target = firstUpcoming
+        resetAutoplay()
+        queue.insert(track, at: target)
+        start(target, url: url)
+    }
+
+    func start(_ index: Int) {
+        guard canStartPlayback, queue.indices.contains(index), let url = playableURL(for: queue[index]) else { return }
+        start(index, url: url)
+    }
+
+    private func playableURL(for track: Track) -> URL? {
+        if let file = track.localURL {
+            guard FileManager.default.isReadableFile(atPath: file.path) else {
+                notice = "This audio file is no longer available."
+                return nil
+            }
+            return file
+        }
+        return server?.url("stream", ["id": track.id])
+    }
+
+    private func start(_ index: Int, url: URL) {
+        let track = queue[index]
+        self.index = index
+        position = 0
+        length = track.duration ?? 0
+        recordedCurrentTrack = false
+        waitingForAutoplay = false
+        if let renderer {
+            cast(track, origin: url, to: renderer)
+        } else {
+            startMac(index, url: url)
+        }
+        prepareAutoplay()
+    }
+
+    func setEqualizerBand(_ index: Int, gain: Double) {
+        guard equalizerGains.indices.contains(index), gain.isFinite else { return }
+        equalizerGains[index] = min(12, max(-12, gain))
+    }
+
+    func selectEqualizerPreset(_ preset: EqualizerPreset) {
+        equalizerGains = preset.gains
+        if equalizerEnabled { applyEqualizer() }
+        else { equalizerEnabled = true }
+    }
+
+    func applyEqualizer() {
+        UserDefaults.standard.set(equalizerGains, forKey: "equalizer-bands")
+        equalizerRevision += 1
+        if let macCurrentItem { configureEqualizer(for: macCurrentItem) }
+        if let pending = macUpcoming { configureEqualizer(for: pending.item) }
+    }
+
+    private func configureEqualizer(for item: AVPlayerItem) {
+        let gains = equalizerGains
+        let revision = equalizerRevision
+        guard equalizerEnabled, gains.contains(where: { $0 != 0 }) else {
+            item.audioMix = nil
+            return
+        }
+        Task { @MainActor in
+            guard let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
+                  equalizerRevision == revision, !tracks.isEmpty else { return }
+            let inputs = tracks.compactMap { track -> AVAudioMixInputParameters? in
+                guard let tap = EqualizerTap(gains).makeTap() else { return nil }
+                let input = AVMutableAudioMixInputParameters(track: track)
+                input.audioTapProcessor = tap
+                return input
+            }
+            guard !inputs.isEmpty else { return }
+            let mix = AVMutableAudioMix()
+            mix.inputParameters = inputs
+            item.audioMix = mix
+        }
+    }
+
+    private func macGain(_ track: Track?) -> Float {
+        let gain = replayGainEnabled ? track?.replayGain?.multiplier ?? 1 : 1
+        return Float(min(1, max(0, volume * gain)))
+    }
+
+    private func updateMacVolume() {
+        if let fadeBeginning, let overlap = macUpcoming?.overlap, let upcoming = macUpcoming {
+            let progress = min(1, max(0, (position - fadeBeginning) / fadeDuration))
+            player.volume = macGain(current) * Float(cos(progress * .pi / 2))
+            overlap.volume = macGain(queue.indices.contains(upcoming.index) ? queue[upcoming.index] : nil)
+                * Float(sin(progress * .pi / 2))
+        } else {
+            player.volume = macGain(current)
+        }
+    }
+
+    private func clearMacUpcoming() {
+        if let pending = macUpcoming {
+            if let overlap = pending.overlap {
+                overlap.pause()
+                overlap.removeAllItems()
+            } else if player.currentItem !== pending.item {
+                player.remove(pending.item)
+            }
+        }
+        macUpcoming = nil
+        fadeBeginning = nil
+        player.actionAtItemEnd = .pause
+        updateMacVolume()
+    }
+
+    private func prepareMacUpcoming() {
+        guard renderer == nil, let macCurrentItem, player.currentItem === macCurrentItem,
+              let index, macTransition != .standard else { return }
+        let next: Int?
+        if repeatMode == .one { next = index }
+        else if queue.indices.contains(index + 1) { next = index + 1 }
+        else if repeatMode == .all, !queue.isEmpty { next = 0 }
+        else { next = nil }
+        clearMacUpcoming()
+        guard let next, let url = playableURL(for: queue[next]) else { return }
+        let item = AVPlayerItem(url: url)
+        configureEqualizer(for: item)
+        if macTransition == .crossfade && !player.isExternalPlaybackActive {
+            let overlap = AVQueuePlayer(items: [item])
+            overlap.actionAtItemEnd = .pause
+            overlap.allowsExternalPlayback = false
+            overlap.volume = 0
+            macUpcoming = MacUpcoming(index: next, item: item, overlap: overlap)
+        } else if player.canInsert(item, after: player.currentItem) {
+            player.insert(item, after: player.currentItem)
+            player.actionAtItemEnd = .advance
+            macUpcoming = MacUpcoming(index: next, item: item, overlap: nil)
+        }
+    }
+
+    private func applyCrossfade(at time: Double) {
+        guard current != nil, let pending = macUpcoming, let overlap = pending.overlap, time.isFinite else { return }
+        if player.isExternalPlaybackActive {
+            prepareMacUpcoming()
+            return
+        }
+        guard player.timeControlStatus == .playing else { return }
+        if fadeBeginning == nil {
+            let remaining = length - time
+            let fade = min(max(1, crossfadeSeconds), max(1, length / 2))
+            guard length > 0, remaining <= fade, remaining > 0.25, pending.item.status == .readyToPlay else { return }
+            fadeBeginning = time
+            fadeDuration = remaining
+            overlap.play()
+        }
+        if overlap.timeControlStatus == .playing { updateMacVolume() }
+    }
+
+    private func adoptGaplessItem() {
+        guard renderer == nil, let pending = macUpcoming, pending.overlap == nil, player.currentItem === pending.item else { return }
+        adoptMacItem(pending)
+    }
+
+    private func adoptMacItem(_ pending: MacUpcoming) {
+        macUpcoming = nil
+        fadeBeginning = nil
+        index = pending.index
+        macCurrentItem = pending.item
+        position = pending.item.currentTime().seconds.isFinite ? pending.item.currentTime().seconds : 0
+        length = current?.duration ?? 0
+        recordedCurrentTrack = false
+        observeMacItem(pending.item)
+        updateMacVolume()
+        if player.timeControlStatus == .playing { recordListening() }
+        prepareMacUpcoming()
+        prepareAutoplay()
+    }
+
+    private func endMacTrack() {
+        if let pending = macUpcoming {
+            if pending.overlap == nil {
+                if pending.item.status != .failed { return }
+            } else if let overlap = pending.overlap, fadeBeginning != nil, overlap.timeControlStatus == .playing {
+                if let timeObserver { player.removeTimeObserver(timeObserver) }
+                player.pause()
+                player.removeAllItems()
+                player = overlap
+                player.allowsExternalPlayback = true
+                attachMacObservers()
+                adoptMacItem(pending)
+                return
+            }
+        }
+        clearMacUpcoming()
+        finishTrack()
+    }
+
+    private func startMac(_ index: Int, url: URL, at time: Double = 0, autoplay: Bool = true) {
+        clearMacUpcoming()
+        self.index = index
+        updateMacVolume()
+        let item = AVPlayerItem(url: url)
+        configureEqualizer(for: item)
+        macCurrentItem = item
+        observeMacItem(item)
+        player.removeAllItems()
+        player.insert(item, after: nil)
+        if time > 0 { seek(time) }
+        if autoplay { player.play() }
+        else { player.pause() }
+        prepareMacUpcoming()
+    }
+
+    private func observeMacItem(_ item: AVPlayerItem) {
+        macStreamDetails = nil
+        itemObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] observed, _ in
+            let status = observed.status
+            guard status == .readyToPlay || status == .failed else { return }
+            Task { @MainActor in
+                guard let self, self.macCurrentItem === observed, self.renderer == nil else { return }
+                if status == .failed {
+                    guard self.player.currentItem === observed else { return }
+                    self.notice = "Couldn’t play this track. Check the file format or server connection."
+                } else if let audio = try? await observed.asset.loadTracks(withMediaType: .audio).first {
+                    let descriptions = try? await audio.load(.formatDescriptions)
+                    let estimatedRate = try? await audio.load(.estimatedDataRate)
+                    guard self.macCurrentItem === observed, self.renderer == nil else { return }
+                    let codec = descriptions?.first.flatMap { AudioStreamDetails.codec(CMFormatDescriptionGetMediaSubType($0)) }
+                    let local = self.current?.localURL
+                    let format = local == nil ? codec : self.sourceDetails?.format ?? codec
+                    var rate = estimatedRate.flatMap { AudioStreamDetails.kbps(Double($0)) }
+                    if rate == nil, let local, let duration = self.current?.duration,
+                       let bytes = try? local.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                        rate = AudioStreamDetails.kbps(Double(bytes) * 8 / duration)
+                    }
+                    self.macStreamDetails = AudioStreamDetails(format: format, kilobitsPerSecond: rate)
+                }
+            }
+        }
+    }
+
+    func shuffle(_ tracks: [Track]) {
+        play(tracks.shuffled())
+    }
+
+    func toggle() {
+        if preparingCast { cancelCast(); return }
+        guard canStartPlayback else { return }
+        guard let current else {
+            start(0)
+            return
+        }
+        if waitingForAutoplay { resetAutoplay() }
+        if let renderer {
+            if playing { sendOutput("Pause") { self.playing = false } }
+            else if let interruptedPosition = dlna.interruptedPosition, let url = playableURL(for: current) {
+                cast(current, origin: url, to: renderer, at: interruptedPosition)
+            } else if dlna.relay != nil { sendOutput("Play", fields: [("Speed", "1")]) { self.playing = true } }
+            else if let url = playableURL(for: current) { cast(current, origin: url, to: renderer, at: position) }
+        } else if playing {
+            player.pause()
+            macUpcoming?.overlap?.pause()
+        } else {
+            player.play()
+            if fadeBeginning != nil { macUpcoming?.overlap?.play() }
+        }
+    }
+
+    func previous() {
+        guard let index else { return }
+        if position > 3 || index == 0 { seek(0) } else { start(index - 1) }
+    }
+
+    func next() {
+        guard !outputBusy else { return }
+        if firstUpcoming < queue.count { start(firstUpcoming) }
+        else if repeatMode == .all { start(0) }
+        else { _ = playAutoplayTrack() }
+    }
+
+    private func finishTrack() {
+        guard let index else { return }
+        if repeatMode == .one {
+            start(index)
+            return
+        }
+        if canAdvance {
+            next()
+            return
+        }
+        player.pause()
+        stopRelay()
+        position = 0
+        if renderer == nil { seek(0) }
+        playing = false
+        guard let current, current.localURL == nil, server != nil else { return }
+        waitingForAutoplay = true
+        prepareAutoplay()
+    }
+
+    @discardableResult
+    func playAutoplayTrack(at offset: Int = 0) -> Bool {
+        guard !outputBusy, repeatMode == .off, autoplayTracks.indices.contains(offset),
+              let url = playableURL(for: autoplayTracks[offset].track) else { return false }
+        let track = autoplayTracks[offset].track
+        autoplayTracks.removeFirst(offset + 1)
+        queue.append(track)
+        start(queue.count - 1, url: url)
+        return true
+    }
+
+    private func prepareAutoplay() {
+        guard repeatMode == .off, autoplayTask == nil,
+              queue.count - firstUpcoming + autoplayTracks.count < 5,
+              let index, let track = current, track.localURL == nil, let server else { return }
+        let seed = autoplaySeed ?? track
+        autoplaySeed = seed
+        let recent = Array(queue.prefix(index + 1).suffix(12))
+        let excluded = Array(queue.dropFirst(firstUpcoming)) + autoplayTracks.map(\.track)
+        let limit = 10 - (queue.count - firstUpcoming + autoplayTracks.count)
+        autoplayLoading = true
+        autoplayTask = Task {
+            do {
+                let suggestions = try await server.relatedTracks(to: seed, recentlyPlayed: recent,
+                                                                excluding: excluded, limit: limit)
+                guard !Task.isCancelled else { return }
+                autoplayLoading = false
+                autoplayTask = nil
+                autoplayTracks.append(contentsOf: suggestions.filter { $0.id != current?.id })
+                prepareNextCast()
+                advanceWaitingAutoplay()
+            } catch {
+                guard !Task.isCancelled else { return }
+                autoplayTask = nil
+                autoplayLoading = false
+                if waitingForAutoplay {
+                    waitingForAutoplay = false
+                    notice = "Autoplay couldn’t load related tracks. \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func advanceWaitingAutoplay() {
+        guard waitingForAutoplay, !outputBusy, !autoplayLoading else { return }
+        if !playAutoplayTrack() {
+            waitingForAutoplay = false
+            notice = "There are no more related tracks in your library."
+        }
+    }
+
+    private func resetAutoplay() {
+        autoplayTask?.cancel()
+        autoplayTask = nil
+        autoplayLoading = false
+        autoplayTracks = []
+        autoplaySeed = nil
+        waitingForAutoplay = false
+        if firstUpcoming >= queue.count && repeatMode != .all { clearNextCast() }
+    }
+
+    func seek(_ seconds: Double) {
+        guard current != nil, length > 0, !outputBusy else { return }
+        let target = min(max(0, seconds), length)
+        if renderer != nil {
+            guard dlna.relay != nil else { position = target; return }
+            sendOutput("Seek", fields: [("Unit", "REL_TIME"), ("Target", dlnaClock(target))]) {
+                self.position = target
+                if self.dlna.interruptedPosition != nil { self.dlna.interruptedPosition = target }
+            }
+        } else {
+            clearMacUpcoming()
+            position = target
+            player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+            prepareMacUpcoming()
+        }
+    }
+    func restoreOutput() async {
+        await scanOutputs(reuseRecent: true, discoverNew: true)
+    }
+
+    func scanOutputs(reuseRecent: Bool = false, discoverNew: Bool = false) async {
+        guard !scanningOutputs, !preparingCast else { return }
+        if reuseRecent, !outputs.isEmpty, let lastOutputScan,
+           lastOutputScan.duration(to: .now) < .seconds(6) { return }
+
+        scanningOutputs = true
+        outputError = nil
+        outputVerifiedAt.removeAll(keepingCapacity: true)
+        verifiedOutputs = []
+        defer {
+            scanningOutputs = false
+            restoringOutput = false
+        }
+
+        let defaults = UserDefaults.standard
+        var known = defaults.dictionary(forKey: Self.knownOutputKey) as? [String: String] ?? [:]
+        if let preferredOutput, let address = defaults.url(forKey: Self.selectedOutputAddressKey) {
+            known[preferredOutput] = address.absoluteString
+        }
+        if let renderer { known[renderer.rememberedID] = renderer.descriptionURL.absoluteString }
+        let started = ContinuousClock.now
+        await withTaskGroup(of: DLNARenderer?.self) { group in
+            for (id, address) in known {
+                guard let url = URL(string: address) else { continue }
+                group.addTask {
+                    guard let device = await DLNARenderer.reconnect(url, expectedID: id),
+                          await device.isSelectable() else { return nil }
+                    return device
+                }
+            }
+            for await device in group {
+                if let device {
+                    addDiscoveredOutput(device)
+                    let elapsed = String(describing: started.duration(to: .now))
+                    playbackLog.notice("Verified saved DLNA output by address in \(elapsed, privacy: .public).")
+                }
+            }
+        }
+
+        guard !Task.isCancelled, !preparingCast else { return }
+        lastOutputScan = .now
+        if reuseRecent && !discoverNew && !outputs.isEmpty { return }
+        do {
+            _ = try await DLNARenderer.discover { [weak self] device in
+                await self?.verifyDiscoveredOutput(device)
+            }
+            if !Task.isCancelled { lastOutputScan = .now }
+        } catch {
+            if !Task.isCancelled { outputError = error.localizedDescription }
+        }
+    }
+
+    private func verifyDiscoveredOutput(_ device: DLNARenderer) async {
+        guard !preparingCast, !outputs.contains(where: { $0.rememberedID == device.rememberedID }),
+              await device.isSelectable() else { return }
+        addDiscoveredOutput(device)
+    }
+
+    private func addDiscoveredOutput(_ device: DLNARenderer) {
+        guard !Task.isCancelled else { return }
+        outputVerifiedAt[device.rememberedID] = .now
+        var currentOutputs = verifiedOutputs.filter { $0.rememberedID != device.rememberedID }
+        currentOutputs.append(device)
+        verifiedOutputs = currentOutputs.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if renderer == nil, current == nil, !outputBusy, preferredOutput == device.rememberedID {
+            restoringOutput = false
+            activateOutput(device, prewake: false)
+        }
+    }
+
+    func selectOutput(_ destination: DLNARenderer?) {
+        guard canSelectOutput else { return }
+        if let destination {
+            guard outputs.contains(destination) else { return }
+            var known = UserDefaults.standard.dictionary(forKey: Self.knownOutputKey) as? [String: String] ?? [:]
+            if known.count >= 8, known[destination.rememberedID] == nil, let cachedID = known.keys.sorted().first {
+                known.removeValue(forKey: cachedID)
+            }
+            known[destination.rememberedID] = destination.descriptionURL.absoluteString
+            UserDefaults.standard.set(known, forKey: Self.knownOutputKey)
+        }
+        preferredOutput = destination?.rememberedID
+        UserDefaults.standard.set(preferredOutput, forKey: Self.selectedOutputKey)
+        UserDefaults.standard.set(destination?.descriptionURL, forKey: Self.selectedOutputAddressKey)
+        restoringOutput = false
+        if renderer != destination { activateOutput(destination, prewake: true) }
+        else if let destination { dlna.scheduleWake(destination) }
+    }
+
+    private func activateOutput(_ destination: DLNARenderer?, prewake: Bool) {
+        let wasPreparing = preparingCast
+        cancelCast()
+        dlna.resetWake()
+        let wasPlaying = playing
+        let resumeAt = position
+        let previous = renderer
+        let playedHere = dlna.relay != nil && !wasPreparing
+        renderer = destination
+        if prewake, let destination { dlna.scheduleWake(destination) }
+        monitorVolume(destination)
+        clearNextCast()
+        outputBusy = true
+        clearMacUpcoming()
+        player.pause()
+        playing = false
+        stopRelay()
+        func applySelection() {
+            outputBusy = false
+            if waitingForAutoplay {
+                advanceWaitingAutoplay()
+                return
+            }
+            guard let index, let current, let url = playableURL(for: current) else { return }
+            if let destination {
+                if wasPlaying { cast(current, origin: url, to: destination, at: resumeAt) }
+            } else {
+                startMac(index, url: url, at: resumeAt, autoplay: wasPlaying)
+            }
+        }
+        if dlna.hasPendingCleanup || playedHere {
+            Task {
+                await dlna.whenIdle()
+                if playedHere, let previous { _ = try? await previous.call("Stop") }
+                applySelection()
+            }
+        } else {
+            applySelection()
+        }
+    }
+
+    private func cancelCast() {
+        guard dlna.cancelStart() else { return }
+        preparingCast = false
+        outputBusy = false
+    }
+
+    private func monitorVolume(_ device: DLNARenderer?) {
+        volumeMonitor?.cancel()
+        volumeWriter?.cancel()
+        volumeMonitor = nil
+        volumeWriter = nil
+        receiverVolumeRange = nil
+        receiverVolume = nil
+        confirmedReceiverVolume = nil
+        pendingReceiverVolume = nil
+        guard let device, device.supportsVolume else { return }
+        volumeMonitor = Task {
+            async let firstVolume = try? device.volume()
+            guard let range = try? await device.volumeRange(), !Task.isCancelled else { return }
+            receiverVolumeRange = range
+            if let first = await firstVolume, !Task.isCancelled {
+                confirmedReceiverVolume = first
+                receiverVolume = range.fraction(for: first)
+            }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(3)) }
+                catch { return }
+                let lastConfirmed = confirmedReceiverVolume
+                if volumeWriter == nil, let value = try? await device.volume(),
+                   !Task.isCancelled, volumeWriter == nil, confirmedReceiverVolume == lastConfirmed {
+                    confirmedReceiverVolume = value
+                    receiverVolume = range.fraction(for: value)
+                }
+            }
+        }
+    }
+
+    func changeReceiverVolume(_ fraction: Double) {
+        guard let device = renderer, let range = receiverVolumeRange, confirmedReceiverVolume != nil,
+              fraction.isFinite else { return }
+        let value = range.value(at: fraction)
+        guard receiverVolume != range.fraction(for: value) else { return }
+        receiverVolume = range.fraction(for: value)
+        pendingReceiverVolume = value
+        guard volumeWriter == nil else { return }
+
+        volumeWriter = Task {
+            defer { if !Task.isCancelled { volumeWriter = nil } }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(110)) }
+                catch { return }
+                guard let next = pendingReceiverVolume else { return }
+                pendingReceiverVolume = nil
+                do {
+                    try await device.setVolume(next)
+                    guard !Task.isCancelled else { return }
+                    confirmedReceiverVolume = next
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    if pendingReceiverVolume == nil {
+                        receiverVolume = confirmedReceiverVolume.map { range.fraction(for: $0) }
+                        notice = "Couldn’t change volume on \(device.name). \(error.localizedDescription)"
+                    }
+                }
+                guard pendingReceiverVolume != nil else { return }
+            }
+        }
+    }
+
+    private func clearNextCast() {
+        dlna.clearUpcoming()
+    }
+
+    private func castResource(_ song: Track, fallback: URL? = nil) -> DLNAResource? {
+        guard let source = song.localURL ?? server?.url("stream", ["id": song.id, "format": "raw"]) ?? fallback else {
+            return nil
+        }
+        return DLNAResource(source: source, contentType: song.contentType, suffix: song.suffix)
+    }
+
+    private func nextCastIndex() -> Int? {
+        if repeatMode == .one { return index }
+        if queue.indices.contains(firstUpcoming) { return firstUpcoming }
+        if repeatMode == .all && !queue.isEmpty { return 0 }
+        return nil
+    }
+
+    private func prepareNextCast() {
+        guard let renderer, dlna.relay != nil else { return }
+        let next = nextCastIndex().map { queue[$0] } ?? autoplayTracks.first?.track
+        guard let next, let resource = castResource(next) else {
+            clearNextCast()
+            return
+        }
+        dlna.prepareUpcoming(next, resource: resource, device: renderer)
+    }
+
+    private func updateReceiverQueue(_ device: DLNARenderer) async {
+        guard dlna.hasQueueUpdate else { return }
+        outputBusy = true
+        defer { if !Task.isCancelled { outputBusy = false } }
+        await dlna.updateQueue(on: device)
+    }
+
+    private func adoptReceiverTrack(_ armed: DLNAPlaybackSession.Upcoming, sample: DLNAPlaybackSample) -> Bool {
+        guard dlna.upcoming === armed, armed.relay != nil else { return false }
+        if let nextIndex = nextCastIndex(), queue[nextIndex].id == armed.track.id {
+            index = nextIndex
+        } else if nextCastIndex() == nil, autoplayTracks.first?.id == armed.track.id {
+            queue.append(autoplayTracks.removeFirst().track)
+            index = queue.count - 1
+        } else {
+            return false
+        }
+        guard dlna.adopt(armed) else { return false }
+        position = sample.position ?? 0
+        length = sample.duration.flatMap { $0 > 0 ? $0 : nil } ?? armed.track.duration ?? 0
+        playing = sample.state == "PLAYING"
+        dlna.interruptedPosition = nil
+        recordedCurrentTrack = false
+        waitingForAutoplay = false
+        recordListening()
+        prepareAutoplay()
+        prepareNextCast()
+        return true
+    }
+
+    private func cast(_ track: Track, origin: URL, to device: DLNARenderer, at resumeAt: Double = 0) {
+        guard let resource = castResource(track, fallback: origin) else { return }
+        outputBusy = true
+        preparingCast = true
+        playing = false
+        notice = nil
+        dlna.start(track, resource: resource, on: device, at: resumeAt) { [weak self] result in
+            guard let self else { return }
+            outputBusy = false
+            preparingCast = false
+            switch result {
+            case let .success(confirmed):
+                position = confirmed.sample.position ?? 0
+                if let duration = confirmed.sample.duration, duration > 0 { length = duration }
+                if !confirmed.resumed {
+                    notice = "\(device.name) is playing, but couldn’t resume at \(clock(resumeAt))."
+                }
+                playing = true
+                recordListening()
+                beginPolling(device, stream: confirmed.stream)
+                prepareNextCast()
+            case let .failure(error):
+                notice = error.localizedDescription
+            }
+        }
+    }
+
+    private func stopRelay() {
+        dlna.stopTransport()
+    }
+
+    private func beginPolling(_ device: DLNARenderer, stream: URL) {
+        let receiverName = device.name
+        dlna.observe { [weak self] in
+            var stream = stream
+            var missed = 0
+            var stoppedSamples = 0
+            var lastPositionSample = ContinuousClock.now
+            var recordedAdvance = false
+            let controlWarning = "Playback controls couldn’t reach \(receiverName). SoundShelf is still serving the track."
+            while !Task.isCancelled {
+                guard let self else { return }
+                do {
+                    try await Task.sleep(for: .seconds(missed >= 3 ? 3 : 1))
+                    guard !outputBusy else { continue }
+                    let sample = try await device.playbackSample()
+                    guard !Task.isCancelled else { return }
+                    guard !outputBusy else { continue }
+                    missed = 0
+                    if notice == controlWarning { notice = nil }
+                    if let armedCast = dlna.armed, let nextStream = armedCast.stream, sample.belongs(to: nextStream),
+                       sample.state == "PLAYING" || sample.state == "PAUSED_PLAYBACK" {
+                        guard adoptReceiverTrack(armedCast, sample: sample) else {
+                            finishTrack()
+                            return
+                        }
+                        stream = nextStream
+                        stoppedSamples = 0
+                        lastPositionSample = .now
+                        recordedAdvance = false
+                    }
+                    if sample.state == "STOPPED" || sample.state == "NO_MEDIA_PRESENT" {
+                        guard sample.belongs(to: stream) || sample.state == "NO_MEDIA_PRESENT" else { continue }
+                        stoppedSamples += 1
+                        let nearEnd = length > 0 && position >= max(0.5, length - 3)
+                        if nearEnd && dlna.armed != nil && stoppedSamples < 3 { continue }
+                        guard nearEnd || stoppedSamples >= 2 else { continue }
+                        let wasPlaying = playing
+                        playing = false
+                        if wasPlaying {
+                            let lastKnown = sample.belongs(to: stream)
+                                ? sample.stoppedPosition(lastKnown: position, elapsed: lastPositionSample.duration(to: .now))
+                                : position
+                            if length > 0 && lastKnown >= max(0.5, length - 3) {
+                                finishTrack()
+                                return
+                            }
+                            dlna.interruptedPosition = lastKnown
+                            position = lastKnown
+                            notice = "\(device.name) stopped at \(clock(lastKnown)). Press Play to resume."
+                        }
+                    } else if sample.belongs(to: stream) {
+                        stoppedSamples = 0
+                        if let seconds = sample.position {
+                            if !recordedAdvance, sample.state == "PLAYING", seconds > position, let relay = dlna.relay {
+                                playbackLog.notice("Stream \(relay.traceID, privacy: .public) playback advanced to \(seconds, privacy: .public)s.")
+                                recordedAdvance = true
+                            }
+                            position = seconds
+                            lastPositionSample = .now
+                        }
+                        if let duration = sample.duration, duration > 0 { length = duration }
+                        if sample.state == "PLAYING" {
+                            dlna.interruptedPosition = nil
+                            playing = true
+                        } else if sample.state == "PAUSED_PLAYBACK" {
+                            playing = false
+                        }
+                        await updateReceiverQueue(device)
+                    }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    missed += 1
+                    if missed == 3 { notice = controlWarning }
+                }
+            }
+        }
+    }
+
+    private func sendOutput(_ action: String, fields: [(String, String)] = [],
+                            update: @escaping @MainActor () -> Void) {
+        guard let renderer, !outputBusy else { return }
+        outputBusy = true
+        Task {
+            defer { outputBusy = false }
+            do {
+                try await dlna.control(action, fields: fields, on: renderer)
+                update()
+            } catch {
+                notice = error.localizedDescription
+            }
+        }
+    }
+
+}
+
+func clock(_ time: Double?) -> String {
+    guard let time, time.isFinite, time >= 0 else { return "–:––" }
+    let seconds = Int(min(time, 86_400_000))
+    return String(format: "%d:%02d", seconds / 60, seconds % 60)
+}
+
+
+// SoundShelf dark palette.
+private let canvas = Color(red: 0x29 / 255.0, green: 0x25 / 255.0, blue: 0x24 / 255.0)
+private let surface = Color(red: 0x40 / 255.0, green: 0x3B / 255.0, blue: 0x36 / 255.0)
+private let chrome = Color(red: 0x38 / 255.0, green: 0x2B / 255.0, blue: 0x24 / 255.0)
+private let textColor = Color(red: 0xFD / 255.0, green: 0xF1 / 255.0, blue: 0xE1 / 255.0)
+private let mutedText = Color(red: 0xD4 / 255.0, green: 0xBA / 255.0, blue: 0xA7 / 255.0)
+private let selection = Color(red: 0xBB / 255.0, green: 0x84 / 255.0, blue: 0xFD / 255.0)
+
+private let navigationHeight: CGFloat = 49
+private let playerClearance: CGFloat = 96
+
+private extension View {
+    func frostedSurface<S: Shape>(in shape: S, shade: Color = canvas.opacity(0.28)) -> some View {
+        background {
+            shape.fill(.regularMaterial)
+                .overlay { shape.fill(shade) }
+        }
+    }
+}
+
+private enum CatalogCover {
+    private static let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
+
+    static func artwork(_ id: UUID) async -> NSImage? {
+        let key = "cover-art-archive|\(id.uuidString)"
+        guard let data = await CoverCache.shared.data(for: key, load: { await download(id) }) else { return nil }
+        return NSImage(data: data)
+    }
+
+    private static func download(_ id: UUID, thumbnail: Bool = true) async -> Data? {
+        let file = thumbnail ? "front-250" : "front"
+        guard var url = URL(string: "https://coverartarchive.org/release-group/\(id.uuidString.lowercased())/\(file)") else { return nil }
+        for _ in 0..<5 {
+            let request = URLRequest(url: url, timeoutInterval: 6)
+            guard let (bytes, response) = try? await session.data(for: request),
+                  let http = response as? HTTPURLResponse else { return nil }
+            if http.statusCode == 200 {
+                guard bytes.count <= 8_000_000, CGImageSourceCreateWithData(bytes as CFData, nil) != nil else { return nil }
+                return bytes
+            }
+            if http.statusCode == 404, thumbnail, url.host != "coverartarchive.org" {
+                return await download(id, thumbnail: false)
+            }
+            guard [301, 302, 303, 307, 308].contains(http.statusCode),
+                  let location = http.value(forHTTPHeaderField: "Location"),
+                  let target = URL(string: location, relativeTo: url)?.absoluteURL,
+                  var parts = URLComponents(url: target, resolvingAgainstBaseURL: false),
+                  let host = parts.host?.lowercased(),
+                  host == "coverartarchive.org" || host == "archive.org" || host.hasSuffix(".archive.org"),
+                  parts.user == nil, parts.password == nil, parts.port == nil,
+                  parts.scheme == "https" || parts.scheme == "http" else { return nil }
+            parts.scheme = "https"
+            guard let destination = parts.url else { return nil }
+            url = destination
+        }
+        return nil
+    }
+}
+
+struct RecordArt: View {
+    let id: String?
+    let server: Server?
+    var pixels = 360
+    var release: HomeRelease? = nil
+    var zoomsOnHover = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var artwork: NSImage?
+    @State private var hovering = false
+
+    private var artworkKey: String? {
+        let local = server.flatMap { server in id.map { server.root.absoluteString + "|" + server.username + "|" + $0 + "|\(pixels)" } }
+        let parts = [local, release?.id].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: "|")
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let size = min(geometry.size.width, geometry.size.height)
+            ZStack {
+                LinearGradient(colors: [chrome, surface],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                if let artwork {
+                    Image(nsImage: artwork)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .scaleEffect(hovering && !reduceMotion ? 1.035 : 1)
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: hovering)
+                } else {
+                    ForEach(0..<6) { ring in
+                        Circle()
+                            .stroke(selection.opacity(ring == 0 ? 0.4 : 0.15), lineWidth: 1)
+                            .frame(width: size * (0.22 + Double(ring) * 0.13))
+                    }
+                    Circle().fill(selection).frame(width: size * 0.085)
+                }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .clipped()
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .onHover { hovering = zoomsOnHover && $0 }
+        .accessibilityHidden(true)
+        .task(id: artworkKey) {
+            artwork = nil
+            if let id, let server, let local = await server.artwork(id, size: pixels), !Task.isCancelled {
+                artwork = local
+                return
+            }
+            guard !Task.isCancelled, let catalog = release?.catalog,
+                  let archived = await CatalogCover.artwork(catalog.id), !Task.isCancelled else { return }
+            artwork = archived
+        }
+    }
+}
+
+@MainActor private struct ArtistCredit: View {
+    let library: Library
+    let name: String
+    var id: String? = nil
+    var catalogID: UUID? = nil
+    var color = mutedText
+    var beforeOpening: () -> Void = {}
+
+    var body: some View {
+        Button {
+            beforeOpening()
+            Task { await library.openArtist(name, id: id, catalogID: catalogID) }
+        } label: {
+            Text(name).lineLimit(1)
+        }
+        .buttonStyle(TextLinkButton())
+        .foregroundStyle(color)
+        .accessibilityLabel("Open artist \(name)")
+        .help("Open artist \(name)")
+    }
+}
+
+private struct AudioLevelTrace: Sendable {
+    static let samplesPerSecond = 40.0
+    let levels: [Float]
+
+    static func sample(_ url: URL) async -> Self? {
+        let task = Task.detached(priority: .utility) {
+            guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+            else { return Self?.none }
+            let format = file.processingFormat
+            let rate = format.sampleRate
+            guard (8_000...384_000).contains(rate), file.length > 0, Double(file.length) / rate <= 1_200 else { return nil }
+            let framesPerSample = max(1, Int(rate / samplesPerSecond))
+            let capacity = AVAudioFrameCount(framesPerSample * 24)
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+            var levels: [Float] = []
+            do {
+                while file.framePosition < file.length {
+                    if Task.isCancelled { return nil }
+                    try file.read(into: buffer, frameCount: capacity)
+                    let count = Int(buffer.frameLength)
+                    guard count > 0, let channels = buffer.floatChannelData else { break }
+                    for first in stride(from: 0, to: count, by: framesPerSample) {
+                        let end = min(count, first + framesPerSample)
+                        var energy: Float = 0
+                        var samples = 0
+                        for channel in 0..<Int(format.channelCount) {
+                            for frame in stride(from: first, to: end, by: 4) {
+                                let amplitude = channels[channel][frame]
+                                energy += amplitude * amplitude
+                                samples += 1
+                            }
+                        }
+                        let rms = sqrt(energy / Float(max(1, samples)))
+                        levels.append(min(1, sqrt(rms) * 1.45))
+                    }
+                }
+            } catch { return nil }
+            return levels.isEmpty ? nil : Self(levels: levels)
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    func level(at seconds: Double) -> Double {
+        let index = Int(max(0, seconds) * Self.samplesPerSecond)
+        guard levels.indices.contains(index) else { return 0 }
+        return Double(levels[index])
+    }
+}
+
+private struct PlayingIndicator: View {
+    let playing: Bool
+    let position: Double
+    let trace: AudioLevelTrace?
+    var tint = selection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var positionSampledAt = Date.now
+
+    var body: some View {
+        Group {
+            if playing && !reduceMotion, let trace {
+                TimelineView(.animation(minimumInterval: 1.0 / 20)) { context in
+                    let elapsed = min(1, max(0, context.date.timeIntervalSince(positionSampledAt)))
+                    HStack(spacing: 2) {
+                        ForEach(0..<4) { bar in
+                            let offset = (Double(bar) - 1.5) / AudioLevelTrace.samplesPerSecond
+                            Capsule().frame(width: 2, height: 4 + 11 * trace.level(at: position + elapsed + offset))
+                        }
+                    }
+                }
+            } else {
+                Image(systemName: "waveform").font(.system(size: 14, weight: .medium))
+            }
+        }
+        .onChange(of: position, initial: true) { positionSampledAt = .now }
+        .onChange(of: playing) { positionSampledAt = .now }
+        .foregroundStyle(tint.opacity(playing ? 1 : 0.70))
+        .frame(width: 19, height: 19)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct SubtleRow: ViewModifier {
+    var fill: Color = .clear
+    var pressed = false
+    var hoverColor = Color.white
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovered = false
+
+    private var highlight: Double { isEnabled ? (pressed ? 0.56 : hovered ? 0.34 : 0) : 0 }
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                RoundedRectangle(cornerRadius: 6).fill(fill)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: fill)
+            }
+            .background {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(hoverColor.opacity(highlight * 0.45))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: highlight)
+            }
+            .contentShape(Rectangle())
+            .onHover { hovered = $0 }
+    }
+}
+
+private struct SubtleButton: ButtonStyle {
+    var row = false
+    var prominent = false
+    var framed = false
+    var highlight = true
+    var hoverColor = selection
+    @Environment(\.isEnabled) private var isEnabled
+
+    @ViewBuilder func makeBody(configuration: Configuration) -> some View {
+        if row {
+            configuration.label
+                .modifier(SubtleRow(pressed: configuration.isPressed, hoverColor: .white))
+                .opacity(isEnabled ? 1 : 0.36)
+        } else {
+            configuration.label
+                .padding(.horizontal, prominent || framed ? 12 : 0)
+                .padding(.vertical, prominent || framed ? 5 : 0)
+                .fontWeight(prominent ? .semibold : nil)
+                .contentShape(Rectangle())
+                .modifier(ButtonFeedback(pressed: configuration.isPressed, highlighted: highlight,
+                                         hoverColor: prominent ? .white : hoverColor,
+                                         container: framed ? surface : nil))
+        }
+    }
+}
+
+private struct PrefetchAlbumOnHover: ViewModifier {
+    let server: Server?
+    let albumID: String
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { hovering = $0 }
+            .task(id: hovering) {
+                guard hovering, let server else { return }
+                do {
+                    try await Task.sleep(for: .milliseconds(150))
+                    _ = try await AlbumDetailCache.shared.detail(on: server, id: albumID)
+                } catch {}
+            }
+    }
+}
+
+private struct TextLinkButton: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        LinkFeedback(label: configuration.label, pressed: configuration.isPressed)
+    }
+
+    private struct LinkFeedback<Label: View>: View {
+        let label: Label
+        let pressed: Bool
+        @State private var hovered = false
+        @Environment(\.isEnabled) private var enabled
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        var body: some View {
+            label
+                .underline(enabled && hovered)
+                .opacity(enabled ? (pressed ? 0.67 : hovered ? 0.88 : 1) : 0.38)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: hovered)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: pressed)
+                .onHover { hovered = $0 }
+        }
+    }
+}
+
+private struct ButtonFeedback: ViewModifier {
+    var pressed = false
+    var highlighted = true
+    var hoverColor = selection
+    var container: Color? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        let active = isEnabled && hovered && highlighted
+        content
+            .opacity(isEnabled ? (pressed ? 0.73 : active ? 0.88 : 1) : 0.38)
+            .colorMultiply(active ? hoverColor : .white)
+            .background {
+                if let container {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(pressed ? textColor.opacity(0.24) : active ? textColor.opacity(0.14) : container)
+                }
+            }
+            .scaleEffect(pressed && !reduceMotion && isEnabled ? 0.98 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: active)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: pressed)
+            .onHover { hovered = $0 }
+    }
+}
+
+private struct MacOutput: Equatable {
+    let name: String
+    let symbol: String
+
+    static func current() -> Self {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        guard let device = number(kAudioHardwarePropertyDefaultOutputDevice, on: system), device != kAudioObjectUnknown else {
+            return Self(name: "This Mac", symbol: "laptopcomputer")
+        }
+        var property = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName,
+                                                 mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var result: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout.size(ofValue: result))
+        let status = AudioObjectGetPropertyData(device, &property, 0, nil, &size, &result)
+        let name = status == noErr ? (result?.takeRetainedValue() as String? ?? "This Mac") : "This Mac"
+        let transport = number(kAudioDevicePropertyTransportType, on: device)
+        let words = name.lowercased()
+        if words.contains("airpods") {
+            return Self(name: name, symbol: words.contains("max") ? "airpods.max" : "airpods")
+        }
+        if ["headphone", "headset", "earphone", "earbud", "buds"].contains(where: words.contains) ||
+            number(kAudioDevicePropertyJackIsConnected, on: device, scope: kAudioDevicePropertyScopeOutput) == 1 {
+            return Self(name: name, symbol: "headphones")
+        }
+        if transport == kAudioDeviceTransportTypeAirPlay { return Self(name: name, symbol: "airplay.audio") }
+        if transport == kAudioDeviceTransportTypeBuiltIn {
+            return Self(name: name, symbol: words.contains("macbook") ? "laptopcomputer" : "desktopcomputer")
+        }
+        return Self(name: name, symbol: "hifispeaker")
+    }
+
+    private static func number(_ selector: AudioObjectPropertySelector, on object: AudioObjectID,
+                               scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> UInt32? {
+        var property = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout.size(ofValue: value))
+        guard AudioObjectHasProperty(object, &property),
+              AudioObjectGetPropertyData(object, &property, 0, nil, &size, &value) == noErr else { return nil }
+        return value
+    }
+}
+
+@MainActor struct Shelf: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var library: Library
+    @State private var importing = false
+    @State private var connectionMode: ServerConnectionMode?
+    @State private var choosingOutput = false
+    @State private var showingServer = false
+    @State private var macOutput = MacOutput.current()
+    @State private var airPlayActive = false
+    @State private var railHovered = false
+
+    @State private var opensLyrics = false
+    private let railWidth: CGFloat = 56
+    private let expandedRailWidth: CGFloat = 168
+    private let railInset: CGFloat = 12
+
+    private var selectedOutput: MacOutput {
+        if let renderer = library.renderer { return MacOutput(name: renderer.name, symbol: "hifispeaker") }
+        if airPlayActive && macOutput.symbol != "airplay.audio" { return MacOutput(name: "AirPlay", symbol: "airplay.audio") }
+        return macOutput
+    }
+    @State private var showingNowPlaying = false
+    @State private var showingPlaylistBuilder = false
+    @State private var namingPlaylist = false
+    @State private var playlistName = ""
+    @State private var playlistDraft: [Track] = []
+    @State private var movingPlayhead = false
+    @State private var playhead = 0.0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                ForEach(library.recentRoutes, id: \.key) { route in
+                    let active = route.key == library.route.key
+                    LibraryPage(library: library, route: route, active: active,
+                                connect: { connectionMode = .existing }, addFiles: { importing = true },
+                                buildPlaylist: { showingPlaylistBuilder = true })
+                        .id(library.revision)
+                        .opacity(active ? 1 : 0)
+                        .zIndex(active ? 1 : 0)
+                        .allowsHitTesting(active)
+                        .disabled(!active)
+                        .accessibilityElement(children: active ? .contain : .ignore)
+                        .accessibilityHidden(!active)
+                        .transition(.opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.19), value: library.route.key)
+            .overlay(alignment: .top) {
+                if let notice = library.notice {
+                    HStack {
+                        Label(notice, systemImage: "exclamationmark.circle")
+                        Spacer()
+                        Button("Dismiss") { library.notice = nil }
+                    }
+                    .padding(12)
+                    .background(selection.opacity(0.12))
+                    .padding(.top, navigationHeight)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .top) { header }
+            .padding(.leading, railWidth + railInset * 2)
+            .overlay(alignment: .leading) {
+                sidebar
+                    .padding(.leading, railInset)
+                    .padding(.vertical, railInset)
+            }
+            .overlay(alignment: .trailing) {
+                queuePanel(expanded: false) { library.showQueue = false }
+                    .frostedSurface(in: RoundedRectangle(cornerRadius: 22),
+                                    shade: chrome.opacity(0.55))
+                    .shadow(color: .black.opacity(0.24), radius: 13, y: 5)
+                    .padding(.trailing, 14)
+                    .padding(.top, navigationHeight + 7)
+                    .padding(.bottom, playerClearance + 8)
+                    .offset(x: library.showQueue || reduceMotion ? 0 : 8)
+                    .opacity(library.showQueue ? 1 : 0)
+                    .allowsHitTesting(library.showQueue)
+                    .accessibilityHidden(!library.showQueue)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.19), value: library.showQueue)
+            }
+            .clipped()
+        }
+        .overlay(alignment: .bottom) {
+            transport.padding(.bottom, 14)
+        }
+        .allowsHitTesting(!showingNowPlaying && connectionMode == nil)
+        .accessibilityHidden(showingNowPlaying || connectionMode != nil)
+        .foregroundStyle(textColor)
+        .background(canvas)
+        .preferredColorScheme(.dark)
+        .tint(selection)
+        .frame(minWidth: 900, minHeight: 590)
+        .overlay {
+            if let connectionMode {
+                ConnectionSheet(library: library, mode: connectionMode) { self.connectionMode = nil }
+            }
+        }
+        .sheet(isPresented: $showingPlaylistBuilder) {
+            PlaylistBuilder(library: library).tint(selection).preferredColorScheme(.dark)
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls): Task { await library.importFiles(urls) }
+            case .failure: library.notice = "Couldn’t open the selected files."
+            }
+        }
+        .overlay {
+            if showingNowPlaying {
+                ZStack {
+                    Button(action: closePlayer) { Color.black.opacity(0.68) }
+                        .buttonStyle(.plain)
+                        .accessibilityHidden(true)
+                    NowPlaying(library: library, startsWithLyrics: opensLyrics,
+                               selectedOutput: selectedOutput, close: closePlayer,
+                               outputPicker: { dismiss in outputPicker(close: dismiss) },
+                               queue: { queuePanel(expanded: true, close: {}) },
+                               newPlaylist: { track in
+                                   playlistDraft = [track]
+                                   playlistName = ""
+                                   namingPlaylist = true
+                               })
+                        .padding(.horizontal, 32)
+                        .padding(.vertical, 22)
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: showingNowPlaying)
+        .alert("New Playlist", isPresented: $namingPlaylist) {
+            TextField("Playlist name", text: $playlistName)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                let name = playlistName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { return }
+                let snapshot = playlistDraft
+                Task { await library.saveQueue(snapshot, as: name) }
+            }
+            .disabled(playlistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: {
+            Text("Save \(playlistDraft.count) \(playlistDraft.count == 1 ? "song" : "songs") to your music server.")
+        }
+        .onChange(of: library.current?.id) { movingPlayhead = false }
+        .task(id: reduceMotion ? nil : library.current?.localURL) {
+            if !reduceMotion { await library.prepareAudioLevels(for: library.current?.localURL) }
+        }
+        .task { await library.restore() }
+        .task { await library.restoreOutput() }
+        .task {
+            while !Task.isCancelled {
+                let current = MacOutput.current()
+                if macOutput != current { macOutput = current }
+                do { try await Task.sleep(for: .seconds(1)) }
+                catch { return }
+            }
+        }
+        .onReceive(library.macAudioPlayer.publisher(for: \.isExternalPlaybackActive, options: [.initial, .new])) {
+            airPlayActive = $0
+        }
+        .task(id: library.revision) { await library.loadHomeReleases() }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Image(systemName: "waveform.circle.fill")
+                .font(.system(size: 25))
+                .foregroundStyle(selection)
+                .frame(width: 40)
+                .accessibilityHidden(true)
+                .padding(.bottom, 8)
+            link(.home)
+            link(.search).keyboardShortcut("f")
+                .padding(.bottom, 8)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 3) {
+                    link(.artists)
+                    link(.albums)
+                    link(.songs)
+                    link(.genres)
+                    link(.decades)
+                    link(.folders)
+                    link(.playlists)
+                    link(.favorites)
+                    link(.history)
+                    link(.files)
+                }
+            }
+            .scrollIndicators(.hidden)
+            link(.settings).keyboardShortcut(",")
+            serverStatusButton
+        }
+        .padding(.vertical, 12)
+        .padding(.horizontal, 8)
+        .frame(width: railHovered ? expandedRailWidth : railWidth, alignment: .leading)
+        .clipShape(.rect(cornerRadius: 19))
+        .background {
+            RoundedRectangle(cornerRadius: 19, style: .continuous)
+                .fill(chrome)
+                .shadow(color: .black.opacity(0.35), radius: 13, y: 5)
+        }
+        .contentShape(.rect(cornerRadius: 19))
+        .onHover { railHovered = $0 }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: railHovered)
+    }
+
+    private var serverStatusButton: some View {
+        let connected = library.server != nil
+        let name = library.serverName ?? library.server?.root.host ?? "Music Server"
+        let status = connected ? "Connected" : library.restoring ? library.connectionStatus : "Disconnected"
+        return Button {
+            if connected { showingServer.toggle() }
+            else { connectionMode = .existing }
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(connected ? selection : Color.gray)
+                    .frame(width: 7, height: 7)
+                    .frame(width: 40, height: 25)
+                Text(connected ? name : status)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .frame(width: 106, alignment: .leading)
+                    .opacity(railHovered ? 1 : 0)
+            }
+            .frame(width: railHovered ? expandedRailWidth - 16 : 40, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SubtleButton(row: true))
+        .accessibilityLabel("Music server")
+        .accessibilityValue(connected ? "\(name), connected" : status)
+        .help(connected ? "\(name) · Connected" : status)
+        .popover(isPresented: $showingServer, arrowEdge: .trailing) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(name).font(.headline)
+                Text(status).foregroundStyle(mutedText)
+                if let address = library.server?.root.absoluteString {
+                    Text(address).font(.callout).foregroundStyle(mutedText).textSelection(.enabled)
+                }
+                Button("Add User") {
+                    showingServer = false
+                    connectionMode = .newUser
+                }
+                .buttonStyle(SubtleButton())
+                Button("Add Server") {
+                    showingServer = false
+                    connectionMode = .newServer
+                }
+                .buttonStyle(SubtleButton())
+                Button("Server Settings") {
+                    showingServer = false
+                    library.navigate(.page(.settings))
+                }
+                .buttonStyle(SubtleButton())
+            }
+            .padding(15)
+            .frame(minWidth: 215, maxWidth: 300, alignment: .leading)
+        }
+    }
+
+    private func link(_ page: Library.Page) -> some View {
+        let selected = library.section == page
+        return Button {
+            if page == .search { library.focusSearch() }
+            else { library.navigate(.page(page)) }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: page.icon)
+                    .font(.system(size: 16, weight: selected ? .semibold : .medium))
+                    .frame(width: 40, height: 28)
+                Text(page.rawValue)
+                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                    .fixedSize()
+                    .opacity(railHovered ? 1 : 0)
+            }
+            .frame(width: railHovered ? expandedRailWidth - 16 : 40, alignment: .leading)
+            .foregroundStyle(textColor)
+            .background(selected ? selection.opacity(0.24) : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SubtleButton(row: true))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selected)
+        .accessibilityLabel(page.rawValue)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(railHovered ? "" : page.rawValue)
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 1) {
+                chevron("chevron.left", label: "Back", action: library.goBack)
+                    .disabled(library.backStack.isEmpty)
+                    .keyboardShortcut("[")
+                chevron("chevron.right", label: "Forward", action: library.goForward)
+                    .disabled(library.forwardStack.isEmpty)
+                    .keyboardShortcut("]")
+                Text(library.route.title)
+                    .contentTransition(.opacity)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: library.route.title)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .padding(.leading, 4)
+                    .padding(.trailing, 10)
+            }
+            .padding(.horizontal, 3)
+            .frostedSurface(in: Capsule())
+
+            Spacer()
+            if library.route == .page(.files) {
+                Button { importing = true } label: { Label("Add Files", systemImage: "plus") }
+                    .keyboardShortcut("o")
+            }
+            Button { library.showQueue.toggle() } label: {
+                Label("Queue", systemImage: "list.bullet.rectangle")
+                    .foregroundStyle(textColor)
+                    .padding(.horizontal, 13)
+                    .frame(minHeight: 36)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(SubtleButton(hoverColor: .white))
+            .frostedSurface(in: Capsule())
+            .help(library.showQueue ? "Hide Queue" : "Show Queue")
+            .accessibilityAddTraits(library.showQueue ? .isSelected : [])
+        }
+        .buttonStyle(SubtleButton())
+        .padding(.horizontal, 24)
+        .frame(height: navigationHeight)
+    }
+
+    private func chevron(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 44, height: 36)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(SubtleButton())
+        .accessibilityLabel(label)
+        .help(label)
+    }
+
+    private let queueWidth: CGFloat = 282
+
+    private func queuePanel(expanded: Bool, close: @escaping () -> Void) -> some View {
+        let hasUpcoming = library.firstUpcoming < library.queue.count ||
+            !library.autoplayPreview.isEmpty || library.autoplayLoading
+        let played = Array(library.queue.indices.prefix(library.index ?? 0))
+        let queuedIDs = Set(library.queue.map(\.id))
+        let recent = Array(library.history.lazy.filter { !queuedIDs.contains($0.id) }.prefix(6))
+        return VStack(alignment: .leading, spacing: 14) {
+            if let track = library.current {
+                HStack(alignment: .top, spacing: 1) {
+                    queueTrackRow(track, current: true) { library.toggle() }
+                    if !expanded { closeQueueButton(close) }
+                }
+            }
+            HStack(spacing: 6) {
+                if !expanded { QueueModeControls(library: library) }
+                Spacer(minLength: 0)
+                if !library.savableQueue.isEmpty {
+                    Button {
+                        playlistDraft = library.savableQueue
+                        playlistName = ""
+                        namingPlaylist = true
+                    } label: {
+                        Image(systemName: "text.badge.plus").frame(width: 34, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(SubtleButton(highlight: false))
+                    .accessibilityLabel("Save Queue as Playlist")
+                    .help("Save Queue as Playlist")
+                }
+                if !expanded && library.current == nil { closeQueueButton(close) }
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 13) {
+                    if hasUpcoming && (!played.isEmpty || !recent.isEmpty) {
+                        DisclosureGroup("Played") { queueHistory(played: played, recent: recent).padding(.top, 12) }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(mutedText)
+                            .tint(mutedText)
+                    }
+                    if hasUpcoming {
+                        Text("Up Next").font(.caption.weight(.semibold)).foregroundStyle(mutedText)
+                    }
+                    ForEach(library.queue.indices.dropFirst(library.firstUpcoming), id: \.self) { next in
+                        queueTrackRow(library.queue[next]) { library.start(next) }
+                            .contextMenu {
+                                Button("Move Up") { library.changeUpcoming(at: next, to: next - 1) }
+                                    .disabled(next == library.firstUpcoming)
+                                Button("Move Down") { library.changeUpcoming(at: next, to: next + 1) }
+                                    .disabled(next + 1 == library.queue.count)
+                                Button("Remove from Queue") { library.changeUpcoming(at: next, to: nil) }
+                            }
+                    }
+                    if !library.autoplayPreview.isEmpty {
+                        Text(library.radioActive ? "From Radio" : "From Autoplay")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(mutedText)
+                            .padding(.top, 6)
+                        ForEach(library.autoplayPreview) { pick in
+                            queueTrackRow(pick.track, recommendation: pick.source) {
+                                if let offset = library.autoplayTracks.firstIndex(where: { $0.id == pick.id }) {
+                                    library.playAutoplayTrack(at: offset)
+                                }
+                            }
+                        }
+                    }
+                    if library.autoplayLoading && library.repeatMode == .off {
+                        ProgressView("Finding related songs…").controlSize(.small)
+                    }
+                    if !hasUpcoming {
+                        if played.isEmpty && recent.isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: "music.note").font(.title2)
+                                Text("Your next songs will appear here.").font(.callout)
+                            }
+                            .foregroundStyle(mutedText)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 34)
+                        } else {
+                            Text("Recently Played").font(.caption.weight(.semibold)).foregroundStyle(mutedText)
+                            queueHistory(played: played, recent: recent)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(expanded ? 0 : 17)
+        .frame(width: expanded ? nil : queueWidth)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func queueHistory(played: [Int], recent: [Track]) -> some View {
+        LazyVStack(alignment: .leading, spacing: 13) {
+            ForEach(played.reversed(), id: \.self) { index in
+                queueTrackRow(library.queue[index], played: true) { library.start(index) }
+            }
+            ForEach(recent) { track in
+                queueTrackRow(track, played: true) { library.replayFromHistory(track) }
+            }
+        }
+    }
+
+    private func closeQueueButton(_ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark").frame(width: 34, height: 32).contentShape(Rectangle())
+        }
+        .buttonStyle(SubtleButton(highlight: false))
+        .accessibilityLabel("Close Queue")
+        .help("Close Queue")
+    }
+
+    private func queueTrackRow(_ track: Track, current: Bool = false, played: Bool = false,
+                               recommendation: RelatedTrack.Source? = nil, play: @escaping () -> Void) -> some View {
+        let action = current && library.playing ? "Pause" : "Play"
+        let artSize: CGFloat = current ? 60 : 49
+        return HStack(spacing: 11) {
+            Button(action: play) {
+                RecordArt(id: track.coverArt, server: library.server, zoomsOnHover: true)
+                    .frame(width: artSize, height: artSize)
+                    .overlay {
+                        if current {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 9).fill(.black.opacity(0.59))
+                                PlayingIndicator(playing: library.playing, position: library.position,
+                                                 trace: library.currentAudioLevels, tint: .white)
+                                    .scaleEffect(1.30)
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(action) \(track.title)")
+            .disabled(!library.canStartPlayback)
+            VStack(alignment: .leading, spacing: 4) {
+                Button(action: play) {
+                    Text(track.title)
+                        .font(current ? .headline : .callout.weight(.medium))
+                        .foregroundStyle(current ? selection : textColor)
+                        .lineLimit(current ? 2 : 1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(SubtleButton(highlight: false))
+                .accessibilityLabel("\(action) \(track.title)")
+                .disabled(!library.canStartPlayback)
+                if let artist = track.artist {
+                    ArtistCredit(library: library, name: artist, id: track.artistId,
+                                 color: mutedText)
+                        .font(.caption)
+                }
+                if let recommendation {
+                    Text(recommendation.rawValue)
+                        .font(.caption2)
+                        .foregroundStyle(mutedText.opacity(0.72))
+                }
+            }
+        }
+        .opacity(played ? 0.55 : 1)
+        .modifier(SubtleRow(hoverColor: .white))
+    }
+
+    private func outputPicker(close: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                Text("Audio Output").font(.headline)
+                Spacer()
+                Button { Task { await library.scanOutputs() } } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(SubtleButton())
+                .accessibilityLabel("Scan for DLNA Devices")
+                .disabled(library.scanningOutputs)
+            }
+            outputRow(macOutput.name, systemImage: macOutput.symbol, destination: nil, close: close)
+            if library.renderer == nil {
+                HStack {
+                    Text(airPlayActive ? "AirPlay (selected)" : "AirPlay")
+                    Spacer()
+                    AirPlayPicker(player: library.macAudioPlayer).frame(width: 26, height: 24)
+                }
+            }
+            Divider()
+            Text("DLNA Speakers & Receivers").font(.caption.weight(.semibold)).foregroundStyle(mutedText)
+            let available = library.outputs
+            if available.isEmpty {
+                if library.scanningOutputs {
+                    ProgressView("Looking for devices…").controlSize(.small)
+                } else if let error = library.outputError {
+                    Text(error).font(.callout).foregroundStyle(mutedText)
+                } else {
+                    Text("No DLNA receivers found.")
+                        .font(.callout).foregroundStyle(mutedText)
+                }
+            }
+            ForEach(available) { device in
+                outputRow(device.name, systemImage: "hifispeaker", destination: device, close: close)
+            }
+            if library.renderer != nil && library.receiverVolume == nil {
+                Text("Receiver volume unavailable.").font(.caption).foregroundStyle(mutedText)
+            }
+        }
+        .padding(16)
+        .frame(width: 290)
+        .task { await library.scanOutputs(reuseRecent: true) }
+    }
+
+    private func outputRow(_ name: String, systemImage: String, destination: DLNARenderer?, close: @escaping () -> Void) -> some View {
+        let selected = library.renderer?.id == destination?.id && (destination != nil || !airPlayActive)
+        return Button {
+            library.selectOutput(destination)
+            close()
+        } label: {
+            HStack {
+                Label(name, systemImage: systemImage)
+                Spacer()
+                if selected { Image(systemName: "checkmark").foregroundStyle(selection) }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!library.canSelectOutput)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func openPlayer(lyrics: Bool = false) {
+        opensLyrics = lyrics
+        showingNowPlaying = true
+    }
+
+    private func closePlayer() {
+        showingNowPlaying = false
+    }
+
+    private var transport: some View {
+        let sideWidth: CGFloat = 178
+        return HStack(spacing: 16) {
+            HStack(spacing: 10) {
+                Button { openPlayer() } label: {
+                    RecordArt(id: library.current?.coverArt, server: library.server, zoomsOnHover: true)
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(SubtleButton())
+                .disabled(library.current == nil)
+                .accessibilityLabel("Open Now Playing")
+                .help("Open Now Playing")
+                VStack(alignment: .leading, spacing: 3) {
+                    Button { openPlayer() } label: {
+                        Text(library.current?.title ?? "No track").fontWeight(.semibold).lineLimit(1)
+                    }
+                    .buttonStyle(SubtleButton())
+                    .disabled(library.current == nil)
+                    if library.preparingCast {
+                        Text("Preparing audio…").font(.caption).foregroundStyle(mutedText)
+                    } else if let track = library.current, let artist = track.artist {
+                        ArtistCredit(library: library, name: artist, id: track.artistId).font(.caption)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(width: sideWidth, alignment: .leading)
+            VStack(spacing: 5) {
+                PlayerTransport(library: library, expanded: false)
+                HStack(spacing: 8) {
+                    Text(clock(movingPlayhead ? playhead : library.position))
+                        .frame(width: 44, alignment: .trailing)
+                    AccentSlider(value: Binding(
+                        get: { movingPlayhead ? playhead : library.position },
+                        set: { value in
+                            if movingPlayhead { playhead = value }
+                            else { library.seek(value) }
+                        }
+                    ), range: 0...max(library.length, 1), label: "Playback Position", step: 1,
+                       smoothing: library.playing ? (library.renderer == nil ? 0.20 : 0.88) : 0) { editing in
+                        if editing { playhead = library.position }
+                        else { library.seek(playhead) }
+                        movingPlayhead = editing
+                    }
+                    .id(library.current?.id)
+                    .disabled(library.length <= 0 || library.outputBusy)
+                    Text(clock(library.length > 0 ? library.length : nil))
+                        .frame(width: 44, alignment: .leading)
+                }
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(mutedText)
+                if let details = library.streamDetails?.text ?? library.sourceDetails?.text {
+                    Text(library.streamDetails?.text == nil ? "Source \(details)" : details)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(mutedText)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            HStack(spacing: 14) {
+                Button { openPlayer(lyrics: true) } label: {
+                    Image(systemName: "quote.bubble")
+                        .font(.system(size: 15, weight: .medium))
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(SubtleButton())
+                .accessibilityLabel("Lyrics")
+                .help("Lyrics")
+                .disabled(library.current == nil)
+                HStack(spacing: 8) {
+                    PlayerVolume(library: library).frame(width: 62)
+                    Button {
+                        choosingOutput.toggle()
+                    } label: {
+                        Image(systemName: selectedOutput.symbol)
+                            .font(.system(size: 15, weight: .medium))
+                            .frame(width: 36, height: 36)
+                            .foregroundStyle(library.renderer == nil ? textColor : selection)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(SubtleButton())
+                    .accessibilityLabel("Audio Output: \(selectedOutput.name)")
+                    .help(library.restoringOutput ? "Restoring audio output…" : selectedOutput.name)
+                    .popover(isPresented: $choosingOutput, arrowEdge: .top) { outputPicker { choosingOutput = false } }
+                }
+                .frame(width: 106)
+            }
+            .frame(width: sideWidth, alignment: .trailing)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 9)
+        .frame(width: 650)
+        .frostedSurface(in: RoundedRectangle(cornerRadius: 23), shade: chrome.opacity(0.22))
+        .contentShape(RoundedRectangle(cornerRadius: 23))
+    }
+}
+
+private struct JumpRailTrackingRegion: NSViewRepresentable {
+    let rowHeight: CGFloat
+    let rowCount: Int
+    let onHover: (Int?) -> Void
+
+    func makeNSView(context: Context) -> JumpRailTrackingView { JumpRailTrackingView() }
+
+    func updateNSView(_ view: JumpRailTrackingView, context: Context) {
+        view.rowHeight = rowHeight
+        view.rowCount = rowCount
+        view.onHover = onHover
+    }
+}
+
+final class JumpRailTrackingView: NSView {
+    var rowHeight: CGFloat = 0
+    var rowCount = 0
+    var onHover: ((Int?) -> Void)?
+    private var pointerArea: NSTrackingArea?
+    private var moveMonitor: Any?
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if let moveMonitor {
+            NSEvent.removeMonitor(moveMonitor)
+            self.moveMonitor = nil
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else { return }
+        window.acceptsMouseMovedEvents = true
+        // Observe the window’s moves even when a SwiftUI button owns the hit region.
+        moveMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+            if let self, self.window === event.window { self.updateHover(with: event) }
+            return event
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let pointerArea { removeTrackingArea(pointerArea) }
+        let area = NSTrackingArea(rect: .zero,
+                                  options: [.inVisibleRect, .activeInKeyWindow, .mouseEnteredAndExited],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        pointerArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { updateHover(with: event) }
+    override func mouseExited(with event: NSEvent) { onHover?(nil) }
+
+    private func updateHover(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard rowHeight > 0, bounds.contains(point) else {
+            onHover?(nil)
+            return
+        }
+        let index = Int((point.y - bounds.minY) / rowHeight)
+        onHover?((0..<rowCount).contains(index) ? index : nil)
+    }
+
+}
+
+struct JumpRailLayout {
+    let heights: [CGFloat]
+    let fontSizes: [CGFloat]
+
+    init(rowHeight: CGFloat, count: Int, hovered: Int?) {
+        var heights = Array(repeating: rowHeight, count: count)
+        let baseFontSize = min(11, rowHeight * 0.91)
+        let weights: [CGFloat] = (0..<count).map { index in
+            guard let hovered else { return 1 }
+            switch abs(index - hovered) {
+            case 0: return 2.65
+            case 1: return 2.05
+            case 2: return 1.62
+            case 3: return 1.28
+            default: return 1
+            }
+        }
+        if let hovered, heights.indices.contains(hovered) {
+            let above = 0..<hovered
+            let below = (hovered + 1)..<count
+            let total = rowHeight * CGFloat(count)
+            let focusHeight = rowHeight * weights[hovered]
+            let half = focusHeight / 2
+            let center = rowHeight * (CGFloat(hovered) + 0.5)
+            // Keep the focused letter aligned with its resting position when there is room.
+            let spaceAbove = min(max(center - half, rowHeight * 0.55 * CGFloat(above.count)),
+                                 total - focusHeight - rowHeight * 0.55 * CGFloat(below.count))
+            heights[hovered] = focusHeight
+            for (indices, space) in [(above, spaceAbove), (below, total - focusHeight - spaceAbove)] {
+                let weight = weights[indices].reduce(0, +)
+                for index in indices { heights[index] = space * weights[index] / weight }
+            }
+        }
+        self.heights = heights
+        fontSizes = zip(weights, heights).map { weight, height in
+            min(28, baseFontSize * weight, height * 0.96)
+        }
+    }
+}
+
+@MainActor private struct AlphabeticalBrowser<Item: Identifiable, Rows: View>: View {
+    let title: String
+    let items: [Item]
+    let name: KeyPath<Item, String>
+    let detail: (Item) -> String
+    let loading: Bool
+    let failure: String?
+    let retry: () -> Void
+    @ViewBuilder let rows: ([Item], [Item], Int) -> Rows
+
+    private struct IndexedItem {
+        let item: Item
+        let letter: String
+        let searchable: String
+    }
+
+    private struct Section: Identifiable {
+        let id: String
+        let items: [Item]
+        let offset: Int
+    }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hoveringLetter: Int?
+    @State private var query = ""
+    @State private var index: [IndexedItem] = []
+    @State private var sections: [Section] = []
+    @State private var ordered: [Item] = []
+    @State private var letters = Set<String>()
+    private let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ#").map(String.init)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title)
+                .font(.system(size: 34, weight: .bold, design: .rounded))
+                .accessibilityAddTraits(.isHeader)
+            HStack(spacing: 9) {
+                Image(systemName: "magnifyingglass").foregroundStyle(mutedText)
+                    .accessibilityHidden(true)
+                TextField("Search \(title.lowercased())", text: $query)
+                    .textFieldStyle(.plain)
+                if !query.isEmpty {
+                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(SubtleButton())
+                        .accessibilityLabel("Clear Search")
+                }
+            }
+            .padding(10)
+            .background(surface, in: RoundedRectangle(cornerRadius: 9))
+
+            if let failure {
+                HStack {
+                    Label(failure, systemImage: "exclamationmark.circle")
+                    Button("Retry", action: retry).buttonStyle(SubtleButton())
+                }
+            }
+            if loading {
+                ProgressView(items.isEmpty ? "Loading \(title.lowercased())…" : "Loading more \(title.lowercased())…")
+                    .controlSize(.small)
+            }
+            if !sections.isEmpty {
+                results
+            } else if !loading && failure == nil {
+                Text(query.isEmpty ? "No \(title.lowercased())" : "No matches")
+                    .foregroundStyle(mutedText)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 29)
+        .padding(.top, 27 + navigationHeight)
+        .padding(.bottom, 12)
+        .frame(maxWidth: 1200, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity)
+        .onChange(of: items.count, initial: true) {
+            index = items.sorted {
+                $0[keyPath: name].localizedStandardCompare($1[keyPath: name]) == .orderedAscending
+            }.map { item in
+                let title = item[keyPath: name]
+                let normalized = folded(title)
+                let first = normalized.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1).uppercased()
+                let letter = alphabet.contains(first) ? first : "#"
+                return IndexedItem(item: item, letter: letter, searchable: normalized + " " + folded(detail(item)))
+            }
+            filter()
+        }
+        .onChange(of: query) { filter() }
+    }
+
+    private var results: some View {
+        ScrollViewReader { proxy in
+            HStack(alignment: .top, spacing: 10) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        ForEach(sections) { section in
+                            LazyVStack(alignment: .leading, spacing: 5) {
+                                Text(section.id)
+                                    .font(.headline)
+                                    .foregroundStyle(mutedText)
+                                    .accessibilityAddTraits(.isHeader)
+                                rows(section.items, ordered, section.offset)
+                            }
+                            .id(section.id)
+                        }
+                    }
+                }
+                .contentMargins(.bottom, playerClearance, for: .scrollContent)
+                .onChange(of: query) {
+                    if let first = sections.first { proxy.scrollTo(first.id, anchor: .top) }
+                }
+                GeometryReader { geometry in
+                    let height = min(17, geometry.size.height / CGFloat(alphabet.count))
+                    let layout = JumpRailLayout(rowHeight: height, count: alphabet.count, hovered: hoveringLetter)
+                    VStack(spacing: 0) {
+                        ForEach(alphabet.indices, id: \.self) { index in
+                            let letter = alphabet[index]
+                            let available = letters.contains(letter)
+                            Button {
+                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.30)) {
+                                    proxy.scrollTo(letter, anchor: .top)
+                                }
+                            } label: {
+                                Text(letter)
+                                    .font(.system(size: layout.fontSizes[index], weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(letterColor(at: index, available: available))
+                                    .frame(width: 40, height: layout.heights[index])
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!available)
+                            .accessibilityLabel(letter == "#" ? "Jump to numbers and symbols" : "Jump to \(letter)")
+                        }
+                    }
+                    .background {
+                        JumpRailTrackingRegion(rowHeight: height, rowCount: alphabet.count) { target in
+                            if hoveringLetter != target { hoveringLetter = target }
+                        }
+                    }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveringLetter)
+                }
+                .frame(width: 40)
+                .padding(.bottom, playerClearance)
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+                    hoveringLetter = nil
+                }
+            }
+        }
+    }
+
+    private func letterColor(at index: Int, available: Bool) -> Color {
+        guard available else { return mutedText.opacity(0.5) }
+        return hoveringLetter == index ? textColor : selection
+    }
+
+    private func filter() {
+        let needle = folded(query.trimmingCharacters(in: .whitespacesAndNewlines))
+        let found = index.filter { needle.isEmpty || $0.searchable.contains(needle) }
+        let groups = Dictionary(grouping: found, by: \.letter)
+        var offset = 0
+        sections = alphabet.compactMap { letter in
+            guard let group = groups[letter] else { return nil }
+            let entries = group.map(\.item)
+            let section = Section(id: letter, items: entries, offset: offset)
+            offset += entries.count
+            return section
+        }
+        ordered = sections.flatMap(\.items)
+        letters = Set(groups.keys)
+    }
+
+    private func folded(_ value: String) -> String {
+        value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    }
+}
+
+@MainActor private struct LibraryPage: View {
+    @ObservedObject var library: Library
+    let route: Library.Route
+    let active: Bool
+    let connect: () -> Void
+    let addFiles: () -> Void
+    let buildPlaylist: () -> Void
+    @State private var detailArtist: Artist?
+    @State private var detailArtists: [Artist] = []
+    @State private var detailArtwork: NSImage?
+    @State private var detailCoverID: String?
+    @State private var genreShowsSongs = false
+
+    private var backdropCoverID: String? {
+        switch route {
+        case .album(let album): album.coverArt ?? detailCoverID
+        case .artist(let artist): artist.coverArt ?? detailArtist?.coverArt
+        default: nil
+        }
+    }
+    private enum ArtistAction { case play, shuffle, queue, radio }
+    @State private var artistAction: ArtistAction?
+    @State private var homeReleaseLimit = 12
+    @State private var releaseCatalog: ReleaseCatalog.Result?
+    @State private var checkingArtistReleases = false
+    @State private var artistCatalogLoaded = false
+    @State private var topArtistSongs: [Track] = []
+    @State private var mostPlayedArtistSongs: [Track] = []
+    @State private var featuredArtistAlbums: [Album] = []
+    @State private var similarArtists: [Artist] = []
+    @State private var similarFromGenres = false
+    @State private var albums: [Album] = []
+    @State private var playlists: [MusicPlaylist] = []
+    @State private var recentAlbums: [Album] = []
+    @State private var homePlaylistError = false
+    @State private var homePlaylistRetry = 0
+    @State private var genres: [LibraryGenre] = []
+    @State private var directories: [Artist] = []
+    @State private var folderEntries: [Track] = []
+    @State private var artists: [Artist] = []
+    @State private var songs: [Track] = []
+    @State private var offset = 0
+    @State private var more = false
+    @State private var busy = false
+    @State private var hasLoadedPage = false
+    @State private var failure: String?
+    @FocusState private var searchFocused: Bool
+    @State private var searchSubmission = 0
+    @State private var immediateSearch = false
+    @State private var resultsQuery: String?
+    private let batch = 60
+
+    private var searchQuery: String {
+        library.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private struct SearchRequest: Equatable {
+        let query: String
+        let submission: Int
+    }
+
+    private var loadingPage: Bool {
+        busy || (!hasLoadedPage && library.server != nil && (route.needsServer || route == .page(.home)))
+    }
+
+    var body: some View {
+        pageScroll
+        .background(alignment: .top) {
+            switch route {
+            case .album, .artist: detailBackdrop
+            default: EmptyView()
+            }
+        }
+        .background(canvas)
+        .task(id: backdropCoverID) {
+            guard let server = library.server, let cover = backdropCoverID else { return }
+            if let preview = await server.artwork(cover, size: 360), !Task.isCancelled {
+                detailArtwork = preview
+            }
+        }
+        .task(id: hasLoadedPage ? backdropCoverID : nil) {
+            guard hasLoadedPage, let server = library.server, let cover = backdropCoverID,
+                  let artwork = await server.artwork(cover, size: 1000), !Task.isCancelled else { return }
+            detailArtwork = artwork
+        }
+        .task(id: similarArtists.compactMap(\.coverArt)) {
+            guard let server = library.server else { return }
+            let covers = Set(similarArtists.compactMap(\.coverArt))
+            await withTaskGroup(of: Void.self) { group in
+                for cover in covers {
+                    group.addTask { _ = await server.coverData(cover, size: 180) }
+                }
+            }
+        }
+        .task { await loadArtistHighlights() }
+        .task { await loadArtistTopSongs() }
+        .task(id: artistCatalogLoaded ? albums.map(\.id) : nil) {
+            guard artistCatalogLoaded else { return }
+            await loadSimilarArtistsFromGenres()
+        }
+        .task(id: artistCatalogLoaded ? albums.map(\.id) : nil) {
+            guard artistCatalogLoaded else { return }
+            await loadArtistLibrarySections()
+        }
+        .task(id: route == .page(.search) ? SearchRequest(query: searchQuery, submission: searchSubmission) : nil) {
+            if route == .page(.search) { await runSearch(searchQuery) }
+        }
+    }
+
+    private var pageScroll: some View {
+        Group {
+            if library.server != nil {
+                switch route {
+                case .page(.artists):
+                    indexed(artists, name: \.name) { section, _, _ in
+                        ForEach(section) { artist in
+                            Button { library.navigate(.artist(artist)) } label: {
+                                indexRow(title: artist.name, subtitle: artist.albumCount.map { "\($0) \($0 == 1 ? "album" : "albums")" },
+                                         cover: artist.coverArt)
+                            }
+                            .buttonStyle(SubtleButton(row: true))
+                        }
+                    }
+                case .page(.albums):
+                    indexed(albums, name: \.name, detail: { $0.artist ?? "" }) { section, _, _ in
+                        ForEach(section) { album in
+                            HStack(spacing: 12) {
+                                Button { library.navigate(.album(album)) } label: {
+                                    RecordArt(id: album.coverArt, server: library.server, zoomsOnHover: true)
+                                        .frame(width: 42, height: 42)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Open album \(album.name)")
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Button { library.navigate(.album(album)) } label: {
+                                        Text(album.name).font(.callout.weight(.semibold)).lineLimit(1)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(TextLinkButton())
+                                    albumCreditLinks(album).font(.caption)
+                                }
+                                Button { library.navigate(.album(album)) } label: {
+                                    Image(systemName: "chevron.right").font(.caption)
+                                        .foregroundStyle(mutedText)
+                                        .frame(width: 18, height: 28)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityHidden(true)
+                            }
+                            .padding(7)
+                            .modifier(SubtleRow())
+                            .modifier(PrefetchAlbumOnHover(server: library.server, albumID: album.id))
+                        }
+                    }
+                case .page(.songs):
+                    indexed(songs, name: \.title, detail: { [$0.artist, $0.album].compactMap { $0 }.joined(separator: " ") }) {
+                        section, ordered, start in tracks(section, allTracks: ordered, sectionOffset: start)
+                    }
+                default: standardPageScroll
+                }
+            } else {
+                standardPageScroll
+            }
+        }
+        .task(id: route == .page(.home) ? library.history.prefix(48).map(\.id) : []) {
+            guard route == .page(.home), let server = library.server else { return }
+            let albums = await server.recentlyPlayedAlbums(from: library.history)
+            if !Task.isCancelled { recentAlbums = albums }
+        }
+        .task(id: route == .page(.home) ? [library.playlistRevision, homePlaylistRetry] : []) {
+            guard route == .page(.home), let server = library.server else { return }
+            homePlaylistError = false
+            do {
+                let available = try await server.request("getPlaylists").playlists?.playlist ?? []
+                if !Task.isCancelled { playlists = available }
+            } catch {
+                if !Task.isCancelled { homePlaylistError = true }
+            }
+        }
+        .task(id: artistAction) {
+            if let artistAction { await performArtistAction(artistAction) }
+        }
+        .task(id: pageLoadKey) {
+            guard route != .page(.search) else { return }
+            while busy && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            if !Task.isCancelled { await loadPage(more: false) }
+        }
+        .onChange(of: active) {
+            if !active { searchFocused = false }
+        }
+    }
+
+    private var pageLoadKey: Int {
+        switch route {
+        case .genre: return genreShowsSongs ? 1 : 0
+        case .playlist, .page(.playlists): return library.playlistRevision
+        case .page(.favorites): return library.favoriteRevision
+        default: return 0
+        }
+    }
+
+    private func indexed<Item: Identifiable, Rows: View>(
+        _ items: [Item], name: KeyPath<Item, String>, detail: @escaping (Item) -> String = { _ in "" },
+        @ViewBuilder rows: @escaping ([Item], [Item], Int) -> Rows
+    ) -> some View {
+        AlphabeticalBrowser(title: route.title, items: items, name: name, detail: detail,
+                            loading: loadingPage, failure: failure, retry: { Task { await refresh() } }, rows: rows)
+    }
+
+    private func indexRow(title: String, subtitle: String?, cover: String?) -> some View {
+        HStack(spacing: 12) {
+            RecordArt(id: cover, server: library.server, zoomsOnHover: true)
+                .frame(width: 42, height: 42)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.callout.weight(.semibold)).lineLimit(1)
+                if let subtitle { Text(subtitle).font(.caption).foregroundStyle(mutedText).lineLimit(1) }
+            }
+            Spacer()
+            Image(systemName: "chevron.right").font(.caption).foregroundStyle(mutedText).accessibilityHidden(true)
+        }
+        .padding(7)
+        .contentShape(Rectangle())
+    }
+
+    private var standardPageScroll: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 23) {
+                if let failure {
+                    HStack {
+                        Label(failure, systemImage: "exclamationmark.circle")
+                            .font(.callout)
+                        Spacer()
+                        if route != .page(.settings) {
+                            Button("Retry") { Task { await refresh() } }.buttonStyle(SubtleButton())
+                        }
+                    }
+                    .padding(12)
+                    .background(selection.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                }
+                if route.needsServer && library.server == nil {
+                    pageTitle(route.title)
+                    if library.restoring {
+                        serverConnectionButton
+                    } else {
+                        empty("Connect your library", text: "Browse your music from a Navidrome or Subsonic server.", icon: "externaldrive")
+                        serverConnectionButton
+                    }
+                } else {
+                    content
+                }
+            }
+            .padding(.horizontal, 29)
+            .padding(.vertical, 27)
+            .frame(maxWidth: 1200, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
+        }
+        .contentMargins(.top, navigationHeight, for: .scrollContent)
+        .contentMargins(.bottom, playerClearance, for: .scrollContent)
+    }
+
+    @ViewBuilder private var content: some View {
+        switch route {
+        case .page(.home):
+            if let first = albums.first {
+                feature(title: first.name, subtitle: first.artist ?? "Unknown artist",
+                        detail: "Recently added", cover: first.coverArt, creditedAlbum: first,
+                        openCover: { library.navigate(.album(first)) }) {
+                    Button { library.navigate(.album(first)) } label: {
+                        Label("Open Album", systemImage: "arrow.right")
+                    }
+                    .buttonStyle(SubtleButton(prominent: true, framed: true))
+                    .modifier(PrefetchAlbumOnHover(server: library.server, albumID: first.id))
+                }
+            } else if library.server == nil {
+                feature(title: "Your music library", subtitle: "Play from your server or add audio files from this Mac.",
+                        detail: nil, cover: nil) {
+                    serverConnectionButton
+                    Button("Add Files", action: addFiles).buttonStyle(SubtleButton(framed: true))
+                }
+            } else if !loadingPage && failure == nil {
+                empty("No new albums", text: "Browse all albums or add local files.", icon: "square.stack")
+                Button("Browse Albums") { library.navigate(.page(.albums)) }.buttonStyle(SubtleButton(framed: true))
+            }
+            if !recentAlbums.isEmpty {
+                groupHeading("Recently Played", destination: .history)
+                Button {
+                    if let seed = library.history.prefix(6).randomElement() { library.startRadio(seed) }
+                } label: {
+                    Label("Discovery Mix", systemImage: "sparkles")
+                }
+                .disabled(!library.canStartPlayback)
+                albumGrid(recentAlbums)
+            }
+            if albums.count > 1 {
+                groupHeading("Recently Added", destination: .albums)
+                albumGrid(Array(albums.dropFirst()))
+            }
+            if library.server != nil { homeNewReleases }
+            if library.server != nil {
+                groupHeading("Playlists", destination: .playlists)
+                Button(action: buildPlaylist) { Label("Build Playlist…", systemImage: "plus") }
+                    .buttonStyle(SubtleButton(framed: true))
+                if homePlaylistError {
+                    Button("Retry Playlists") { homePlaylistRetry += 1 }.buttonStyle(SubtleButton())
+                }
+                collectionLinks(Array(playlists.prefix(6)), title: \.name, icon: "music.note.list") {
+                    library.navigate(.playlist($0))
+                }
+            }
+            if !library.files.isEmpty {
+                groupHeading("Local Files", destination: .files)
+                tracks(Array(library.files.prefix(5)))
+            }
+        case .page(.search):
+            pageTitle("Search")
+            HStack(spacing: 9) {
+                Image(systemName: "magnifyingglass").foregroundStyle(mutedText).accessibilityHidden(true)
+                TextField("Song, artist, or album", text: $library.searchText)
+                    .textFieldStyle(.plain)
+                    .focused($searchFocused)
+                    .task(id: active ? library.searchFocusRequest : nil) {
+                        guard active else { return }
+                        do { try await Task.sleep(for: .milliseconds(45)) }
+                        catch { return }
+                        searchFocused = true
+                    }
+                    .onSubmit { submitSearch() }
+                if !library.searchText.isEmpty {
+                    Button {
+                        library.searchText = ""
+                        searchFocused = true
+                    } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(SubtleButton())
+                    .accessibilityLabel("Clear Search")
+                    .help("Clear Search")
+                }
+                Button("Search", action: submitSearch).buttonStyle(SubtleButton(framed: true))
+                    .disabled(searchQuery.isEmpty)
+            }
+            .defaultFocus($searchFocused, true)
+            .padding(10)
+            .background(surface, in: RoundedRectangle(cornerRadius: 9))
+            if searchQuery.isEmpty {
+                Text(library.server == nil ? "Search your local files." : "Search your local files and connected server.")
+                    .foregroundStyle(mutedText)
+            } else {
+                let matches = library.files.filter {
+                    [$0.title, $0.artist ?? "", $0.album ?? ""].contains { $0.localizedCaseInsensitiveContains(searchQuery) }
+                }
+                if !matches.isEmpty { Text("Local Files").font(.title3.bold()); tracks(matches) }
+                if resultsQuery == searchQuery {
+                    if !artists.isEmpty { Text("Artists").font(.title3.bold()); artistList }
+                    if !albums.isEmpty { Text("Albums").font(.title3.bold()); albumGrid(albums) }
+                    if !songs.isEmpty { Text("Server Tracks").font(.title3.bold()); tracks(songs) }
+                    if matches.isEmpty && songs.isEmpty && artists.isEmpty && albums.isEmpty && failure == nil {
+                        empty("No matches", text: "Try another song, artist, or album.", icon: "magnifyingglass")
+                    }
+                } else if library.server != nil && failure == nil {
+                    ProgressView("Searching…").controlSize(.small)
+                }
+            }
+        case .page(.artists), .page(.albums), .page(.songs):
+            EmptyView()
+        case .page(.decades):
+            pageTitle("Decades")
+            let currentYear = Calendar.current.component(.year, from: Date())
+            LazyVStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(stride(from: currentYear - currentYear % 10, through: 1900, by: -10)), id: \.self) { year in
+                    Button { library.navigate(.decade(year)) } label: {
+                        Label("\(year)s", systemImage: "calendar").frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(SubtleButton())
+                    .padding(.vertical, 5)
+                }
+            }
+        case .decade:
+            pageTitle(route.title)
+            if albums.isEmpty && !loadingPage && failure == nil { empty("No albums in this decade", text: nil, icon: "calendar") }
+            albumGrid(albums)
+            loadMore
+        case .page(.folders):
+            pageTitle("Folders")
+            if directories.isEmpty && !loadingPage && failure == nil { empty("No folders", text: nil, icon: "folder") }
+            collectionLinks(directories, title: \.name, icon: "folder") {
+                library.navigate(.directory(id: $0.id, title: $0.name))
+            }
+        case .directory:
+            pageTitle(route.title)
+            collectionLinks(folderEntries, title: \.title, icon: "folder") {
+                library.navigate(.directory(id: $0.id, title: $0.title))
+            }
+            if folderEntries.isEmpty && songs.isEmpty && !loadingPage && failure == nil { empty("This folder is empty", text: nil, icon: "folder") }
+            if !songs.isEmpty {
+                Button("Queue Songs") { library.enqueue(songs) }
+                tracks(songs)
+            }
+        case .page(.genres):
+            pageTitle("Genres")
+            if genres.isEmpty && !loadingPage && failure == nil { empty("No genres", text: nil, icon: "guitars") }
+            collectionLinks(genres, title: \.value, icon: "guitars") { library.navigate(.genre($0)) }
+        case .genre(let genre):
+            pageTitle(genre.value)
+            Picker("Browse Genre", selection: $genreShowsSongs) {
+                Text("Albums").tag(false)
+                Text("Songs").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 220)
+            .disabled(busy)
+            if genreShowsSongs {
+                if songs.isEmpty && !loadingPage && failure == nil { empty("No songs in this genre", text: nil, icon: "music.note") }
+                tracks(songs)
+            } else {
+                if albums.isEmpty && !loadingPage && failure == nil { empty("No albums in this genre", text: nil, icon: "square.stack") }
+                albumGrid(albums)
+            }
+            loadMore
+        case .page(.playlists):
+            Button(action: buildPlaylist) { Label("Build Playlist…", systemImage: "plus") }
+                .buttonStyle(SubtleButton(prominent: true))
+            if playlists.isEmpty && !loadingPage && failure == nil { empty("No playlists", text: "Save a queue to create one.", icon: "music.note.list") }
+            collectionLinks(playlists, title: \.name, icon: "music.note.list") { library.navigate(.playlist($0)) }
+        case .playlist(let playlist):
+            pageTitle(playlist.name)
+            HStack {
+                Button("Play Playlist") { library.play(songs) }.buttonStyle(SubtleButton(prominent: true))
+                    .disabled(!library.canStartPlayback)
+                Button("Shuffle") { library.shuffle(songs) }
+                    .disabled(!library.canStartPlayback)
+                Button("Queue Songs") { library.enqueue(songs) }
+            }
+            .disabled(songs.isEmpty)
+            if songs.isEmpty && !loadingPage && failure == nil { empty("This playlist is empty", text: nil, icon: "music.note.list") }
+            tracks(songs, numbered: true)
+        case .page(.favorites):
+            pageTitle("Favorite Songs")
+            let favorites = songs.filter { library.favoriteOverrides[$0.id] != false }
+            if favorites.isEmpty && !loadingPage && failure == nil { empty("No favorite songs", text: nil, icon: "heart") }
+            tracks(favorites)
+        case .page(.history):
+            pageTitle("Recently Played")
+            if library.history.isEmpty { empty("No listening history", text: "Songs you play in SoundShelf will appear here.", icon: "clock.arrow.circlepath") }
+            tracks(library.history)
+        case .page(.files):
+            pageTitle("Local Files")
+            if library.files.isEmpty {
+                empty("Your local library is empty", text: "Add audio files from this Mac to start listening.", icon: "folder")
+                Button("Add Files", action: addFiles).buttonStyle(SubtleButton(prominent: true))
+            } else { tracks(library.files) }
+        case .page(.settings):
+            VStack(alignment: .leading, spacing: 28) {
+                settings
+                VStack(alignment: .leading, spacing: 12) {
+                    Picker("Mac Track Transitions", selection: $library.macTransition) {
+                        ForEach(Library.MacTransition.allCases) { mode in Text(mode.rawValue).tag(mode) }
+                    }
+                    if library.macTransition == .crossfade {
+                        Slider(value: $library.crossfadeSeconds, in: 1...10, step: 1) {
+                            Text("Overlap: \(Int(library.crossfadeSeconds)) seconds")
+                        }
+                    }
+                    EqualizerPanel(library: library)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Toggle("ReplayGain for Mac Playback", isOn: $library.replayGainEnabled)
+                        .help("Use track loudness tags for playback through this Mac, including AirPlay.")
+                }
+            }
+            .frame(maxWidth: 760, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case .album(let album):
+            albumTitle(album)
+            if loadingPage && songs.isEmpty {
+                ProgressView("Loading tracks…").controlSize(.small)
+            } else if songs.isEmpty && failure == nil {
+                empty("No tracks in this album", text: nil, icon: "music.note")
+            }
+            tracks(songs, numbered: true)
+        case .artist(let reference):
+            let artist = detailArtist ?? reference
+            VStack(alignment: .leading, spacing: 10) {
+                Text(artist.name)
+                    .font(.system(size: 42, weight: .bold, design: .rounded))
+                    .accessibilityAddTraits(.isHeader)
+                    .lineLimit(3)
+                if let count = artist.albumCount {
+                    Text("\(count) \(count == 1 ? "album" : "albums")")
+                        .font(.callout)
+                        .foregroundStyle(mutedText)
+                }
+                HStack(spacing: 10) {
+                    Button { artistAction = .play } label: { Label("Play Artist", systemImage: "play.fill") }
+                        .buttonStyle(SubtleButton(prominent: true, framed: true))
+                        .disabled(albums.isEmpty || artistAction != nil || !library.canStartPlayback)
+                    Button { artistAction = .shuffle } label: { Label("Shuffle Artist", systemImage: "shuffle") }
+                        .buttonStyle(SubtleButton(framed: true))
+                        .disabled(albums.isEmpty || artistAction != nil || !library.canStartPlayback)
+                    Menu {
+                        Button("Start Artist Radio") { artistAction = .radio }
+                    } label: {
+                        Image(systemName: "ellipsis.circle").frame(width: 36, height: 28)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .modifier(ButtonFeedback())
+                    .accessibilityLabel("Artist Actions")
+                    .help("Artist Actions")
+                    .disabled(albums.isEmpty || artistAction != nil || library.outputBusy)
+                    if artistAction != nil {
+                        ProgressView().controlSize(.small).accessibilityLabel("Loading artist catalog")
+                    }
+                }
+            }
+            .foregroundStyle(textColor)
+            .shadow(color: .black.opacity(0.62), radius: 5, y: 1)
+            .frame(maxWidth: 550, minHeight: 262, alignment: .bottomLeading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            artistSongSection("Top Songs", songs: topArtistSongs)
+            artistNewReleases
+            artistDiscography(artist)
+            artistSongSection("Most Played", songs: mostPlayedArtistSongs)
+            artistSimilarSection
+        }
+        if loadingPage && route != .page(.search) {
+            switch route {
+            case .album: EmptyView()
+            default: ProgressView("Loading…").controlSize(.small)
+            }
+        }
+    }
+
+    @ViewBuilder private func artistSongSection(_ title: String, songs: [Track]) -> some View {
+        if !songs.isEmpty {
+            Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            tracks(songs, numbered: true, showsArtwork: true)
+        }
+    }
+
+    @ViewBuilder private func artistDiscography(_ artist: Artist) -> some View {
+        let sections = Dictionary(grouping: albums + featuredArtistAlbums) { $0.section(for: artist) }
+        ForEach(Album.ArtistSection.allCases) { section in
+            if let entries = sections[section], !entries.isEmpty {
+                HStack {
+                    Text(section.rawValue).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    if section == .album {
+                        Button("Queue Songs") { artistAction = .queue }.disabled(artistAction != nil)
+                    }
+                }
+                albumGrid(entries.sorted {
+                    $0.releaseDate == $1.releaseDate
+                        ? $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                        : $0.releaseDate > $1.releaseDate
+                })
+            }
+        }
+        if albums.isEmpty && featuredArtistAlbums.isEmpty && !loadingPage && failure == nil {
+            empty("No releases in your library", text: nil, icon: "square.stack")
+        }
+    }
+
+    @ViewBuilder private var artistSimilarSection: some View {
+        if !similarArtists.isEmpty {
+            Text("Similar Artists").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            if similarFromGenres {
+                Text("Based on shared genres").font(.caption).foregroundStyle(mutedText)
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 108), spacing: 16, alignment: .top)], spacing: 14) {
+                ForEach(similarArtists) { artist in
+                    Button { library.navigate(.artist(artist)) } label: {
+                        VStack(spacing: 8) {
+                            RecordArt(id: artist.coverArt, server: library.server, pixels: 180, zoomsOnHover: true)
+                                .frame(width: 82, height: 82)
+                                .clipShape(Circle())
+                            Text(artist.name).font(.callout.weight(.medium)).lineLimit(2)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .top)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TextLinkButton())
+                    .accessibilityLabel("Open artist \(artist.name)")
+                }
+            }
+        }
+    }
+
+    private func loadArtistLibrarySections() async {
+        guard case .artist(let artist) = route, let server = library.server else { return }
+        async let guest = server.featuredAlbums(for: artist, beside: albums)
+        let owned = albums.filter { $0.section(for: artist) != .featured }
+        let catalog = (try? await server.catalogTracks(from: owned)) ?? []
+        guard !Task.isCancelled else { return }
+        mostPlayedArtistSongs = Array(catalog.filter { ($0.playCount ?? 0) > 0 }.sorted {
+            ($0.playCount ?? 0) == ($1.playCount ?? 0)
+                ? $0.title.localizedStandardCompare($1.title) == .orderedAscending
+                : ($0.playCount ?? 0) > ($1.playCount ?? 0)
+        }.prefix(5))
+        let featured = await guest
+        if !Task.isCancelled { featuredArtistAlbums = featured }
+    }
+
+    private func loadSimilarArtistsFromGenres() async {
+        guard case .artist(let artist) = route, let server = library.server, similarArtists.isEmpty else { return }
+        let owned = albums.filter { $0.section(for: artist) != .featured }
+        var genres = owned.compactMap(\.genre).filter { !$0.isEmpty }
+        if genres.isEmpty {
+            let tracks = (try? await server.catalogTracks(from: Array(owned.prefix(2)))) ?? []
+            genres = tracks.compactMap(\.genre).filter { !$0.isEmpty }
+        }
+        let counts = Dictionary(grouping: genres, by: { $0 }).mapValues(\.count)
+        guard !Task.isCancelled, similarArtists.isEmpty,
+              let genre = counts.max(by: { $0.value < $1.value })?.key else { return }
+        let response = try? await server.request("getRandomSongs", ["genre": genre, "size": "60"], timeout: 5)
+        let candidates = (response?.randomSongs?.song ?? []).flatMap { track -> [Artist] in
+            if let artists = track.artists, !artists.isEmpty { return artists }
+            if let id = track.artistId, let name = track.artist {
+                return [Artist(id: id, name: name, coverArt: nil, albumCount: nil, musicBrainzId: nil)]
+            }
+            return []
+        }
+        var seen: Set<String> = [artist.id]
+        let references = Array(candidates.filter { seen.insert($0.id).inserted }.prefix(8))
+        guard !Task.isCancelled, similarArtists.isEmpty, !references.isEmpty else { return }
+        similarFromGenres = true
+        similarArtists = references
+        await fillMissingArtistCovers(references, server: server, forGenreMatches: true)
+    }
+
+    private func fillMissingArtistCovers(_ artists: [Artist], server: Server, forGenreMatches: Bool) async {
+        await withTaskGroup(of: Artist?.self) { group in
+            for artist in artists where artist.coverArt == nil {
+                group.addTask {
+                    guard let detail = try? await server.request("getArtist", ["id": artist.id], timeout: 4).artist,
+                          let cover = detail.coverArt else { return nil }
+                    return Artist(id: artist.id, name: artist.name, coverArt: cover,
+                                  albumCount: detail.albumCount, musicBrainzId: detail.musicBrainzId ?? artist.musicBrainzId)
+                }
+            }
+            for await artist in group {
+                guard !Task.isCancelled, similarFromGenres == forGenreMatches, let artist,
+                      let index = similarArtists.firstIndex(where: { $0.id == artist.id }) else { continue }
+                similarArtists[index] = artist
+            }
+        }
+    }
+
+    private func performArtistAction(_ action: ArtistAction) async {
+        defer { artistAction = nil }
+        guard let server = library.server else { return }
+        do {
+            let catalog = try await server.catalogTracks(from: albums)
+            try Task.checkCancellation()
+            guard action == .queue || !library.outputBusy else {
+                library.notice = "Wait for the current playback change to finish, then try again."
+                return
+            }
+            guard !catalog.isEmpty else {
+                library.notice = "This artist has no playable tracks."
+                return
+            }
+            switch action {
+            case .play: library.play(catalog)
+            case .shuffle: library.shuffle(catalog)
+            case .queue: library.enqueue(catalog)
+            case .radio: library.startRadio(catalog.randomElement() ?? catalog[0])
+            }
+        } catch {
+            if !Task.isCancelled { library.notice = "Couldn’t load the artist’s catalog. \(error.localizedDescription)" }
+        }
+    }
+
+    private var homeNewReleases: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("New Releases").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Spacer()
+                if library.checkingHomeReleases {
+                    if let progress = library.homeReleaseProgress, progress.total > 0 {
+                        Text("\(progress.checked) of \(progress.total) artists checked")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(mutedText)
+                    }
+                    ProgressView().controlSize(.small).accessibilityLabel("Checking new releases")
+                } else {
+                    Button {
+                        Task { await library.loadHomeReleases(refresh: true) }
+                    } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(SubtleButton())
+                    .accessibilityLabel("Refresh New Releases")
+                    .help("Refresh New Releases")
+                }
+            }
+            releaseGrid(Array(library.homeReleases.prefix(homeReleaseLimit)))
+            if library.homeReleases.count > homeReleaseLimit {
+                Button("Show More") { homeReleaseLimit += 12 }
+                    .buttonStyle(SubtleButton())
+                    .accessibilityLabel("Show More New Releases")
+            }
+            if library.homeReleasesIncomplete {
+                Text("Some releases couldn’t load. Try refreshing.").font(.callout).foregroundStyle(mutedText)
+            } else if library.homeReleases.isEmpty {
+                Text(library.checkingHomeReleases ? "Checking artists in your library…" : "No new releases found in the past year.")
+                    .font(.callout).foregroundStyle(mutedText)
+            }
+        }
+    }
+
+    private var artistNewReleases: some View {
+        let saved: [HomeRelease]
+        if case .artist(let artist) = route {
+            saved = HomeRelease.saved(for: detailArtist ?? artist, in: library.homeReleases)
+        } else {
+            saved = []
+        }
+        let owned: [Album]
+        if case .artist(let artist) = route {
+            owned = albums.filter { $0.section(for: detailArtist ?? artist) == .album }
+        } else {
+            owned = []
+        }
+        let visible: [HomeRelease]
+        if case .releases(let items) = releaseCatalog {
+            visible = HomeRelease.refreshed(items, saved: saved, albums: owned)
+        } else {
+            visible = HomeRelease.refreshed(saved.compactMap(\.catalog), saved: saved, albums: owned)
+        }
+        return Group {
+            if !visible.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("New Releases").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                        if checkingArtistReleases {
+                            ProgressView().controlSize(.small).accessibilityLabel("Refreshing new releases")
+                        }
+                    }
+                    releaseGrid(visible)
+                }
+            }
+        }
+    }
+
+    private func releaseGrid(_ items: [HomeRelease]) -> some View {
+        coverGrid(items) { item in
+            VStack(alignment: .leading, spacing: 6) {
+                if let album = item.album {
+                    Button { library.navigate(.album(album)) } label: { releaseTile(item) }
+                        .buttonStyle(TextLinkButton())
+                        .modifier(PrefetchAlbumOnHover(server: library.server, albumID: album.id))
+                        .help(item.title)
+                    albumCreditLinks(album).font(.caption)
+                } else if let release = item.catalog {
+                    Link(destination: release.url) { releaseTile(item) }
+                        .buttonStyle(SubtleButton(highlight: false))
+                        .help("View \(item.title) on MusicBrainz")
+                    HStack(spacing: 5) {
+                        ForEach(release.credits ?? [], id: \.artist.id) { credit in
+                            ArtistCredit(library: library, name: credit.name ?? credit.artist.name,
+                                         catalogID: credit.artist.id)
+                        }
+                    }
+                    .font(.caption)
+                }
+                if let date = item.date.label { Text(date).font(.caption).foregroundStyle(mutedText).lineLimit(1) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func releaseTile(_ release: HomeRelease) -> some View {
+        albumTile(title: release.title, cover: release.album?.coverArt, release: release)
+    }
+
+    private func loadArtistTopSongs() async {
+        guard case .artist(let artist) = route, let server = library.server else { return }
+        let ranked = try? await server.request("getTopSongs",
+                                              ["artist": artist.name, "id": artist.id, "count": "5"], timeout: 6).topSongs?.song
+        guard !Task.isCancelled else { return }
+        var seen = Set<String>()
+        topArtistSongs = Array((ranked ?? []).filter { $0.isVideo != true && seen.insert($0.id).inserted }.prefix(5))
+    }
+
+    private func loadArtistHighlights() async {
+        guard case .artist(let artist) = route, let server = library.server else { return }
+        checkingArtistReleases = true
+        defer { checkingArtistReleases = false }
+        let artistInfo = try? await server.request("getArtistInfo2",
+                                                   ["id": artist.id, "count": "12", "includeNotPresent": "false"],
+                                                   timeout: 5).artistInfo2
+        guard !Task.isCancelled else { return }
+        var seen: Set<String> = [artist.id]
+        let related = (artistInfo?.similarArtist ?? []).filter { !$0.id.isEmpty && $0.id != "-1" && seen.insert($0.id).inserted }
+        if !related.isEmpty {
+            similarArtists = related
+            similarFromGenres = false
+        }
+        async let artwork: Void = fillMissingArtistCovers(related, server: server, forGenreMatches: false)
+        let knownID = detailArtist?.musicBrainzId ?? artist.musicBrainzId
+        let id = knownID.flatMap(UUID.init(uuidString:)) == nil ? artistInfo?.musicBrainzId : knownID
+        let result = try? await ReleaseCatalog.shared.recentReleases(artist: artist.name, id: id)
+        if !Task.isCancelled { releaseCatalog = result }
+        await artwork
+    }
+
+    private var detailBackdrop: some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            let height = geometry.size.height
+            ZStack(alignment: .topTrailing) {
+                LinearGradient(colors: [canvas, chrome],
+                               startPoint: .leading, endPoint: .trailing)
+                if let detailArtwork {
+                    let side = max(height, width * 0.83)
+                    Image(nsImage: detailArtwork)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
+                        .frame(width: side, height: side)
+                        .clipped()
+                        .mask {
+                            LinearGradient(stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .black, location: 0.27)
+                            ], startPoint: .leading, endPoint: .trailing)
+                        }
+                        .frame(width: width, height: height, alignment: .trailing)
+                }
+                LinearGradient(stops: [
+                    .init(color: canvas, location: 0),
+                    .init(color: canvas.opacity(0.72), location: 0.37),
+                    .init(color: canvas.opacity(0.08), location: 0.80)
+                ], startPoint: .leading, endPoint: .trailing)
+                LinearGradient(stops: [
+                    .init(color: canvas.opacity(0.09), location: 0),
+                    .init(color: canvas.opacity(0.30), location: 0.48),
+                    .init(color: canvas, location: 1)
+                ], startPoint: .top, endPoint: .bottom)
+            }
+            .frame(width: width, height: height)
+            .clipped()
+        }
+        .frame(height: 479)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func albumCredits(_ album: Album) -> some View {
+        let explicit = !detailArtists.isEmpty ? detailArtists : album.artists ?? []
+        let credits = explicit.isEmpty ? [detailArtist, album.artistId.flatMap { id in
+            album.artist.map { Artist(id: id, name: $0, coverArt: nil, albumCount: nil, musicBrainzId: nil) }
+        }].compactMap { $0 }.prefix(1) : explicit.prefix(explicit.count)
+        return HStack(spacing: 8) {
+            if credits.isEmpty {
+                if album.artist == nil { Text("Unknown artist").foregroundStyle(mutedText) }
+                albumCreditLinks(album)
+            } else {
+                ForEach(credits) { artist in
+                    ArtistCredit(library: library, name: artist.name, id: artist.id,
+                                 catalogID: artist.musicBrainzId.flatMap(UUID.init(uuidString:)))
+                }
+            }
+        }
+        .font(.title3)
+    }
+
+    private func albumCreditLinks(_ album: Album) -> some View {
+        HStack(spacing: 5) {
+            if let artists = album.artists, !artists.isEmpty {
+                ForEach(artists) { artist in
+                    ArtistCredit(library: library, name: artist.name, id: artist.id,
+                                 catalogID: artist.musicBrainzId.flatMap(UUID.init(uuidString:)))
+                }
+            } else if let artist = album.artist {
+                ArtistCredit(library: library, name: artist, id: album.artistId)
+            }
+        }
+    }
+
+    private func albumTitle(_ album: Album) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(album.name)
+                .foregroundStyle(textColor)
+                .font(.system(size: 42, weight: .bold, design: .rounded))
+                .accessibilityAddTraits(.isHeader)
+                .lineLimit(3)
+            albumCredits(album)
+            if !songs.isEmpty {
+                Text("\(songs.count) \(songs.count == 1 ? "song" : "songs")")
+                    .font(.callout).foregroundStyle(mutedText)
+            }
+            HStack(spacing: 10) {
+                Button { library.play(songs) } label: { Label("Play Album", systemImage: "play.fill") }
+                    .buttonStyle(SubtleButton(prominent: true, framed: true))
+                    .disabled(!library.canStartPlayback)
+                Button { library.shuffle(songs) } label: { Label("Shuffle", systemImage: "shuffle") }
+                    .buttonStyle(SubtleButton(framed: true))
+                    .disabled(!library.canStartPlayback)
+                Menu {
+                    Button("Queue Songs") { library.enqueue(songs) }
+                    Button("Start Album Radio") {
+                        if let seed = songs.randomElement() { library.startRadio(seed) }
+                    }
+                    .disabled(!library.canStartPlayback)
+                } label: {
+                    Image(systemName: "ellipsis.circle").frame(width: 36, height: 28)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .modifier(ButtonFeedback())
+                .accessibilityLabel("Album Actions")
+                .help("Album Actions")
+            }
+            .controlSize(.large)
+            .disabled(songs.isEmpty)
+            .padding(.top, 6)
+        }
+        .foregroundStyle(textColor)
+        .frame(maxWidth: 550, minHeight: 262, alignment: .bottomLeading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func pageTitle(_ title: String) -> some View {
+        Text(title).font(.system(size: 34, weight: .bold, design: .rounded)).accessibilityAddTraits(.isHeader)
+    }
+
+    private func groupHeading(_ title: String, destination: Library.Page) -> some View {
+        HStack {
+            Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            Spacer()
+            Button("See All") { library.navigate(.page(destination)) }
+                .buttonStyle(SubtleButton())
+                .accessibilityLabel("See all \(destination.rawValue)")
+        }
+    }
+
+    private func empty(_ title: String, text: String?, icon: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Image(systemName: icon).font(.title2).foregroundStyle(selection).accessibilityHidden(true)
+            Text(title).font(.headline)
+            if let text { Text(text).foregroundStyle(mutedText) }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(surface, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func feature<Actions: View>(
+        title: String, subtitle: String, detail: String?, cover: String?, creditedAlbum: Album? = nil,
+        openCover: (() -> Void)? = nil, @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        HStack(alignment: .center, spacing: 21) {
+            if let openCover {
+                Button(action: openCover) {
+                    RecordArt(id: cover, server: library.server, pixels: 640, zoomsOnHover: true)
+                        .frame(width: 164, height: 164)
+                }
+                .buttonStyle(SubtleButton(highlight: false))
+                .accessibilityLabel("Open \(title)")
+            } else {
+                RecordArt(id: cover, server: library.server, pixels: 640)
+                    .frame(width: 164, height: 164)
+            }
+            VStack(alignment: .leading, spacing: 9) {
+                if let detail { Text(detail).font(.caption.weight(.semibold)).foregroundStyle(mutedText) }
+                Text(title)
+                    .foregroundStyle(textColor)
+                    .font(.system(size: 32, weight: .bold, design: .rounded))
+                    .accessibilityAddTraits(.isHeader)
+                    .lineLimit(3)
+                if let creditedAlbum, creditedAlbum.artist != nil || creditedAlbum.artists?.isEmpty == false {
+                    albumCreditLinks(creditedAlbum).font(.callout)
+                } else {
+                    Text(subtitle).font(.callout).foregroundStyle(mutedText).lineLimit(3)
+                }
+                HStack(spacing: 8) { actions() }.padding(.top, 5)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(19)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            if creditedAlbum == nil {
+                RoundedRectangle(cornerRadius: 15).fill(.regularMaterial)
+                    .overlay { RoundedRectangle(cornerRadius: 15).fill(canvas.opacity(0.28)) }
+            }
+        }
+    }
+
+    private func collectionLinks<Item: Identifiable>(_ items: [Item], title: KeyPath<Item, String>,
+                                                     icon: String, open: @escaping (Item) -> Void) -> some View {
+        LazyVStack(alignment: .leading, spacing: 5) {
+            ForEach(items) { item in
+                Button { open(item) } label: {
+                    HStack {
+                        Label(item[keyPath: title], systemImage: icon)
+                        Spacer()
+                        Image(systemName: "chevron.right").foregroundStyle(mutedText)
+                    }
+                    .padding(9)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(SubtleButton(row: true))
+            }
+        }
+    }
+
+    private func coverGrid<Item: Identifiable, Tile: View>(
+        _ items: [Item], @ViewBuilder tile: @escaping (Item) -> Tile
+    ) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), spacing: 19, alignment: .topLeading)], alignment: .leading, spacing: 20) {
+            ForEach(items, content: tile)
+        }
+    }
+
+    private func albumTile(title: String, cover: String?, release: HomeRelease? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            RecordArt(id: cover, server: library.server, release: release, zoomsOnHover: true)
+                .aspectRatio(1, contentMode: .fit)
+            Text(title).font(.callout.weight(.semibold)).foregroundStyle(textColor).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private func albumGrid(_ items: [Album]) -> some View {
+        coverGrid(items) { album in
+            VStack(alignment: .leading, spacing: 6) {
+                Button { library.navigate(.album(album)) } label: {
+                    albumTile(title: album.name, cover: album.coverArt)
+                }
+                .buttonStyle(TextLinkButton())
+                .modifier(PrefetchAlbumOnHover(server: library.server, albumID: album.id))
+                .help(album.name)
+                albumCreditLinks(album).font(.caption)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var artistList: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 15, alignment: .topLeading)], alignment: .leading, spacing: 12) {
+            ForEach(artists) { artist in
+                Button { library.navigate(.artist(artist)) } label: {
+                    HStack(spacing: 10) {
+                        RecordArt(id: artist.coverArt, server: library.server, zoomsOnHover: true).frame(width: 45, height: 45)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(artist.name).font(.callout.weight(.semibold)).lineLimit(1)
+                            if let count = artist.albumCount {
+                                Text("\(count) \(count == 1 ? "album" : "albums")")
+                                    .font(.caption).foregroundStyle(mutedText)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(mutedText)
+                    }
+                    .padding(8)
+                    .contentShape(Rectangle())
+                    .background(surface, in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(SubtleButton(row: true))
+            }
+        }
+    }
+
+    private func tracks(_ items: [Track], numbered: Bool = false, showsArtwork: Bool = false, allTracks: [Track]? = nil,
+                        sectionOffset: Int = 0) -> some View {
+        LazyVStack(spacing: 1) {
+            ForEach(items.indices, id: \.self) { index in
+                let track = items[index]
+                let current = library.current?.id == track.id
+                let play = { library.play(allTracks ?? items, at: sectionOffset + index) }
+                HStack(alignment: .center, spacing: 13) {
+                    Button(action: play) {
+                        Group {
+                            if current {
+                                PlayingIndicator(playing: library.playing, position: library.position, trace: library.currentAudioLevels)
+                            } else if numbered {
+                                Text(String(index + 1)).font(.caption.monospacedDigit()).foregroundStyle(mutedText)
+                            } else {
+                                Image(systemName: "play.circle")
+                                    .font(.body).foregroundStyle(mutedText)
+                            }
+                        }
+                        .frame(width: 22, height: 28)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(SubtleButton())
+                    .accessibilityHidden(true)
+                    .disabled(!library.canStartPlayback)
+
+                    if showsArtwork {
+                        RecordArt(id: track.coverArt, server: library.server)
+                            .frame(width: 36, height: 36)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button(action: play) {
+                            Text(track.title).font(.callout.weight(.medium)).lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Play \(track.title)")
+                        .disabled(!library.canStartPlayback)
+                        if showsArtwork, let name = track.album {
+                            Text(name).font(.caption).foregroundStyle(mutedText).lineLimit(1)
+                        } else if !numbered {
+                            if let artist = track.artist {
+                                ArtistCredit(library: library, name: artist, id: track.artistId).font(.caption)
+                            } else if let album = track.album {
+                                Text(album).font(.caption).foregroundStyle(mutedText).lineLimit(1)
+                            }
+                        }
+                    }
+                    Text(clock(track.duration)).font(.caption.monospacedDigit()).foregroundStyle(mutedText)
+                        .frame(width: 52)
+                        .accessibilityLabel("Duration \(clock(track.duration))")
+                    Button { library.addNext(track) } label: {
+                        Image(systemName: "text.insert")
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(SubtleButton())
+                    .accessibilityLabel("Play \(track.title) Next")
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 9)
+                .modifier(SubtleRow(fill: current ? selection.opacity(0.12) : (index.isMultiple(of: 2) ? .white.opacity(0.035) : .clear)))
+                .contextMenu {
+                    Button("Add to Queue") { library.enqueue([track]) }
+                    if track.localURL != nil {
+                        Button("Remove from Library") { library.removeLocal(track) }
+                    } else {
+                        Button("Start Song Radio") { library.startRadio(track) }
+                        let favorite = library.favoriteOverrides[track.id] ?? (track.starred != nil || route == .page(.favorites))
+                        Button(favorite ? "Remove Favorite" : "Favorite Song") {
+                            Task { await library.setFavorite(track, to: !favorite) }
+                        }
+                        Menu("Rating") {
+                            ForEach(1...5, id: \.self) { rating in
+                                Button {
+                                    Task { await library.setRating(track, to: rating) }
+                                } label: {
+                                    if (library.ratingOverrides[track.id] ?? track.userRating) == rating {
+                                        Label("\(rating) stars", systemImage: "checkmark")
+                                    } else { Text("\(rating) stars") }
+                                }
+                            }
+                            Button("Clear Rating") { Task { await library.setRating(track, to: 0) } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var loadMore: some View {
+        if more {
+            Button("Load More") { Task { await loadPage(more: true) } }
+                .buttonStyle(SubtleButton(framed: true))
+                .disabled(busy)
+        }
+    }
+
+    private var settings: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let server = library.server {
+                Text("Connected to \(server.root.host ?? "music server") as \(server.username).")
+            } else if let server = library.profile {
+                Text("Saved server: \(server.root.host ?? "music server")")
+            } else {
+                Text("Connect a Navidrome or Subsonic server to stream your music.")
+            }
+            HStack {
+                Button(library.server == nil ? "Connect Server" : "Add or Edit Server", action: connect)
+                    .buttonStyle(SubtleButton(prominent: true))
+                if library.server != nil {
+                    Button("Disconnect") { library.disconnect() }.disabled(library.outputBusy)
+                } else if library.profile != nil {
+                    Button("Reconnect") { Task { await library.reconnectSavedServer() } }
+                }
+                if let profile = library.profile {
+                    Button("Forget Saved Password") {
+                        Task {
+                            failure = nil
+                            do { try await library.forget(profile) }
+                            catch { failure = error.localizedDescription }
+                        }
+                    }
+                }
+            }
+            .disabled(library.restoring)
+            if !library.otherServers.isEmpty {
+                Text("Saved Servers and Users")
+                    .font(.caption.weight(.semibold)).foregroundStyle(mutedText)
+                    .padding(.top, 3)
+                ForEach(library.otherServers, id: \.historyKey) { server in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(server.root.host ?? server.root.absoluteString)
+                            Text(server.username).font(.caption).foregroundStyle(mutedText)
+                        }
+                        Spacer()
+                        Button("Switch") { Task { await library.switchServer(server) } }
+                        Menu("More") {
+                            Button("Forget Saved Password", role: .destructive) {
+                                Task {
+                                    do { try await library.forget(server) }
+                                    catch { failure = error.localizedDescription }
+                                }
+                            }
+                        }
+                    }
+                    .disabled(library.restoring || library.outputBusy)
+                }
+            }
+        }
+        .buttonStyle(SubtleButton())
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .task { await library.loadOtherServers() }
+    }
+
+    @ViewBuilder private var serverConnectionButton: some View {
+        if library.restoring {
+            ProgressView(library.connectionStatus).controlSize(.small)
+            if library.readingSavedPassword {
+                Button("Connect Manually", action: connect).buttonStyle(SubtleButton(framed: true))
+            }
+        } else if library.profile != nil {
+            Button("Reconnect") { Task { await library.reconnectSavedServer() } }
+                .buttonStyle(SubtleButton(prominent: true))
+        } else {
+            Button("Connect Server", action: connect)
+                .buttonStyle(SubtleButton(prominent: true))
+        }
+    }
+
+    private func submitSearch() {
+        guard !searchQuery.isEmpty else { return }
+        immediateSearch = true
+        searchSubmission += 1
+    }
+
+    private func runSearch(_ query: String) async {
+        guard !Task.isCancelled else { return }
+        let submitNow = immediateSearch
+        immediateSearch = false
+        failure = nil
+        resultsQuery = nil
+        artists = []
+        albums = []
+        songs = []
+        guard !query.isEmpty, let server = library.server else {
+            resultsQuery = query
+            return
+        }
+        do {
+            if !submitNow { try await Task.sleep(for: .milliseconds(250)) }
+            let reply = try await server.request("search3", [
+                "query": query, "artistCount": "12", "albumCount": "12", "songCount": "60"
+            ])
+            try Task.checkCancellation()
+            artists = reply.searchResult3?.artist ?? []
+            albums = reply.searchResult3?.album ?? []
+            songs = reply.searchResult3?.song ?? []
+            resultsQuery = query
+        } catch {
+            if !Task.isCancelled { failure = error.localizedDescription }
+        }
+    }
+
+    private func refresh() async {
+        if route == .page(.search) { submitSearch() }
+        else { await loadPage(more: false) }
+    }
+
+    private func readCatalog<Item: Identifiable>(
+        onPage: ([Item]) -> Void,
+        _ page: (Int, Int) async throws -> [Item]
+    ) async throws {
+        var items: [Item] = []
+        var seen = Set<Item.ID>()
+        var position = 0
+        while true {
+            try Task.checkCancellation()
+            let rows = try await page(position, 500)
+            try Task.checkCancellation()
+            let fresh = rows.filter { seen.insert($0.id).inserted }
+            guard !fresh.isEmpty else { return }
+            items.append(contentsOf: fresh)
+            onPage(items)
+            position += rows.count
+        }
+    }
+
+    private func loadPage(more append: Bool) async {
+        guard !busy else { return }
+        failure = nil
+        if !append {
+            offset = 0
+            more = false
+            switch route {
+            case .genre:
+                albums = []
+                songs = []
+            case .decade:
+                albums = []
+            default: break
+            }
+        }
+        guard let server = library.server else { return }
+        busy = true
+        defer {
+            busy = false
+            if !Task.isCancelled { hasLoadedPage = true }
+        }
+        do {
+            switch route {
+            case .page(.home):
+                let reply = try await server.request("getAlbumList2", ["type": "newest", "size": "9"])
+                albums = reply.albumList2?.album ?? []
+            case .page(.albums):
+                try await readCatalog(onPage: { albums = $0 }) { position, count in
+                    let reply = try await server.request("getAlbumList2", [
+                        "type": "alphabeticalByName", "size": String(count), "offset": String(position)
+                    ])
+                    return reply.albumList2?.album ?? []
+                }
+            case .page(.artists):
+                let reply = try await server.request("getArtists")
+                artists = reply.artists?.index?.flatMap(\.artist) ?? []
+            case .page(.songs):
+                try await readCatalog(onPage: { songs = $0 }) { position, count in
+                    let reply = try await server.request("search3", [
+                        "query": "", "artistCount": "0", "albumCount": "0",
+                        "songCount": String(count), "songOffset": String(position)
+                    ])
+                    return reply.searchResult3?.song ?? []
+                }
+            case .page(.search): break
+            case .album(let album):
+                let detail = try await AlbumDetailCache.shared.detail(on: server, id: album.id)
+                try Task.checkCancellation()
+                songs = detail?.song ?? []
+                detailCoverID = detail?.record?.coverArt ?? songs.first?.coverArt
+                var seen = Set<String>()
+                detailArtists = (detail?.record?.artists ?? []).filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+                if let id = detail?.record?.artistId ?? album.artistId,
+                   let name = detail?.record?.artist ?? album.artist, !id.isEmpty {
+                    detailArtist = Artist(id: id, name: name, coverArt: nil, albumCount: nil, musicBrainzId: nil)
+                }
+            case .artist(let artist):
+                let reply = try await server.request("getArtist", ["id": artist.id])
+                albums = reply.artist?.album ?? []
+                artistCatalogLoaded = true
+                if let detail = reply.artist {
+                    detailArtist = Artist(id: artist.id, name: detail.name ?? artist.name,
+                                          coverArt: detail.coverArt ?? artist.coverArt,
+                                          albumCount: detail.albumCount ?? artist.albumCount,
+                                          musicBrainzId: detail.musicBrainzId ?? artist.musicBrainzId)
+                }
+            case .page(.playlists):
+                playlists = try await server.request("getPlaylists").playlists?.playlist ?? []
+            case .playlist(let playlist):
+                songs = try await server.request("getPlaylist", ["id": playlist.id]).playlist?.entry ?? []
+            case .page(.decades): break
+            case .decade(let year):
+                let reply = try await server.request("getAlbumList2", [
+                    "type": "byYear", "fromYear": String(year + 9), "toYear": String(year),
+                    "size": String(batch), "offset": String(offset)
+                ])
+                let rows = reply.albumList2?.album ?? []
+                let known = Set(albums.map(\.id))
+                albums.append(contentsOf: rows.filter { !known.contains($0.id) })
+                offset += rows.count
+                more = rows.count == batch
+            case .page(.folders):
+                directories = try await server.request("getIndexes").indexes?.index?.flatMap(\.artist) ?? []
+            case .directory(let id, _):
+                let entries = try await server.request("getMusicDirectory", ["id": id]).directory?.child ?? []
+                folderEntries = entries.filter { $0.isDir == true }
+                songs = entries.filter { $0.isDir != true && $0.isVideo != true }
+            case .page(.genres):
+                genres = try await server.request("getGenres").genres?.genre ?? []
+            case .genre(let genre):
+                let page = ["genre": genre.value, "offset": String(offset)]
+                if genreShowsSongs {
+                    let reply = try await server.request("getSongsByGenre", page.merging(["count": String(batch)]) { _, new in new })
+                    let rows = reply.songsByGenre?.song ?? []
+                    let known = Set(songs.map(\.id))
+                    songs.append(contentsOf: rows.filter { !known.contains($0.id) })
+                    offset += rows.count
+                    more = rows.count == batch
+                } else {
+                    let reply = try await server.request("getAlbumList2", page.merging(["type": "byGenre", "size": String(batch)]) { _, new in new })
+                    let rows = reply.albumList2?.album ?? []
+                    let known = Set(albums.map(\.id))
+                    albums.append(contentsOf: rows.filter { !known.contains($0.id) })
+                    offset += rows.count
+                    more = rows.count == batch
+                }
+            case .page(.favorites):
+                songs = try await server.request("getStarred2").starred2?.song ?? []
+            case .page(.files), .page(.settings), .page(.history): break
+            }
+        } catch {
+            if !Task.isCancelled { failure = error.localizedDescription }
+        }
+    }
+}
+
+private struct MovingCover: View {
+    let id: String?
+    let server: Server?
+    let playing: Bool
+    let size: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var frame: CGImage?
+
+    var body: some View {
+        ZStack {
+            RecordArt(id: id, server: server)
+            if let frame {
+                Image(decorative: frame, scale: 1)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+            }
+        }
+        .accessibilityHidden(true)
+        .task(id: playing && !reduceMotion ? id.map { "\(server?.historyKey ?? "")|\($0)" } : nil) {
+            frame = nil
+            guard playing, !reduceMotion, let id, let server, let data = await server.coverData(id, size: nil),
+                  let source = CGImageSourceCreateWithData(data as CFData, nil) else { return }
+            let count = CGImageSourceGetCount(source)
+            guard count > 1, count <= 180 else { return }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 350,
+                kCGImageSourceCreateThumbnailWithTransform: true
+            ]
+            var frames: [(CGImage, Double)] = []
+            for index in 0..<count {
+                guard !Task.isCancelled,
+                      let image = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else { return }
+                let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [String: Any]
+                let delay = ["{GIF}", "{WebP}", "{PNG}"].lazy.compactMap { key -> Double? in
+                    guard let values = props?[key] as? [String: Any] else { return nil }
+                    return values["UnclampedDelayTime"] as? Double ?? values["DelayTime"] as? Double
+                }.first ?? 0.10
+                frames.append((image, delay.isFinite ? min(5, max(0.05, delay)) : 0.10))
+                if index % 8 == 7 { await Task.yield() }
+            }
+            while !Task.isCancelled {
+                for (image, delay) in frames {
+                    guard !Task.isCancelled else { return }
+                    frame = image
+                    do { try await Task.sleep(for: .seconds(delay)) }
+                    catch { return }
+                }
+            }
+        }
+    }
+}
+
+private struct AirPlayPicker: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.player = player
+        view.setAccessibilityLabel("Choose an AirPlay Output")
+        return view
+    }
+
+    func updateNSView(_ view: AVRoutePickerView, context: Context) {
+        view.player = player
+    }
+}
+
+@MainActor private struct EqualizerPanel: View {
+    @ObservedObject var library: Library
+    @State private var draggingBand: Int?
+    private let travel = 116.0
+
+    var body: some View {
+        let selected = EqualizerPreset.allCases.first { $0.gains == library.equalizerGains }
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Toggle("Equalizer", isOn: $library.equalizerEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                Spacer()
+                Menu {
+                    ForEach(EqualizerPreset.allCases) { preset in
+                        Button {
+                            library.selectEqualizerPreset(preset)
+                        } label: {
+                            if preset == selected { Label(preset.rawValue, systemImage: "checkmark") }
+                            else { Text(preset.rawValue) }
+                        }
+                    }
+                } label: {
+                    Text(selected?.rawValue ?? "Custom")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel("Equalizer Preset")
+                .accessibilityValue(selected?.rawValue ?? "Custom")
+            }
+            HStack(alignment: .top, spacing: 12) {
+                VStack(spacing: 5) {
+                    Text("dB").frame(height: 15)
+                    VStack {
+                        Text("+12")
+                        Spacer()
+                        Text("0")
+                        Spacer()
+                        Text("−12")
+                    }
+                    .frame(height: travel)
+                }
+                .font(.caption.monospacedDigit()).foregroundStyle(mutedText)
+                .accessibilityHidden(true)
+                ZStack(alignment: .top) {
+                    Rectangle().fill(.white.opacity(0.11))
+                        .frame(height: 1)
+                        .padding(.top, 20 + travel / 2)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    HStack(spacing: 9) {
+                        ForEach(EqualizerTap.frequencies.indices, id: \.self) { band in
+                            fader(band)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+            }
+            Text("Applies to Mac playback and AirPlay.")
+                .font(.caption).foregroundStyle(mutedText)
+        }
+        .frame(maxWidth: 450, alignment: .leading)
+        .padding(.top, 9)
+    }
+
+    private func fader(_ band: Int) -> some View {
+        let frequency = Int(EqualizerTap.frequencies[band])
+        let gain = Int(library.equalizerGains[band].rounded())
+        let label = frequency < 1_000 ? "\(frequency) Hz" : String(format: "%g kHz", Double(frequency) / 1_000)
+        return VStack(spacing: 5) {
+            Text(gain > 0 ? "+\(gain)" : "\(gain)")
+                .font(.caption.monospacedDigit()).frame(height: 15)
+                .accessibilityHidden(true)
+            AccentSlider(value: Binding(
+                get: { library.equalizerGains[band] },
+                set: {
+                    library.setEqualizerBand(band, gain: $0.rounded())
+                    if draggingBand != band { library.applyEqualizer() }
+                }
+            ), range: -12...12, label: "\(frequency) Hz, gain in decibels", step: 1, neutral: 0) { editing in
+                draggingBand = editing ? band : nil
+                if !editing { library.applyEqualizer() }
+            }
+            .frame(width: travel)
+            .rotationEffect(.degrees(-90))
+            .frame(width: 30, height: travel)
+            .disabled(!library.equalizerEnabled)
+            Text(label).font(.caption).foregroundStyle(mutedText)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+@MainActor private struct AccentSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let label: String
+    var step = 0.01
+    var smoothing = 0.0
+    var neutral: Double?
+    var onEditingChanged: (Bool) -> Void = { _ in }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var enabled
+    @FocusState private var focused: Bool
+    @State private var hovered = false
+    @State private var dragging = false
+    @State private var position = 0.0
+
+    private func clamped(_ input: Double) -> Double {
+        min(range.upperBound, max(range.lowerBound, input))
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let inset = 6.0
+            let width = max(1, geometry.size.width - inset * 2)
+            let fraction = (clamped(position) - range.lowerBound) / (range.upperBound - range.lowerBound)
+            let base = neutral.map { (clamped($0) - range.lowerBound) / (range.upperBound - range.lowerBound) } ?? 0
+            let active = enabled && (hovered || focused || dragging)
+            ZStack(alignment: .leading) {
+                Capsule().fill(.white.opacity(0.15))
+                    .frame(width: width, height: 3)
+                    .offset(x: inset)
+                Capsule().fill(selection)
+                    .frame(width: width * abs(fraction - base), height: 3)
+                    .offset(x: inset + width * min(fraction, base))
+                Circle().fill(selection.opacity(active ? 0.25 : 0))
+                    .frame(width: 18, height: 18)
+                    .offset(x: inset + width * fraction - 9)
+                Circle().fill(selection)
+                    .frame(width: 10, height: 10)
+                    .offset(x: inset + width * fraction - 5)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .opacity(enabled ? 1 : 0.40)
+            .contentShape(Rectangle())
+            .onHover { hovered = $0 }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: active)
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { change in
+                    guard enabled else { return }
+                    if !dragging {
+                        focused = true
+                        dragging = true
+                        onEditingChanged(true)
+                    }
+                    let target = clamped(range.lowerBound + (change.location.x - inset) / width *
+                                         (range.upperBound - range.lowerBound))
+                    position = target
+                    value = target
+                }
+                .onEnded { _ in
+                    guard dragging else { return }
+                    onEditingChanged(false)
+                    dragging = false
+                })
+        }
+        .frame(height: 19)
+        .focusable()
+        .focused($focused)
+        .focusEffectDisabled()
+        .onKeyPress(.leftArrow) { adjust(-step) }
+        .onKeyPress(.downArrow) { adjust(-step) }
+        .onKeyPress(.rightArrow) { adjust(step) }
+        .onKeyPress(.upArrow) { adjust(step) }
+        .accessibilityRepresentation {
+            Slider(value: $value, in: range, step: step)
+                .accessibilityLabel(label)
+        }
+        .onChange(of: value, initial: true) { previous, next in
+            let interpolate = !dragging && !reduceMotion && smoothing > 0 && next > previous && next - previous <= 2
+            withAnimation(interpolate ? .linear(duration: smoothing) : nil) {
+                position = clamped(next)
+            }
+        }
+    }
+
+    private func adjust(_ amount: Double) -> KeyPress.Result {
+        guard enabled else { return .ignored }
+        value = clamped(value + amount)
+        return .handled
+    }
+}
+
+@MainActor private struct PlayerVolume: View {
+    @ObservedObject var library: Library
+
+    var body: some View {
+        if let device = library.renderer {
+            if library.receiverVolume != nil {
+                AccentSlider(value: Binding(
+                    get: { library.receiverVolume ?? 0 },
+                    set: { library.changeReceiverVolume($0) }
+                ), range: 0...1, label: "Volume for \(device.name)")
+                .help("Volume for \(device.name)")
+            } else {
+                Image(systemName: "exclamationmark.circle")
+                    .foregroundStyle(mutedText)
+                    .accessibilityLabel("Receiver volume not yet available")
+            }
+        } else {
+            AccentSlider(value: $library.volume, range: 0...1, label: "Volume")
+        }
+    }
+}
+
+@MainActor private struct PlayerTransport: View {
+    @ObservedObject var library: Library
+    let expanded: Bool
+
+    var body: some View {
+        HStack(spacing: expanded ? 19 : 10) {
+            control("backward.fill", "Previous Track", size: expanded ? 25 : 14, width: 44) {
+                library.previous()
+            }
+            .disabled(library.current == nil || !library.canStartPlayback)
+            let pausable = library.playing || library.preparingCast
+            control(pausable ? "pause.fill" : "play.fill", pausable ? "Pause" : "Play",
+                    size: expanded ? 37 : 23, width: expanded ? 57 : 44) {
+                library.toggle()
+            }
+            .disabled(library.queue.isEmpty || !library.canStartPlayback)
+            control("forward.fill", "Next Track", size: expanded ? 25 : 14, width: 44) {
+                library.next()
+            }
+            .disabled(!library.canAdvance)
+        }
+        .buttonStyle(SubtleButton(hoverColor: .white))
+    }
+
+    private func control(_ symbol: String, _ name: String, size: CGFloat, width: CGFloat,
+                         action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(symbol == "play.fill" || symbol == "pause.fill" ? Color.white : textColor)
+                .frame(width: width, height: expanded ? 50 : 36)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(name)
+        .help(name)
+    }
+}
+
+@MainActor private struct QueueModeControls: View {
+    @ObservedObject var library: Library
+
+    var body: some View {
+        HStack(spacing: 4) {
+            modeButton("shuffle", library.shuffleEnabled ? "Shuffle On" : "Shuffle Off",
+                       active: library.shuffleEnabled, action: library.toggleShuffle)
+            modeButton(library.repeatMode == .one ? "repeat.1" : "repeat", library.repeatMode.rawValue,
+                       active: library.repeatMode != .off, action: library.cycleRepeat)
+            let canAutoplay = library.repeatMode == .off
+            Image(systemName: "infinity")
+                .font(.system(size: 15, weight: .medium))
+                .frame(width: 34, height: 32)
+                .foregroundStyle(canAutoplay ? textColor : mutedText)
+                .accessibilityLabel(canAutoplay ? "Autoplay On" : "Autoplay on when repeat is off")
+                .help(canAutoplay ? "Autoplay plays related songs when the queue ends" : "Repeat takes priority over autoplay")
+        }
+    }
+
+    private func modeButton(_ symbol: String, _ label: String, active: Bool,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .medium))
+                .frame(width: 34, height: 32)
+                .foregroundStyle(active ? textColor : mutedText)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(SubtleButton(hoverColor: .white))
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .help(label)
+    }
+}
+
+@MainActor private struct NowPlaying<Outputs: View, Queue: View>: View {
+    @ObservedObject var library: Library
+    let startsWithLyrics: Bool
+    let selectedOutput: MacOutput
+    let close: () -> Void
+    @ViewBuilder let outputPicker: (@escaping () -> Void) -> Outputs
+    @ViewBuilder let queue: () -> Queue
+    let newPlaylist: (Track) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @AppStorage("expanded-player-volume") private var showsVolume = true
+    @AppStorage("expanded-player-details") private var showsDetails = true
+    @AppStorage("expanded-player-favorite") private var showsFavorite = true
+    @AppStorage("expanded-player-lyrics") private var showsLyricsButton = true
+    @AppStorage("expanded-player-queue") private var showsQueueButton = true
+    @AppStorage("expanded-player-output") private var showsOutput = true
+    @AppStorage("expanded-player-artwork") private var showsArtworkBackdrop = true
+    @State private var panel: Panel = .controls
+    @State private var lyricsResult: LyricsCatalog.Result?
+    @State private var loading = false
+    @State private var lyricsError = false
+    @State private var lyricsRetry = 0
+    @State private var movingPlayhead = false
+    @State private var playhead = 0.0
+    @State private var choosingOutput = false
+    @State private var choosingPlaylist = false
+    @State private var playlistFeedback: String?
+
+    private enum Panel { case controls, lyrics, queue, equalizer }
+    private struct LyricsRequest: Equatable {
+        let songID: String?
+        let retry: Int
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            if let song = library.current {
+                let size = min(360, geometry.size.width * 0.38, max(180, geometry.size.height - 182))
+                HStack(spacing: 32) {
+                    VStack(alignment: .leading, spacing: 7) {
+                        MovingCover(id: song.coverArt, server: library.server, playing: library.playing, size: size)
+                            .frame(width: size, height: size)
+                        Text(song.title).font(.system(size: 29, weight: .bold))
+                            .lineLimit(2).padding(.top, 9)
+                        if let artist = song.artist {
+                            ArtistCredit(library: library, name: artist, id: song.artistId, beforeOpening: close)
+                                .font(.title3.weight(.medium))
+                        }
+                        if let album = song.album {
+                            Text(album).foregroundStyle(mutedText).lineLimit(1)
+                        }
+                    }
+                    .frame(width: size, alignment: .leading)
+                    VStack(spacing: 10) {
+                        utilityBar(song)
+                        if panel == .lyrics {
+                            lyricPane
+                        } else if panel == .queue {
+                            queue()
+                        } else if panel == .equalizer {
+                            EqualizerPanel(library: library)
+                                .frame(maxHeight: .infinity)
+                        } else {
+                            Spacer(minLength: 0)
+                        }
+                        progress(song)
+                        PlayerTransport(library: library, expanded: true)
+                        if showsVolume {
+                            HStack(spacing: 10) {
+                                Image(systemName: "speaker.fill")
+                                PlayerVolume(library: library)
+                                Image(systemName: "speaker.wave.3.fill")
+                            }
+                            .font(.caption).foregroundStyle(mutedText)
+                            .frame(maxWidth: 245)
+                        }
+                        if panel == .controls { Spacer(minLength: 0) }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .padding(28)
+                .background {
+                    ZStack {
+                        surface
+                        if showsArtworkBackdrop {
+                            RecordArt(id: song.coverArt, server: library.server)
+                                .scaleEffect(1.18)
+                                .blur(radius: 52)
+                                .opacity(0.28)
+                        }
+                        LinearGradient(colors: [canvas.opacity(0.18), canvas.opacity(0.85)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing)
+                    }
+                    .accessibilityHidden(true)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 26))
+                .contentShape(RoundedRectangle(cornerRadius: 26))
+                .onTapGesture {}
+                .shadow(color: .black.opacity(0.28), radius: 28, y: 12)
+            }
+        }
+        .frame(maxWidth: 1120, maxHeight: 780)
+        .onExitCommand(perform: close)
+        .onAppear { if startsWithLyrics { panel = .lyrics } }
+        .onChange(of: library.current?.id) {
+            movingPlayhead = false
+            playlistFeedback = nil
+        }
+        .task(id: LyricsRequest(songID: panel == .lyrics ? library.current?.id : nil, retry: lyricsRetry)) {
+            lyricsResult = nil
+            lyricsError = false
+            loading = false
+            guard panel == .lyrics, let song = library.current else { return }
+            loading = true
+            do {
+                let result = try await LyricsCatalog.lookup(song)
+                try Task.checkCancellation()
+                lyricsResult = result
+            } catch {
+                if !Task.isCancelled { lyricsError = true }
+            }
+            if !Task.isCancelled { loading = false }
+        }
+    }
+
+    private func utilityBar(_ song: Track) -> some View {
+        let favorite = library.favoriteOverrides[song.id] ?? (song.starred != nil)
+        let canSave = song.localURL == nil && library.server != nil
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 3) {
+                if showsLyricsButton || panel == .lyrics {
+                    icon("quote.bubble", panel == .lyrics ? "Hide Lyrics" : "Show Lyrics",
+                         active: panel == .lyrics) { toggle(.lyrics) }
+                }
+                if showsQueueButton || panel == .queue {
+                    icon("list.bullet", panel == .queue ? "Hide Queue" : "Show Queue",
+                         active: panel == .queue) { toggle(.queue) }
+                }
+                icon("slider.horizontal.3", panel == .equalizer ? "Hide Equalizer" : "Show Equalizer",
+                     active: panel == .equalizer) { toggle(.equalizer) }
+                QueueModeControls(library: library)
+                Spacer(minLength: 4)
+                if showsFavorite && canSave {
+                    icon(favorite ? "heart.fill" : "heart",
+                         favorite ? "Remove from Favorites" : "Add to Favorites", active: favorite) {
+                        Task { await library.setFavorite(song, to: !favorite) }
+                    }
+                }
+                if showsOutput {
+                    icon(selectedOutput.symbol, "Audio Output: \(selectedOutput.name)") { choosingOutput.toggle() }
+                        .popover(isPresented: $choosingOutput) { outputPicker { choosingOutput = false } }
+                }
+                Menu {
+                    Button("Add to Playlist…") { choosingPlaylist = true }.disabled(!canSave)
+                    Button("New Playlist…") { newPlaylist(song) }.disabled(!canSave)
+                    Button("Song Radio") { library.startRadio(song) }.disabled(!canSave || !library.canStartPlayback)
+                    Button(panel == .lyrics ? "Hide Lyrics" : "Show Lyrics") { toggle(.lyrics) }
+                    Button(panel == .queue ? "Hide Queue" : "Show Queue") { toggle(.queue) }
+                    Menu("Show in Player") {
+                        Toggle("Volume Slider", isOn: $showsVolume)
+                        Toggle("Audio Quality Info", isOn: $showsDetails)
+                        Toggle("Favorite Button", isOn: $showsFavorite)
+                        Toggle("Lyrics Button", isOn: $showsLyricsButton)
+                        Toggle("Queue Button", isOn: $showsQueueButton)
+                        Toggle("Output Button", isOn: $showsOutput)
+                        Toggle("Artwork Backdrop", isOn: $showsArtworkBackdrop)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle").font(.system(size: 17))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .modifier(ButtonFeedback())
+                .fixedSize()
+                .accessibilityLabel("Player Options")
+                .popover(isPresented: $choosingPlaylist) {
+                    PlaylistChooser(library: library, song: song) { name in
+                        playlistFeedback = "Added to \(name)"
+                        choosingPlaylist = false
+                    }
+                    .id(song.id)
+                }
+                icon("xmark", "Close Player", action: close).keyboardShortcut(.cancelAction)
+            }
+            if let playlistFeedback {
+                Text(playlistFeedback).font(.caption).foregroundStyle(mutedText)
+            }
+            if let notice = library.notice {
+                HStack {
+                    Text(notice).font(.caption).foregroundStyle(mutedText).lineLimit(2)
+                    Spacer()
+                    icon("xmark", "Dismiss Message") { library.notice = nil }
+                }
+            }
+        }
+    }
+
+    private func icon(_ symbol: String, _ label: String, active: Bool = false,
+                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .medium))
+                .frame(width: 30, height: 32)
+                .foregroundStyle(active ? selection : textColor)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(SubtleButton())
+        .accessibilityLabel(label)
+        .help(label)
+    }
+
+    private func toggle(_ selection: Panel) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+            panel = panel == selection ? .controls : selection
+        }
+    }
+
+    private func progress(_ song: Track) -> some View {
+        let details = library.streamDetails?.text ?? library.sourceDetails?.text
+        return VStack(spacing: 4) {
+            AccentSlider(value: Binding(
+                get: { movingPlayhead ? playhead : library.position },
+                set: { if movingPlayhead { playhead = $0 } else { library.seek($0) } }
+            ), range: 0...max(library.length, 1), label: "Playback Position", step: 1,
+               smoothing: library.playing ? (library.renderer == nil ? 0.20 : 0.88) : 0) { editing in
+                if editing { playhead = library.position }
+                else { library.seek(playhead) }
+                movingPlayhead = editing
+            }
+            .id(song.id)
+            .disabled(library.length <= 0 || library.outputBusy)
+            HStack {
+                Text(clock(movingPlayhead ? playhead : library.position))
+                Spacer(minLength: 8)
+                if library.preparingCast {
+                    Text("Preparing audio…")
+                } else if showsDetails, let details {
+                    Text(library.streamDetails?.text == nil ? "Source \(details)" : details)
+                        .lineLimit(1)
+                        .help(audioDetails(song))
+                }
+                Spacer(minLength: 8)
+                Text(clock(library.length > 0 ? library.length : nil))
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(mutedText)
+        }
+    }
+
+    private func audioDetails(_ song: Track) -> String {
+        var source = [library.sourceDetails?.text].compactMap { $0 }
+        if let rate = song.samplingRate, rate > 0 { source.append("\(Double(rate) / 1000) kHz") }
+        if let depth = song.bitDepth, depth > 0 { source.append("\(depth)-bit") }
+        if let channels = song.channelCount, channels > 0 { source.append("\(channels) ch") }
+        return "\(source.joined(separator: " · "))\nOutput: \(selectedOutput.name)"
+    }
+
+    private var lyricPane: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if case .lyrics(let lyrics) = lyricsResult {
+                let active = lyrics.activeLine(at: library.position)
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 15) {
+                            ForEach(lyrics.lines.indices, id: \.self) { index in
+                                lyricLine(lyrics.lines[index], synced: lyrics.synced, index: index, active: active)
+                            }
+                        }
+                        .padding(.vertical, 10)
+                        .padding(.trailing, 10)
+                    }
+                    .onChange(of: active, initial: true) { previous, index in
+                        guard let index else {
+                            if !lyrics.lines.isEmpty { scroll.scrollTo(0, anchor: .top) }
+                            return
+                        }
+                        withAnimation(reduceMotion || previous == nil ? nil : .easeInOut(duration: 0.25)) {
+                            scroll.scrollTo(index, anchor: UnitPoint(x: 0, y: 0.32))
+                        }
+                    }
+                }
+            } else if loading {
+                ProgressView("Loading lyrics…").controlSize(.small)
+            } else if lyricsError {
+                Text("Couldn’t reach the lyrics catalog.").foregroundStyle(mutedText)
+                Button("Retry Lyrics") { lyricsRetry += 1 }.buttonStyle(SubtleButton())
+            } else if case .instrumental = lyricsResult {
+                Text("Instrumental track").foregroundStyle(mutedText)
+            } else {
+                Text("No matching lyrics found.").foregroundStyle(mutedText)
+            }
+            Link("Lyrics from LRCLIB", destination: URL(string: "https://lrclib.net")!)
+                .font(.caption2).foregroundStyle(mutedText)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder private func lyricLine(_ line: SongLyrics.Line, synced: Bool, index: Int, active: Int?) -> some View {
+        let distance = index - (active ?? -1)
+        let minimum = colorContrast == .increased ? 0.72 : 0.32
+        let opacity = !synced || distance == 0 ? 1 : distance < 0 ? minimum : max(minimum, 0.84 - 0.10 * Double(distance))
+        let label = Text(line.value.isEmpty ? "♪" : line.value)
+            .font(.system(size: synced ? 27 : 23, weight: .bold))
+            .multilineTextAlignment(.leading)
+            .foregroundStyle(textColor.opacity(opacity))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: opacity)
+        if synced, let start = line.start {
+            Button { library.seek(start / 1000) } label: { label }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(distance == 0 ? .isSelected : [])
+        } else {
+            label
+        }
+    }
+}
+
+@MainActor private struct PlaylistChooser: View {
+    @ObservedObject var library: Library
+    let song: Track
+    let added: (String) -> Void
+    @State private var playlists: [MusicPlaylist] = []
+    @State private var working = true
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if working { ProgressView().controlSize(.small) }
+            if let failure {
+                Text(failure).font(.callout).foregroundStyle(mutedText)
+            } else if !working && playlists.isEmpty {
+                Text("No editable playlists.").foregroundStyle(mutedText)
+            }
+            if !playlists.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(playlists) { playlist in
+                            Button {
+                                working = true
+                                failure = nil
+                                Task {
+                                    defer { working = false }
+                                    do {
+                                        try await library.addToPlaylist(song, playlist: playlist)
+                                        added(playlist.name)
+                                    } catch {
+                                        failure = error.localizedDescription
+                                    }
+                                }
+                            } label: {
+                                Label(playlist.name, systemImage: "music.note.list")
+                                    .padding(6)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(SubtleButton(row: true))
+                            .disabled(working)
+                        }
+                    }
+                }
+                .frame(height: min(240, CGFloat(playlists.count) * 34))
+            }
+        }
+        .padding(15)
+        .frame(width: 255)
+        .task {
+            defer { working = false }
+            guard let server = library.server else { return }
+            do {
+                let result = try await server.request("getPlaylists").playlists?.playlist ?? []
+                try Task.checkCancellation()
+                playlists = result.filter { $0.owner == nil || $0.owner == server.username }
+            } catch {
+                if !Task.isCancelled { failure = error.localizedDescription }
+            }
+        }
+    }
+}
+
+private enum ServerConnectionMode {
+    case existing, newServer, newUser
+}
+
+@MainActor private struct ConnectionSheet: View {
+    @ObservedObject var library: Library
+    let mode: ServerConnectionMode
+    let close: () -> Void
+
+    private enum ProtocolChoice: String, CaseIterable, Identifiable {
+        case https, http
+        var id: Self { self }
+    }
+    private enum Field: Hashable { case address, username, password }
+    @FocusState private var focused: Field?
+    @State private var scheme = ProtocolChoice.https
+    @State private var address = ""
+    @State private var username = ""
+    @State private var password = ""
+    @State private var remember = false
+    @State private var error: String?
+    @State private var working = false
+
+    var body: some View {
+        ZStack {
+            Button(action: close) { Color.black.opacity(0.54) }
+                .buttonStyle(.plain)
+                .accessibilityHidden(true)
+                .disabled(working)
+            VStack(alignment: .leading, spacing: 18) {
+                Text(mode == .newUser ? "Add User" : mode == .newServer ? "Add Server" : "Connect to a Music Server")
+                    .font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Grid(alignment: .leading, horizontalSpacing: 13, verticalSpacing: 9) {
+                    GridRow {
+                        fieldLabel("Server")
+                        field {
+                            HStack(spacing: 4) {
+                                Menu {
+                                    ForEach(ProtocolChoice.allCases) { choice in
+                                        Button(choice.rawValue + "://") { scheme = choice }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(scheme.rawValue + "://")
+                                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+                                    }
+                                    .font(.callout)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 4))
+                                }
+                                .menuStyle(.borderlessButton)
+                                .menuIndicator(.hidden)
+                                .accessibilityLabel("Protocol")
+                                .accessibilityValue(scheme.rawValue + "://")
+                                .fixedSize()
+                                TextField("", text: $address, prompt: Text("music.example.com"))
+                                    .textFieldStyle(.plain)
+                                    .accessibilityLabel("Server Address")
+                                    .focused($focused, equals: .address)
+                            }
+                        }
+                        .disabled(mode == .newUser)
+                    }
+                    GridRow {
+                        fieldLabel("Username")
+                        field {
+                            TextField("", text: $username)
+                                .textFieldStyle(.plain)
+                                .accessibilityLabel("Username")
+                                .focused($focused, equals: .username)
+                        }
+                    }
+                    GridRow {
+                        fieldLabel("Password")
+                        field {
+                            SecureField("", text: $password)
+                                .textFieldStyle(.plain)
+                                .accessibilityLabel("Password")
+                                .focused($focused, equals: .password)
+                        }
+                    }
+                    GridRow {
+                        Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
+                        Toggle("Remember Password in Keychain", isOn: $remember)
+                            .toggleStyle(.checkbox)
+                    }
+                }
+                .disabled(working)
+                if let error { Text(error).foregroundStyle(.red).font(.callout) }
+                HStack {
+                    if working { ProgressView().controlSize(.small) }
+                    Spacer()
+                    Button("Cancel", action: close)
+                        .buttonStyle(SubtleButton())
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(working)
+                    Button(mode == .newUser ? "Add User" : "Connect") { Task { await connect() } }
+                        .buttonStyle(SubtleButton(prominent: true, framed: true))
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(working || address.isEmpty || username.isEmpty || password.isEmpty)
+                }
+            }
+            .padding(24)
+            .frame(width: 465)
+            .foregroundStyle(textColor)
+            .background(surface, in: RoundedRectangle(cornerRadius: 18))
+            .shadow(color: .black.opacity(0.25), radius: 18, y: 8)
+            .accessibilityAddTraits(.isModal)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: address) { usePastedProtocol(address) }
+        .onAppear {
+            if mode != .newServer, let server = library.server ?? library.profile {
+                usePastedProtocol(server.root.absoluteString)
+                if mode == .existing { username = server.username }
+            }
+            remember = mode == .newUser || (mode == .existing && library.profile != nil)
+            focused = mode == .newUser ? .username : .address
+        }
+    }
+
+    private func fieldLabel(_ title: String) -> some View {
+        Text(title).font(.callout).foregroundStyle(mutedText).gridColumnAlignment(.trailing)
+    }
+
+    private func field<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 9)
+            .frame(height: 32)
+            .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func usePastedProtocol(_ input: String) {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let separator = trimmed.range(of: "://"),
+              let explicit = ProtocolChoice(rawValue: trimmed[..<separator.lowerBound].lowercased()) else { return }
+        scheme = explicit
+        address = String(trimmed[separator.upperBound...])
+    }
+
+    private func connect() async {
+        working = true
+        error = nil
+        defer { working = false }
+        do {
+            let endpoint = address.trimmingCharacters(in: .whitespacesAndNewlines)
+            let url = endpoint.contains("://") ? endpoint : scheme.rawValue + "://" + endpoint
+            let connection = try Server(address: url, username: username, password: password, allowLocalHTTP: scheme == .http)
+            try await library.connect(connection, remember: remember)
+            close()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+#if !SOUNDSHELF_TEST
+@main struct SoundShelfApp: App {
+    @StateObject private var library = Library()
+    var body: some Scene {
+        Window("SoundShelf", id: "library") { Shelf(library: library) }
+            .defaultSize(width: 1120, height: 720)
+    }
+}
+#endif
