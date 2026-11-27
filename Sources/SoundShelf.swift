@@ -1715,6 +1715,14 @@ enum SavedServer {
         else { _ = playAutoplayTrack() }
     }
 
+    func adjustVolume(by amount: Double) {
+        if renderer != nil {
+            if let receiverVolume { changeReceiverVolume(receiverVolume + amount) }
+        } else {
+            volume = min(1, max(0, volume + amount))
+        }
+    }
+
     private func finishTrack() {
         guard let index else { return }
         if repeatMode == .one {
@@ -2628,6 +2636,17 @@ private struct MacOutput: Equatable {
     @State private var playlistDraft: [Track] = []
     @State private var movingPlayhead = false
     @State private var playhead = 0.0
+    @FocusState private var queueFocus: QueueFocus?
+
+    private enum QueueRow: Hashable {
+        case history(String), queued(Int), autoplay(String)
+    }
+
+    private struct QueueFocus: Hashable {
+        let row: QueueRow
+        let expanded: Bool
+    }
+
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2688,6 +2707,7 @@ private struct MacOutput: Equatable {
             transport.padding(.bottom, 14)
         }
         .allowsHitTesting(!showingNowPlaying && connectionMode == nil)
+        .disabled(showingNowPlaying || connectionMode != nil)
         .accessibilityHidden(showingNowPlaying || connectionMode != nil)
         .foregroundStyle(textColor)
         .background(canvas)
@@ -2921,6 +2941,7 @@ private struct MacOutput: Equatable {
             }
             .buttonStyle(SubtleButton(hoverColor: .white))
             .frostedSurface(in: Capsule())
+            .keyboardShortcut("k")
             .help(library.showQueue ? "Hide Queue" : "Show Queue")
             .accessibilityAddTraits(library.showQueue ? .isSelected : [])
         }
@@ -2946,6 +2967,17 @@ private struct MacOutput: Equatable {
     private func queuePanel(expanded: Bool, close: @escaping () -> Void) -> some View {
         let queuedIDs = Set(library.queue.map(\.id))
         let recent = Array(library.history.lazy.filter { !queuedIDs.contains($0.id) }.prefix(6))
+        let rows = recent.reversed().map { QueueRow.history($0.id) }
+            + library.queue.indices.map { QueueRow.queued($0) }
+            + library.autoplayPreview.map { QueueRow.autoplay($0.id) }
+        func revealCurrent(_ scroll: ScrollViewProxy, moveFocus: Bool = true) {
+            let row = library.index.map(QueueRow.queued) ?? rows.first
+            if let row {
+                scroll.scrollTo(row, anchor: .top)
+                if moveFocus { queueFocus = QueueFocus(row: row, expanded: expanded) }
+            }
+        }
+
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 6) {
                 if !expanded { QueueModeControls(library: library) }
@@ -2968,16 +3000,22 @@ private struct MacOutput: Equatable {
             ScrollViewReader { scroll in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 13) {
-                        ForEach(recent.reversed()) { track in
-                            queueTrackRow(track, played: true) { library.replayFromHistory(track) }
-                        }
-                        ForEach(library.queue.indices, id: \.self) { row in
-                            queueItem(at: row).id(row)
-                        }
-                        ForEach(library.autoplayPreview) { pick in
-                            queueTrackRow(pick.track) {
-                                if let offset = library.autoplayTracks.firstIndex(where: { $0.id == pick.id }) {
-                                    library.playAutoplayTrack(at: offset)
+                        ForEach(rows, id: \.self) { row in
+                            let focus = QueueFocus(row: row, expanded: expanded)
+                            switch row {
+                            case .history(let id):
+                                if let track = recent.first(where: { $0.id == id }) {
+                                    queueTrackRow(track, focus: focus, played: true) { library.replayFromHistory(track) }
+                                }
+                            case .queued(let index):
+                                queueItem(at: index, focus: focus)
+                            case .autoplay(let id):
+                                if let pick = library.autoplayPreview.first(where: { $0.id == id }) {
+                                    queueTrackRow(pick.track, focus: focus) {
+                                        if let offset = library.autoplayTracks.firstIndex(where: { $0.id == id }) {
+                                            library.playAutoplayTrack(at: offset)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2993,11 +3031,33 @@ private struct MacOutput: Equatable {
                         }
                     }
                 }
-                .onChange(of: library.index, initial: true) { _, index in
-                    if let index { scroll.scrollTo(index, anchor: .top) }
+                .onAppear { if expanded || library.showQueue { revealCurrent(scroll) } }
+                .onChange(of: library.index) { _, _ in
+                    if expanded || library.showQueue && !showingNowPlaying {
+                        revealCurrent(scroll, moveFocus: queueFocus?.expanded == expanded)
+                    }
                 }
                 .onChange(of: library.showQueue) { _, visible in
-                    if visible, !expanded, let index = library.index { scroll.scrollTo(index, anchor: .top) }
+                    guard !expanded else { return }
+                    if visible && !showingNowPlaying { revealCurrent(scroll) }
+                    else if queueFocus?.expanded == false { queueFocus = nil }
+                }
+                .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { key in
+                    let shortcuts: EventModifiers = [.command, .option, .control, .shift]
+                    guard key.modifiers.isDisjoint(with: shortcuts), let focus = queueFocus, focus.expanded == expanded,
+                          let index = rows.firstIndex(of: focus.row) else { return .ignored }
+                    let destination = index + (key.key == .upArrow ? -1 : 1)
+                    if rows.indices.contains(destination) {
+                        let row = rows[destination]
+                        scroll.scrollTo(row)
+                        queueFocus = QueueFocus(row: row, expanded: expanded)
+                    }
+                    return .handled
+                }
+                .onKeyPress(.escape) {
+                    guard !expanded, library.showQueue else { return .ignored }
+                    close()
+                    return .handled
                 }
             }
         }
@@ -3006,20 +3066,21 @@ private struct MacOutput: Equatable {
         .frame(maxHeight: .infinity, alignment: .topLeading)
     }
 
-    @ViewBuilder private func queueItem(at row: Int) -> some View {
-        if row == library.index {
-            queueTrackRow(library.queue[row], current: true) { library.toggle() }
-        } else if row < library.firstUpcoming {
-            queueTrackRow(library.queue[row], played: true) { library.start(row) }
-        } else {
-            queueTrackRow(library.queue[row]) { library.start(row) }
-                .contextMenu {
-                    Button("Move Up") { library.changeUpcoming(at: row, to: row - 1) }
-                        .disabled(row == library.firstUpcoming)
-                    Button("Move Down") { library.changeUpcoming(at: row, to: row + 1) }
-                        .disabled(row + 1 == library.queue.count)
-                    Button("Remove from Queue") { library.changeUpcoming(at: row, to: nil) }
-                }
+    private func queueItem(at row: Int, focus: QueueFocus) -> some View {
+        let current = row == library.index
+        let upcoming = row >= library.firstUpcoming
+        return queueTrackRow(library.queue[row], focus: focus, current: current, played: !current && !upcoming) {
+            if current { library.toggle() }
+            else { library.start(row) }
+        }
+        .contextMenu {
+            if upcoming {
+                Button("Move Up") { library.changeUpcoming(at: row, to: row - 1) }
+                    .disabled(row == library.firstUpcoming)
+                Button("Move Down") { library.changeUpcoming(at: row, to: row + 1) }
+                    .disabled(row + 1 == library.queue.count)
+                Button("Remove from Queue") { library.changeUpcoming(at: row, to: nil) }
+            }
         }
     }
 
@@ -3032,7 +3093,7 @@ private struct MacOutput: Equatable {
         .help("Close Queue")
     }
 
-    private func queueTrackRow(_ track: Track, current: Bool = false, played: Bool = false,
+    private func queueTrackRow(_ track: Track, focus: QueueFocus, current: Bool = false, played: Bool = false,
                                play: @escaping () -> Void) -> some View {
         let action = current && library.playing ? "Pause" : "Play"
         let artSize: CGFloat = current ? 60 : 49
@@ -3069,6 +3130,14 @@ private struct MacOutput: Equatable {
                 .accessibilityLabel("\(action) \(track.title)")
                 .accessibilityAddTraits(current ? .isSelected : [])
                 .disabled(!library.canStartPlayback)
+                .focusable(library.canStartPlayback)
+                .focused($queueFocus, equals: focus)
+                .focusEffectDisabled()
+                .onKeyPress(.return) {
+                    guard library.canStartPlayback else { return .ignored }
+                    play()
+                    return .handled
+                }
                 if let artist = track.artist {
                     ArtistCredit(library: library, name: artist, id: track.artistId,
                                  color: mutedText)
@@ -3077,6 +3146,7 @@ private struct MacOutput: Equatable {
             }
         }
         .opacity(played ? 0.55 : 1)
+        .background(.white.opacity(queueFocus == focus ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 8))
         .modifier(SubtleRow(hoverColor: .white))
     }
 
@@ -5436,6 +5506,7 @@ private struct AirPlayPicker: NSViewRepresentable {
                 if showsQueueButton || panel == .queue {
                     icon("list.bullet", panel == .queue ? "Hide Queue" : "Show Queue",
                          active: panel == .queue) { toggle(.queue) }
+                        .keyboardShortcut("k")
                 }
                 icon("slider.horizontal.3", panel == .equalizer ? "Hide Equalizer" : "Show Equalizer",
                      active: panel == .equalizer) { toggle(.equalizer) }
@@ -5456,7 +5527,11 @@ private struct AirPlayPicker: NSViewRepresentable {
                     Button("New Playlist…") { newPlaylist(song) }.disabled(!canSave)
                     Button("Song Radio") { library.startRadio(song) }.disabled(!canSave || !library.canStartPlayback)
                     Button(panel == .lyrics ? "Hide Lyrics" : "Show Lyrics") { toggle(.lyrics) }
-                    Button(panel == .queue ? "Hide Queue" : "Show Queue") { toggle(.queue) }
+                    if showsQueueButton || panel == .queue {
+                        Button(panel == .queue ? "Hide Queue" : "Show Queue") { toggle(.queue) }
+                    } else {
+                        Button("Show Queue") { toggle(.queue) }.keyboardShortcut("k")
+                    }
                     Menu("Show in Player") {
                         Toggle("Volume Slider", isOn: $showsVolume)
                         Toggle("Audio Quality Info", isOn: $showsDetails)
@@ -5843,6 +5918,33 @@ private enum ServerConnectionMode {
     var body: some Scene {
         Window("SoundShelf", id: "library") { Shelf(library: library) }
             .defaultSize(width: 1120, height: 720)
+            .commands {
+                CommandMenu("Playback") {
+                    Button(library.playing || library.preparingCast ? "Pause" : "Play", action: library.toggle)
+                        .keyboardShortcut(.space, modifiers: [])
+                        .disabled(library.queue.isEmpty || !library.canStartPlayback)
+                    Button("Previous Track", action: library.previous)
+                        .keyboardShortcut(.leftArrow)
+                        .disabled(library.current == nil || !library.canStartPlayback)
+                    Button("Next Track", action: library.next)
+                        .keyboardShortcut(.rightArrow)
+                        .disabled(!library.canAdvance)
+                    Divider()
+                    Button("Back 10 Seconds") { library.seek(library.position - 10) }
+                        .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                        .disabled(library.length <= 0 || library.outputBusy)
+                    Button("Forward 10 Seconds") { library.seek(library.position + 10) }
+                        .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                        .disabled(library.length <= 0 || library.outputBusy)
+                    Divider()
+                    Button("Volume Up") { library.adjustVolume(by: 0.05) }
+                        .keyboardShortcut(.upArrow)
+                        .disabled(library.renderer != nil && library.receiverVolume == nil)
+                    Button("Volume Down") { library.adjustVolume(by: -0.05) }
+                        .keyboardShortcut(.downArrow)
+                        .disabled(library.renderer != nil && library.receiverVolume == nil)
+                }
+            }
     }
 }
 #endif

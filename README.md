@@ -21,6 +21,18 @@ SoundShelf asks for Local Network access to discover and control local receivers
 
 The equalizer is visible in Settings and available from the slider icon in Now Playing. Presets and individual band gains apply to playback processed on the Mac, including AirPlay.
 
+## Keyboard controls
+
+| Shortcut | Action |
+| --- | --- |
+| Space | Play or pause |
+| ⌘← / ⌘→ | Previous or next track |
+| ⌥⌘← / ⌥⌘→ | Seek back or forward 10 seconds |
+| ⌘↑ / ⌘↓ | Raise or lower playback volume |
+| ⌘K | Show or hide the queue |
+| ↑ / ↓, Return | Move through the focused queue and play a track |
+| ⌘F | Search |
+
 ## Checks
 
 ```sh
