@@ -773,7 +773,6 @@ enum SavedServer {
     @Published var crossfadeSeconds = UserDefaults.standard.object(forKey: "mac-crossfade") as? Double ?? 4 {
         didSet { UserDefaults.standard.set(crossfadeSeconds, forKey: "mac-crossfade") }
     }
-    @Published private(set) var radioActive = false
     @Published private(set) var shuffleEnabled = false
     @Published private(set) var autoplayTracks: [RelatedTrack] = []
     @Published private(set) var autoplayLoading = false
@@ -1351,7 +1350,6 @@ enum SavedServer {
 
     private func clearRemotePlayback() {
         guard queue.contains(where: { $0.localURL == nil }) else { return }
-        radioActive = false
         resetAutoplay()
         clearNextCast()
         stopRelay()
@@ -1375,7 +1373,6 @@ enum SavedServer {
 
     func play(_ tracks: [Track], at index: Int = 0) {
         guard canStartPlayback, tracks.indices.contains(index), let url = playableURL(for: tracks[index]) else { return }
-        radioActive = false
         resetAutoplay()
         if shuffleEnabled {
             queue = Array(tracks.prefix(index + 1)) + tracks.dropFirst(index + 1).shuffled()
@@ -1439,8 +1436,6 @@ enum SavedServer {
     func startRadio(_ seed: Track) {
         guard seed.localURL == nil, server != nil, canStartPlayback else { return }
         play([seed])
-        radioActive = true
-        prepareAutoplay()
         showQueue = true
     }
 
@@ -1744,22 +1739,27 @@ enum SavedServer {
     func playAutoplayTrack(at offset: Int = 0) -> Bool {
         guard !outputBusy, repeatMode == .off, autoplayTracks.indices.contains(offset),
               let url = playableURL(for: autoplayTracks[offset].track) else { return false }
-        let track = autoplayTracks[offset].track
+        queue.append(contentsOf: autoplayTracks.prefix(offset + 1).map(\.track))
         autoplayTracks.removeFirst(offset + 1)
-        queue.append(track)
         start(queue.count - 1, url: url)
         return true
     }
 
+    private func autoplayHistory(startingWith track: Track) -> [Track] {
+        [track] + history.lazy.filter { $0.id != track.id }.prefix(39)
+    }
+
     private func prepareAutoplay() {
-        guard repeatMode == .off, autoplayTask == nil,
-              queue.count - firstUpcoming + autoplayTracks.count < 5,
-              let index, let track = current, track.localURL == nil, let server else { return }
+        guard repeatMode == .off, let track = current, track.localURL == nil, let server else { return }
         let seed = autoplaySeed ?? track
         autoplaySeed = seed
-        let recent = Array(queue.prefix(index + 1).suffix(12))
-        let excluded = Array(queue.dropFirst(firstUpcoming)) + autoplayTracks.map(\.track)
-        let limit = 10 - (queue.count - firstUpcoming + autoplayTracks.count)
+        let recent = autoplayHistory(startingWith: track)
+        let upcoming = Array(queue.dropFirst(firstUpcoming))
+        let validPreview = RecommendationRanking.withoutRepeats(autoplayTracks, seed: seed, recent: recent, queued: upcoming)
+        if validPreview.count != autoplayTracks.count { autoplayTracks = validPreview }
+        guard autoplayTask == nil, upcoming.count + autoplayTracks.count < 5 else { return }
+        let excluded = upcoming + autoplayTracks.map(\.track)
+        let limit = 10 - excluded.count
         autoplayLoading = true
         autoplayTask = Task {
             do {
@@ -1768,7 +1768,11 @@ enum SavedServer {
                 guard !Task.isCancelled else { return }
                 autoplayLoading = false
                 autoplayTask = nil
-                autoplayTracks.append(contentsOf: suggestions.filter { $0.id != current?.id })
+                guard let current, current.localURL == nil else { return }
+                let queued = Array(queue.dropFirst(firstUpcoming)) + autoplayTracks.map(\.track)
+                let fresh = RecommendationRanking.withoutRepeats(suggestions, seed: seed,
+                    recent: autoplayHistory(startingWith: current), queued: queued)
+                autoplayTracks.append(contentsOf: fresh.prefix(max(0, 10 - queued.count)))
                 prepareNextCast()
                 advanceWaitingAutoplay()
             } catch {
@@ -2940,18 +2944,9 @@ private struct MacOutput: Equatable {
     private let queueWidth: CGFloat = 282
 
     private func queuePanel(expanded: Bool, close: @escaping () -> Void) -> some View {
-        let hasUpcoming = library.firstUpcoming < library.queue.count ||
-            !library.autoplayPreview.isEmpty || library.autoplayLoading
-        let played = Array(library.queue.indices.prefix(library.index ?? 0))
         let queuedIDs = Set(library.queue.map(\.id))
         let recent = Array(library.history.lazy.filter { !queuedIDs.contains($0.id) }.prefix(6))
         return VStack(alignment: .leading, spacing: 14) {
-            if let track = library.current {
-                HStack(alignment: .top, spacing: 1) {
-                    queueTrackRow(track, current: true) { library.toggle() }
-                    if !expanded { closeQueueButton(close) }
-                }
-            }
             HStack(spacing: 6) {
                 if !expanded { QueueModeControls(library: library) }
                 Spacer(minLength: 0)
@@ -2968,59 +2963,41 @@ private struct MacOutput: Equatable {
                     .accessibilityLabel("Save Queue as Playlist")
                     .help("Save Queue as Playlist")
                 }
-                if !expanded && library.current == nil { closeQueueButton(close) }
+                if !expanded { closeQueueButton(close) }
             }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 13) {
-                    if hasUpcoming && (!played.isEmpty || !recent.isEmpty) {
-                        DisclosureGroup("Played") { queueHistory(played: played, recent: recent).padding(.top, 12) }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(mutedText)
-                            .tint(mutedText)
-                    }
-                    if hasUpcoming {
-                        Text("Up Next").font(.caption.weight(.semibold)).foregroundStyle(mutedText)
-                    }
-                    ForEach(library.queue.indices.dropFirst(library.firstUpcoming), id: \.self) { next in
-                        queueTrackRow(library.queue[next]) { library.start(next) }
-                            .contextMenu {
-                                Button("Move Up") { library.changeUpcoming(at: next, to: next - 1) }
-                                    .disabled(next == library.firstUpcoming)
-                                Button("Move Down") { library.changeUpcoming(at: next, to: next + 1) }
-                                    .disabled(next + 1 == library.queue.count)
-                                Button("Remove from Queue") { library.changeUpcoming(at: next, to: nil) }
-                            }
-                    }
-                    if !library.autoplayPreview.isEmpty {
-                        Text(library.radioActive ? "From Radio" : "From Autoplay")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(mutedText)
-                            .padding(.top, 6)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 13) {
+                        ForEach(recent.reversed()) { track in
+                            queueTrackRow(track, played: true) { library.replayFromHistory(track) }
+                        }
+                        ForEach(library.queue.indices, id: \.self) { row in
+                            queueItem(at: row).id(row)
+                        }
                         ForEach(library.autoplayPreview) { pick in
-                            queueTrackRow(pick.track, recommendation: pick.source) {
+                            queueTrackRow(pick.track) {
                                 if let offset = library.autoplayTracks.firstIndex(where: { $0.id == pick.id }) {
                                     library.playAutoplayTrack(at: offset)
                                 }
                             }
                         }
-                    }
-                    if library.autoplayLoading && library.repeatMode == .off {
-                        ProgressView("Finding related songs…").controlSize(.small)
-                    }
-                    if !hasUpcoming {
-                        if played.isEmpty && recent.isEmpty {
-                            VStack(spacing: 8) {
-                                Image(systemName: "music.note").font(.title2)
-                                Text("Your next songs will appear here.").font(.callout)
-                            }
-                            .foregroundStyle(mutedText)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 34)
-                        } else {
-                            Text("Recently Played").font(.caption.weight(.semibold)).foregroundStyle(mutedText)
-                            queueHistory(played: played, recent: recent)
+                        if library.autoplayLoading && library.repeatMode == .off {
+                            ProgressView().controlSize(.small).accessibilityLabel("Finding related songs")
+                        } else if library.queue.isEmpty && recent.isEmpty {
+                            Image(systemName: "music.note")
+                                .font(.title2)
+                                .foregroundStyle(mutedText)
+                                .accessibilityLabel("Queue is empty")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 34)
                         }
                     }
+                }
+                .onChange(of: library.index, initial: true) { _, index in
+                    if let index { scroll.scrollTo(index, anchor: .top) }
+                }
+                .onChange(of: library.showQueue) { _, visible in
+                    if visible, !expanded, let index = library.index { scroll.scrollTo(index, anchor: .top) }
                 }
             }
         }
@@ -3029,14 +3006,20 @@ private struct MacOutput: Equatable {
         .frame(maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func queueHistory(played: [Int], recent: [Track]) -> some View {
-        LazyVStack(alignment: .leading, spacing: 13) {
-            ForEach(played.reversed(), id: \.self) { index in
-                queueTrackRow(library.queue[index], played: true) { library.start(index) }
-            }
-            ForEach(recent) { track in
-                queueTrackRow(track, played: true) { library.replayFromHistory(track) }
-            }
+    @ViewBuilder private func queueItem(at row: Int) -> some View {
+        if row == library.index {
+            queueTrackRow(library.queue[row], current: true) { library.toggle() }
+        } else if row < library.firstUpcoming {
+            queueTrackRow(library.queue[row], played: true) { library.start(row) }
+        } else {
+            queueTrackRow(library.queue[row]) { library.start(row) }
+                .contextMenu {
+                    Button("Move Up") { library.changeUpcoming(at: row, to: row - 1) }
+                        .disabled(row == library.firstUpcoming)
+                    Button("Move Down") { library.changeUpcoming(at: row, to: row + 1) }
+                        .disabled(row + 1 == library.queue.count)
+                    Button("Remove from Queue") { library.changeUpcoming(at: row, to: nil) }
+                }
         }
     }
 
@@ -3050,7 +3033,7 @@ private struct MacOutput: Equatable {
     }
 
     private func queueTrackRow(_ track: Track, current: Bool = false, played: Bool = false,
-                               recommendation: RelatedTrack.Source? = nil, play: @escaping () -> Void) -> some View {
+                               play: @escaping () -> Void) -> some View {
         let action = current && library.playing ? "Pause" : "Play"
         let artSize: CGFloat = current ? 60 : 49
         return HStack(spacing: 11) {
@@ -3071,7 +3054,7 @@ private struct MacOutput: Equatable {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(action) \(track.title)")
+            .accessibilityHidden(true)
             .disabled(!library.canStartPlayback)
             VStack(alignment: .leading, spacing: 4) {
                 Button(action: play) {
@@ -3084,16 +3067,12 @@ private struct MacOutput: Equatable {
                 }
                 .buttonStyle(SubtleButton(highlight: false))
                 .accessibilityLabel("\(action) \(track.title)")
+                .accessibilityAddTraits(current ? .isSelected : [])
                 .disabled(!library.canStartPlayback)
                 if let artist = track.artist {
                     ArtistCredit(library: library, name: artist, id: track.artistId,
                                  color: mutedText)
                         .font(.caption)
-                }
-                if let recommendation {
-                    Text(recommendation.rawValue)
-                        .font(.caption2)
-                        .foregroundStyle(mutedText.opacity(0.72))
                 }
             }
         }

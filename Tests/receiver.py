@@ -84,7 +84,15 @@ class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
         parts = self.path.strip("/").split("/")
         if self.path.startswith("/rest/"):
-            self.reply('{"subsonic-response":{"status":"ok","version":"1.16.1","type":"fixture"}}', "application/json")
+            response = {"status": "ok", "version": "1.16.1", "type": "fixture"}
+            endpoint = self.path.split("?", 1)[0]
+            repeat = {"id": "heard-sibling", "title": "Another Song", "albumId": "heard-album"}
+            if endpoint == "/rest/getSonicSimilarTracks.view":
+                response["sonicMatch"] = [{"entry": repeat}]
+            elif endpoint == "/rest/getRandomSongs.view":
+                fresh = {"id": "unplayed-library-song", "title": "Unplayed Song", "albumId": "unplayed-album"}
+                response["randomSongs"] = {"song": [repeat, fresh]}
+            self.reply(json.dumps({"subsonic-response": response}), "application/json")
             return
         if len(parts) != 2 or parts[0] not in self.renderers:
             self.send_error(404)

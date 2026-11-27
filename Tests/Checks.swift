@@ -15,6 +15,8 @@ func require(_ condition: Bool, _ message: String) throws {
         do {
             let origin = URL(string: CommandLine.arguments[1])!
             try connectionChecks()
+            try autoplayChecks()
+            try await autoplayLibraryCheck(origin)
             try await relayChecks()
             try await recoveryChecks(origin)
             try await replacementCheck(origin)
@@ -41,6 +43,47 @@ func require(_ condition: Bool, _ message: String) throws {
         let url = connect("https://music.example.com")?.url("ping")
         try require(url?.absoluteString.contains("fixture-password") == false, "The password must not appear in the URL.")
         print("Connection policy passed.")
+    }
+
+    static func autoplayChecks() throws {
+        let seed = Track(id: "seed", title: "Seed", artist: "Artist", album: "Seed Album", albumId: "seed-album")
+        let recentAlbum = Track(id: "heard-six-ago", title: "Heard It", artist: "Artist",
+                                album: "Recent Album", albumId: "recent-album")
+        let olderSong = Track(id: "older", title: "Older Song", artist: "Artist", albumId: "older-album")
+        let recent = [seed] + (1...5).map { Track(id: "before-\($0)", title: "Before \($0)") } + [recentAlbum]
+            + (7...16).map { Track(id: "before-\($0)", title: "Before \($0)") } + [olderSong]
+        let queued = Track(id: "queued", title: "Queued", albumId: "upcoming-album")
+        let matches = [
+            recentAlbum,
+            Track(id: "same-album", title: "Different Song", artist: "Guest", albumId: "recent-album"),
+            Track(id: "same-album-no-id", title: "Another Song", artist: "Artist", album: "Recent Album"),
+            Track(id: "remaster", title: "Older Song (2018 Remaster)", artist: "Artist", albumId: "remasters"),
+            Track(id: "upcoming-sibling", title: "Upcoming Sibling", albumId: "upcoming-album"),
+            Track(id: "fresh-first", title: "Fresh First", artist: "Artist", albumId: "fresh-album"),
+            Track(id: "fresh-sibling", title: "Fresh Sibling", artist: "Artist", albumId: "fresh-album"),
+            Track(id: "fresh-second", title: "Fresh Second", artist: "Different Artist", albumId: "different-album")
+        ].map { RelatedTrack(track: $0, source: .sonic) }
+        let picks = RecommendationRanking.select(matches, seed: seed, recent: recent, queued: [queued], limit: 10)
+        try require(Set(picks.map(\.id)) == ["fresh-first", "fresh-second"],
+                    "Autoplay must skip recent songs and albums and use each queued album only once.")
+        let playbackDuringSearch = Track(id: "heard-while-searching", title: "Another Track", albumId: "fresh-album")
+        let refreshed = RecommendationRanking.withoutRepeats(picks, seed: seed,
+                                                             recent: [playbackDuringSearch] + recent, queued: [queued])
+        try require(refreshed.map(\.id) == ["fresh-second"],
+                    "Suggestions from a pending search must respect music played while searching.")
+        print("Autoplay cooldown passed.")
+    }
+
+    static func autoplayLibraryCheck(_ origin: URL) async throws {
+        let server = try Server(address: origin.absoluteString, username: "tester", password: "fixture-password",
+                                allowLocalHTTP: true)
+        let seed = Track(id: "seed", title: "Seed", albumId: "seed-album")
+        let heard = Track(id: "heard", title: "Heard", albumId: "heard-album")
+        let recent = [seed] + (1...5).map { Track(id: "before-\($0)", title: "Before \($0)") } + [heard]
+        let picks = try await server.relatedTracks(to: seed, recentlyPlayed: recent, excluding: [], limit: 1)
+        try require(picks.map(\.id) == ["unplayed-library-song"],
+                    "When sonic matches come from a recent album, autoplay should find an unplayed album in the library.")
+        print("Autoplay Navidrome fallback passed.")
     }
 
     static func relayChecks() async throws {

@@ -1,11 +1,8 @@
 import Foundation
 
 struct RelatedTrack: Identifiable, Sendable {
-    enum Source: String, Sendable {
-        case sonic = "Similar sound"
-        case artist = "Related artist"
-        case genre = "Genre match"
-        case catalog = "Same artist"
+    enum Source: Sendable {
+        case sonic, artist, genre, catalog, library
     }
     let track: Track
     let source: Source
@@ -58,8 +55,13 @@ enum RecommendationRanking {
         return name.isEmpty ? (track.artistId ?? "") : name
     }
 
-    private static func albumKey(_ track: Track) -> String {
-        track.albumId ?? ([artistKey(track), track.album.map(textKey) ?? ""].joined(separator: "|"))
+    private static func albumKeys(_ track: Track) -> [String] {
+        var keys: [String] = []
+        if let id = track.albumId, !id.isEmpty { keys.append("id|" + id) }
+        if let name = track.album.map(textKey), !name.isEmpty {
+            keys.append("name|" + artistKey(track) + "|" + name)
+        }
+        return keys
     }
 
     private static func songKey(_ track: Track) -> String {
@@ -86,27 +88,50 @@ enum RecommendationRanking {
         return max(0, 2.0 - distance * 13)
     }
 
+    private struct Cooldown {
+        var ids: Set<String>
+        var songs: Set<String>
+        var albums: Set<String>
+
+        init(seed: Track, recent: [Track], queued: [Track]) {
+            let tracks = queued + [seed] + recent.prefix(40)
+            ids = Set(tracks.map(\.id))
+            songs = Set(tracks.map(songKey))
+            albums = Set((queued + recent.prefix(12)).flatMap(albumKeys))
+        }
+
+        func permits(_ track: Track) -> Bool {
+            !ids.contains(track.id) && !songs.contains(songKey(track)) && albums.isDisjoint(with: albumKeys(track))
+        }
+
+        mutating func reserve(_ track: Track) {
+            ids.insert(track.id)
+            songs.insert(songKey(track))
+            albums.formUnion(albumKeys(track))
+        }
+    }
+
+    static func withoutRepeats(_ picks: [RelatedTrack], seed: Track, recent: [Track], queued: [Track]) -> [RelatedTrack] {
+        var cooldown = Cooldown(seed: seed, recent: recent, queued: queued)
+        return picks.filter { item in
+            guard cooldown.permits(item.track) else { return false }
+            cooldown.reserve(item.track)
+            return true
+        }
+    }
+
     static func select(_ pool: [RelatedTrack], seed: Track, recent: [Track], queued: [Track], limit: Int) -> [RelatedTrack] {
         guard limit > 0 else { return [] }
         let seedTags = Set(genreTags(seed).map(genreKey))
-        let lastTracks = Array(recent.suffix(12))
-        let blocked = Set((queued + [seed] + lastTracks.suffix(2)).map(songKey))
-        let recentKeys = Set(lastTracks.map(songKey))
+        var cooldown = Cooldown(seed: seed, recent: recent, queued: queued)
         var artistCounts: [String: Int] = [:]
-        var albumCounts: [String: Int] = [:]
-        for track in queued.suffix(10) {
-            artistCounts[artistKey(track), default: 0] += 1
-            if track.albumId != nil || track.album != nil { albumCounts[albumKey(track), default: 0] += 1 }
-        }
-        var previous = (queued.last ?? lastTracks.last).map(artistKey)
-        var seenIDs = Set(queued.map(\.id))
-        var candidates = pool.enumerated().compactMap { index, item -> (RelatedTrack, String, String, String?, Double, Bool)? in
+        for track in queued.suffix(10) { artistCounts[artistKey(track), default: 0] += 1 }
+        var previous = (queued.last ?? recent.first).map(artistKey)
+        var seenIDs = Set<String>()
+        var candidates = pool.enumerated().compactMap { index, item -> (item: RelatedTrack, artist: String, score: Double)? in
             let track = item.track
-            let song = songKey(track)
-            guard track.localURL == nil, track.isVideo != true, !blocked.contains(song),
+            guard track.localURL == nil, track.isVideo != true, cooldown.permits(track),
                   seenIDs.insert(track.id).inserted else { return nil }
-            let artist = artistKey(track)
-            let album = track.albumId != nil || track.album != nil ? albumKey(track) : nil
             let genre = genreScore(Set(genreTags(track).map(genreKey)), seed: seedTags)
             let score: Double
             switch item.source {
@@ -114,25 +139,24 @@ enum RecommendationRanking {
             case .artist: score = 5 + genre
             case .genre: score = 1 + genre
             case .catalog: score = genre
+            case .library: score = genre - 12
             }
-            return (item, song, artist, album, score + tempoScore(track.bpm, seed: seed.bpm), recentKeys.contains(song))
+            return (item, artistKey(track), score + tempoScore(track.bpm, seed: seed.bpm))
         }
         var picked: [RelatedTrack] = []
         while picked.count < limit, !candidates.isEmpty {
-            func priority(_ item: (RelatedTrack, String, String, String?, Double, Bool)) -> Double {
-                let (_, _, artist, album, score, recent) = item
-                let artists = artist.isEmpty ? 0 : artistCounts[artist, default: 0]
-                let albums = album.map { albumCounts[$0, default: 0] } ?? 0
-                return score - Double(artists * 3 + albums * 5) -
-                    (artist.isEmpty || artist != previous ? 0 : 5) - (recent ? 120 : 0)
+            func priority(_ candidate: (item: RelatedTrack, artist: String, score: Double)) -> Double {
+                let (_, artist, score) = candidate
+                guard !artist.isEmpty else { return score }
+                return score - Double(artistCounts[artist, default: 0] * 3) - (artist == previous ? 5 : 0)
             }
-            let index = candidates.indices.max { priority(candidates[$0]) < priority(candidates[$1]) }!
-            let (item, song, artist, album, _, _) = candidates.remove(at: index)
-            picked.append(item)
-            candidates.removeAll { $0.1 == song }
-            artistCounts[artist, default: 0] += 1
-            if let album { albumCounts[album, default: 0] += 1 }
-            previous = artist
+            guard let index = candidates.indices.max(by: { priority(candidates[$0]) < priority(candidates[$1]) }) else { break }
+            let candidate = candidates.remove(at: index)
+            picked.append(candidate.item)
+            cooldown.reserve(candidate.item.track)
+            candidates.removeAll { !cooldown.permits($0.item.track) }
+            artistCounts[candidate.artist, default: 0] += 1
+            previous = candidate.artist
         }
         return picked
     }
@@ -202,6 +226,10 @@ extension Server {
             } ?? []
             add(sameArtist, source: .catalog)
         }
+        let catalogPicks = choose()
+        if catalogPicks.count >= limit { return catalogPicks }
+        let libraryPicks = try await recommendation("getRandomSongs", ["size": "100"])
+        add(libraryPicks?.randomSongs?.song ?? [], source: .library)
         if pool.isEmpty, let failure { throw failure }
         return choose()
     }
