@@ -2622,6 +2622,7 @@ private struct ButtonFeedback: ViewModifier {
 
 private struct QueueHint: ViewModifier {
     let label: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered = false
     @State private var visible = false
 
@@ -2640,17 +2641,22 @@ private struct QueueHint: ViewModifier {
                         .alignmentGuide(.bottom) { _ in -4 }
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
+                        .transition(.opacity)
                 }
             }
             .onHover { value in
                 hovered = value
-                if !value { visible = false }
+                if !value {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.09)) { visible = false }
+                }
             }
             .task(id: hovered) {
                 guard hovered else { return }
                 do {
-                    try await Task.sleep(for: .milliseconds(220))
-                    if hovered && !Task.isCancelled { visible = true }
+                    try await Task.sleep(for: .milliseconds(450))
+                    if hovered && !Task.isCancelled {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { visible = true }
+                    }
                 } catch {}
             }
     }
