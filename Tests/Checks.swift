@@ -18,7 +18,7 @@ func require(_ condition: Bool, _ message: String) throws {
             try autoplayChecks()
             try await autoplayLibraryCheck(origin)
             try await relayChecks()
-            try await relayHandoffBackpressureCheck()
+            try await relayHandoffBackpressureCheck(origin)
             try await recoveryChecks(origin)
             try await replacementCheck(origin)
             try await handoffCheck(origin, playing: true)
@@ -141,11 +141,13 @@ func require(_ condition: Bool, _ message: String) throws {
         return fd
     }
 
-    static func relayHandoffBackpressureCheck() async throws {
+    static func relayHandoffBackpressureCheck(_ origin: URL) async throws {
         let file = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
             .appendingPathComponent("backpressure-audio.flac")
-        let relay = try await DLNARelay.prepare(resource: DLNAResource(source: file, contentType: "audio/flac", suffix: "flac"),
-                                               peer: "127.0.0.1")
+        let original = try Data(contentsOf: file)
+        let source = origin.appendingPathComponent("buffered-flac")
+        let relay = try await DLNARelay.prepare(resource: DLNAResource(source: source, contentType: "audio/flac", suffix: "flac"),
+                                               peer: "127.0.0.1", fullyBuffered: true)
         defer { relay.stop() }
         relay.setAwaitingHandoff(true)
         let url = try await relay.start()
@@ -171,9 +173,9 @@ func require(_ condition: Bool, _ message: String) throws {
         guard let headers = response.range(of: Data("\r\n\r\n".utf8)) else {
             throw CheckFailure("Queued audio did not return an HTTP response.")
         }
-        try require(UInt64(response.count - headers.upperBound) == relay.byteCount,
-                    "A paused prefetch must still deliver the entire queued track after the handoff.")
-        print("Queued receiver backpressure passed.")
+        try require(response.suffix(from: headers.upperBound) == original,
+                    "A paused prefetch must still deliver the complete, unmodified FLAC after the handoff.")
+        print("Queued receiver backpressure and FLAC integrity passed.")
     }
 
     static func renderer(_ origin: URL, route: String) async throws -> DLNARenderer {

@@ -1,5 +1,6 @@
 """Local fixture for SoundShelf's Swift integration checks."""
 import json
+import random
 import struct
 import subprocess
 import sys
@@ -92,6 +93,9 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parts = self.path.strip("/").split("/")
+        if self.path == "/buffered-flac":
+            self.reply(Path(".build/tests/backpressure-audio.flac").read_bytes(), "audio/flac")
+            return
         if self.path == "/waveform":
             self.reply(Path(".build/tests/waveform.flac").read_bytes(), "audio/flac")
             return
@@ -167,6 +171,10 @@ if __name__ == "__main__":
             threading.Thread(target=server.serve_forever, daemon=True).start()
             audio = Path(".build/tests/fixture.flac").resolve()
             audio.write_bytes(bytes(range(256)) * 256)
-            with audio.with_name("backpressure-audio.flac").open("wb") as stalled:
-                stalled.truncate(4 * 1024 * 1024)
+            source = audio.with_name("backpressure-audio.wav")
+            with wave.open(str(source), "wb") as wav:
+                wav.setparams((2, 2, 44100, 0, "NONE", "not compressed"))
+                wav.writeframes(random.Random(53).randbytes(44100 * 4 * 27))
+            subprocess.run(["/usr/bin/afconvert", "-f", "flac", "-d", "flac", str(source),
+                            str(source.with_suffix(".flac"))], check=True)
             sys.exit(subprocess.call([sys.argv[1], address, str(audio)]))
