@@ -1013,6 +1013,8 @@ final class DLNARelay: @unchecked Sendable {
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var stopped = false
     private var requestedAudio = false
+    private var awaitingHandoff = false
+    private var loggedPrefetchWait = false
     private var sentAudio = false
     var audioTransferStarted: Bool { lock.withLock { sentAudio } }
 
@@ -1033,6 +1035,10 @@ final class DLNARelay: @unchecked Sendable {
             }
         }
         return try DLNARelay(audio: audio, mime: resource.mime, suffix: resource.suffix, peer: peer)
+    }
+
+    func setAwaitingHandoff(_ waiting: Bool) {
+        lock.withLock { awaitingHandoff = waiting }
     }
 
     func freshListener() throws -> DLNARelay {
@@ -1173,6 +1179,31 @@ final class DLNARelay: @unchecked Sendable {
         return timeout
     }
 
+    private func transferDeadline(_ interval: DispatchTimeInterval, for connection: NWConnection,
+                                  writing: Bool = false) -> DispatchSourceTimer {
+        let timeout = DispatchSource.makeTimerSource(queue: work)
+        timeout.schedule(deadline: .now() + interval, repeating: interval)
+        timeout.setEventHandler { [weak self, weak connection] in
+            guard let self else { return }
+            let (waiting, shouldLog) = lock.withLock {
+                let shouldLog = writing && awaitingHandoff && !loggedPrefetchWait
+                if shouldLog { loggedPrefetchWait = true }
+                return (awaitingHandoff, shouldLog)
+            }
+            if shouldLog {
+                playbackLog.notice("Stream \(self.traceID, privacy: .public) queued receiver paused reading before handoff; retaining the audio connection.")
+            }
+            if !waiting {
+                if writing {
+                    playbackLog.notice("Stream \(self.traceID, privacy: .public) receiver write timed out during playback.")
+                }
+                connection?.cancel()
+            }
+        }
+        timeout.resume()
+        return timeout
+    }
+
     private func requestHeader(from connection: NWConnection) async throws -> String? {
         let timeout = connectionDeadline(Self.headerTimeout, for: connection)
         defer { timeout.cancel() }
@@ -1194,7 +1225,7 @@ final class DLNARelay: @unchecked Sendable {
     private func finish(_ connection: NWConnection) async throws {
         try await send(nil, to: connection, final: true)
         // Let the receiver consume the final bytes and close its end of the connection.
-        let timeout = connectionDeadline(.seconds(3), for: connection)
+        let timeout = transferDeadline(.seconds(3), for: connection)
         defer { timeout.cancel() }
         _ = try await receive(connection)
     }
@@ -1218,7 +1249,7 @@ final class DLNARelay: @unchecked Sendable {
     }
 
     private func send(_ data: Data?, to connection: NWConnection, final: Bool = false) async throws {
-        let timeout = connectionDeadline(Self.writeTimeout, for: connection)
+        let timeout = transferDeadline(Self.writeTimeout, for: connection, writing: true)
         defer { timeout.cancel() }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             connection.send(content: data, contentContext: final ? .finalMessage : .defaultMessage,

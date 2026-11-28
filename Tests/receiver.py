@@ -167,4 +167,6 @@ if __name__ == "__main__":
             threading.Thread(target=server.serve_forever, daemon=True).start()
             audio = Path(".build/tests/fixture.flac").resolve()
             audio.write_bytes(bytes(range(256)) * 256)
+            with audio.with_name("backpressure-audio.flac").open("wb") as stalled:
+                stalled.truncate(4 * 1024 * 1024)
             sys.exit(subprocess.call([sys.argv[1], address, str(audio)]))

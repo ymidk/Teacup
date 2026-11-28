@@ -18,6 +18,7 @@ func require(_ condition: Bool, _ message: String) throws {
             try autoplayChecks()
             try await autoplayLibraryCheck(origin)
             try await relayChecks()
+            try await relayHandoffBackpressureCheck()
             try await recoveryChecks(origin)
             try await replacementCheck(origin)
             try await handoffCheck(origin, playing: true)
@@ -96,21 +97,9 @@ func require(_ condition: Bool, _ message: String) throws {
         let url = try await relay.start()
         var stalled: [Int32] = []
         defer { for fd in stalled { close(fd) } }
-        var peer = sockaddr_in()
-        peer.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        peer.sin_family = sa_family_t(AF_INET)
-        peer.sin_port = UInt16(url.port!).bigEndian
-        _ = inet_pton(AF_INET, "127.0.0.1", &peer.sin_addr)
         for _ in 0..<12 {
-            let fd = socket(AF_INET, SOCK_STREAM, 0)
-            try require(fd >= 0, "Fixture socket could not open.")
+            let fd = try connectRelay(url)
             stalled.append(fd)
-            let connected = withUnsafePointer(to: &peer) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-            try require(connected == 0, "Fixture client could not reach the local relay.")
             let incoming = Array("GET ".utf8)
             _ = incoming.withUnsafeBytes { send(fd, $0.baseAddress, $0.count, 0) }
         }
@@ -127,6 +116,64 @@ func require(_ condition: Bool, _ message: String) throws {
         try require((reply as? HTTPURLResponse)?.statusCode == 206 && body.count == 16,
                     "A valid range must still work after the stalled connection is closed.")
         print("Relay deadline and byte range passed.")
+    }
+
+    static func connectRelay(_ url: URL, receiveBuffer: Int32? = nil) throws -> Int32 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        try require(fd >= 0, "Fixture socket could not open.")
+        if var receiveBuffer {
+            _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receiveBuffer, socklen_t(MemoryLayout<Int32>.size))
+        }
+        var peer = sockaddr_in()
+        peer.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        peer.sin_family = sa_family_t(AF_INET)
+        peer.sin_port = UInt16(url.port!).bigEndian
+        _ = inet_pton(AF_INET, "127.0.0.1", &peer.sin_addr)
+        let connected = withUnsafePointer(to: &peer) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connected == 0 else {
+            close(fd)
+            throw CheckFailure("Fixture client could not reach the local relay.")
+        }
+        return fd
+    }
+
+    static func relayHandoffBackpressureCheck() async throws {
+        let file = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac")
+        let relay = try await DLNARelay.prepare(resource: DLNAResource(source: file, contentType: "audio/flac", suffix: "flac"),
+                                               peer: "127.0.0.1")
+        defer { relay.stop() }
+        relay.setAwaitingHandoff(true)
+        let url = try await relay.start()
+        let fd = try connectRelay(url, receiveBuffer: 16_384)
+        defer { close(fd) }
+        let request = Data("GET \(url.path) HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8)
+        let sent = request.withUnsafeBytes { send(fd, $0.baseAddress, $0.count, 0) }
+        try require(sent == request.count, "The renderer fixture could not request the queued stream.")
+        // A renderer may open the next stream early and leave its receive window full.
+        try await Task.sleep(for: .seconds(11))
+        relay.setAwaitingHandoff(false)
+        var response = Data()
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while ContinuousClock.now < deadline {
+            var connection = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&connection, 1, 1_000)
+            if ready <= 0 { continue }
+            let received = buffer.withUnsafeMutableBytes { recv(fd, $0.baseAddress, $0.count, 0) }
+            if received <= 0 { break }
+            response.append(contentsOf: buffer.prefix(received))
+        }
+        guard let headers = response.range(of: Data("\r\n\r\n".utf8)) else {
+            throw CheckFailure("Queued audio did not return an HTTP response.")
+        }
+        try require(UInt64(response.count - headers.upperBound) == relay.byteCount,
+                    "A paused prefetch must still deliver the entire queued track after the handoff.")
+        print("Queued receiver backpressure passed.")
     }
 
     static func renderer(_ origin: URL, route: String) async throws -> DLNARenderer {

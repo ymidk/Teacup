@@ -98,6 +98,7 @@ import OSLog
                     audio = try await DLNARelay.prepare(resource: resource, peer: device.address)
                 }
                 try Task.checkCancellation()
+                audio.setAwaitingHandoff(false)
                 relay = audio
                 let stream: URL
                 if let prefetchedURL = prepared?.stream { stream = prefetchedURL }
@@ -190,6 +191,7 @@ import OSLog
         guard hasQueueUpdate else { return }
         if let next = upcoming, !next.attempted, let prepared = next.relay {
             next.attempted = true
+            prepared.setAwaitingHandoff(true)
             do {
                 let stream = try await prepared.start()
                 next.stream = stream
@@ -221,6 +223,7 @@ import OSLog
         upcoming = nil
         armed = nil
         relay?.stop()
+        prepared.setAwaitingHandoff(false)
         relay = prepared
         return true
     }
