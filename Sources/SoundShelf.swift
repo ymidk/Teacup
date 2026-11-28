@@ -822,18 +822,40 @@ enum SavedServer {
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var itemObserver: NSKeyValueObservation?
-    @Published private var audioLevels: (url: URL, trace: AudioLevelTrace)?
+    @Published private var audioLevels: (request: WaveformRequest, trace: AudioLevelTrace)?
     private var playbackObserver: NSKeyValueObservation?
 
+    fileprivate struct WaveformRequest: Hashable {
+        let trackID: String
+        let serverID: String?
+    }
+
+    fileprivate var waveformRequest: WaveformRequest? {
+        guard let current else { return nil }
+        if current.localURL != nil { return WaveformRequest(trackID: current.id, serverID: nil) }
+        guard let server else { return nil }
+        return WaveformRequest(trackID: current.id, serverID: server.historyKey)
+    }
+
     fileprivate var currentAudioLevels: AudioLevelTrace? {
-        guard let audioLevels, current?.localURL == audioLevels.url else { return nil }
+        guard let audioLevels, waveformRequest == audioLevels.request else { return nil }
         return audioLevels.trace
     }
 
-    fileprivate func prepareAudioLevels(for url: URL?) async {
-        guard let url, audioLevels?.url != url, let trace = await AudioLevelTrace.sample(url),
-              !Task.isCancelled, current?.localURL == url else { return }
-        audioLevels = (url, trace)
+    fileprivate func prepareAudioLevels(for request: WaveformRequest) async {
+        guard audioLevels?.request != request, waveformRequest == request, let track = current else { return }
+        let trace: AudioLevelTrace?
+        if let url = track.localURL {
+            trace = await AudioLevelTrace.sample(url)
+        } else {
+            guard let duration = track.duration, duration > 0, duration <= AudioLevelTrace.maximumDuration,
+                  let url = server?.url("stream", ["id": track.id, "format": "raw"]) else { return }
+            if let bitRate = track.bitRate,
+               Double(bitRate) * 125 * duration > Double(AudioLevelTrace.maximumBytes) { return }
+            trace = await AudioLevelTrace.sampleStream(url)
+        }
+        guard let trace, !Task.isCancelled, waveformRequest == request else { return }
+        audioLevels = (request, trace)
     }
     private var attemptedRestore = false
     private var recordedCurrentTrack = false
@@ -2152,9 +2174,10 @@ enum SavedServer {
                         recordedAdvance = false
                     }
                     if sample.state == "STOPPED" || sample.state == "NO_MEDIA_PRESENT" {
-                        guard sample.belongs(to: stream) || sample.state == "NO_MEDIA_PRESENT" else { continue }
-                        stoppedSamples += 1
                         let nearEnd = length > 0 && position >= max(0.5, length - 3)
+                        let stoppedOnNext = sample.confirmsStoppedHandoff(to: dlna.armed?.stream, nearEnd: nearEnd)
+                        guard sample.belongs(to: stream) || sample.state == "NO_MEDIA_PRESENT" || stoppedOnNext else { continue }
+                        stoppedSamples += 1
                         if nearEnd && dlna.armed != nil && stoppedSamples < 3 { continue }
                         guard nearEnd || stoppedSamples >= 2 else { continue }
                         let wasPlaying = playing
@@ -2164,6 +2187,9 @@ enum SavedServer {
                                 ? sample.stoppedPosition(lastKnown: position, elapsed: lastPositionSample.duration(to: .now))
                                 : position
                             if length > 0 && lastKnown >= max(0.5, length - 3) {
+                                if stoppedOnNext {
+                                    playbackLog.notice("Receiver loaded the queued stream but stayed stopped. Starting it explicitly.")
+                                }
                                 finishTrack()
                                 return
                             }
@@ -2361,50 +2387,86 @@ struct RecordArt: View {
     }
 }
 
-private struct AudioLevelTrace: Sendable {
+struct AudioLevelTrace: Sendable {
     static let samplesPerSecond = 40.0
+    static let maximumDuration = 1_200.0
+    static let maximumBytes = 96 * 1_024 * 1_024
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForResource = 30
+        return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+    }()
     let levels: [Float]
 
     static func sample(_ url: URL) async -> Self? {
         let task = Task.detached(priority: .utility) {
-            guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
-            else { return Self?.none }
-            let format = file.processingFormat
-            let rate = format.sampleRate
-            guard (8_000...384_000).contains(rate), file.length > 0, Double(file.length) / rate <= 1_200 else { return nil }
-            let framesPerSample = max(1, Int(rate / samplesPerSecond))
-            let capacity = AVAudioFrameCount(framesPerSample * 24)
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
-            var levels: [Float] = []
-            do {
-                while file.framePosition < file.length {
-                    if Task.isCancelled { return nil }
-                    try file.read(into: buffer, frameCount: capacity)
-                    let count = Int(buffer.frameLength)
-                    guard count > 0, let channels = buffer.floatChannelData else { break }
-                    for first in stride(from: 0, to: count, by: framesPerSample) {
-                        let end = min(count, first + framesPerSample)
-                        var energy: Float = 0
-                        var samples = 0
-                        for channel in 0..<Int(format.channelCount) {
-                            for frame in stride(from: first, to: end, by: 4) {
-                                let amplitude = channels[channel][frame]
-                                energy += amplitude * amplitude
-                                samples += 1
-                            }
-                        }
-                        let rms = sqrt(energy / Float(max(1, samples)))
-                        levels.append(min(1, sqrt(rms) * 1.45))
-                    }
-                }
-            } catch { return nil }
-            return levels.isEmpty ? nil : Self(levels: levels)
+            read(url, cancelled: { Task.isCancelled })
         }
         return await withTaskCancellationHandler {
             await task.value
         } onCancel: {
             task.cancel()
         }
+    }
+
+    static func sampleStream(_ source: URL) async -> Self? {
+        let download = AudioDownload()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let request = URLRequest(url: source, timeoutInterval: 10)
+                let task = session.downloadTask(with: request) { url, response, error in
+                    guard error == nil, let url, let response = response as? HTTPURLResponse,
+                          response.statusCode == 200, let mime = response.mimeType,
+                          mime.hasPrefix("audio/") || mime == "application/octet-stream",
+                          let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                          size > 0, size <= maximumBytes, !download.isCancelled else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    continuation.resume(returning: read(url, cancelled: { download.isCancelled }))
+                }
+                task.priority = URLSessionTask.lowPriority
+                download.start(task)
+            }
+        } onCancel: {
+            download.cancel()
+        }
+    }
+
+    private static func read(_ url: URL, cancelled: () -> Bool) -> Self? {
+        guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+        else { return nil }
+        let format = file.processingFormat
+        let rate = format.sampleRate
+        guard (8_000...384_000).contains(rate), file.length > 0,
+              Double(file.length) / rate <= maximumDuration else { return nil }
+        let framesPerSample = max(1, Int(rate / samplesPerSecond))
+        let capacity = AVAudioFrameCount(framesPerSample * 24)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+        var levels: [Float] = []
+        do {
+            while file.framePosition < file.length {
+                if cancelled() { return nil }
+                try file.read(into: buffer, frameCount: capacity)
+                let count = Int(buffer.frameLength)
+                guard count > 0, let channels = buffer.floatChannelData else { break }
+                for first in stride(from: 0, to: count, by: framesPerSample) {
+                    let end = min(count, first + framesPerSample)
+                    var energy: Float = 0
+                    var samples = 0
+                    for channel in 0..<Int(format.channelCount) {
+                        for frame in stride(from: first, to: end, by: 4) {
+                            let amplitude = channels[channel][frame]
+                            energy += amplitude * amplitude
+                            samples += 1
+                        }
+                    }
+                    let rms = sqrt(energy / Float(max(1, samples)))
+                    levels.append(min(1, sqrt(rms) * 1.45))
+                }
+            }
+        } catch { return nil }
+        return levels.isEmpty ? nil : Self(levels: levels)
     }
 
     func level(at seconds: Double) -> Double {
@@ -2420,17 +2482,18 @@ private struct PlayingIndicator: View {
     let trace: AudioLevelTrace?
     var tint = selection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var positionSampledAt = Date.now
+    @State private var positionSampledAt = ContinuousClock.now
 
     var body: some View {
         Group {
             if playing && !reduceMotion, let trace {
-                TimelineView(.animation(minimumInterval: 1.0 / 20)) { context in
-                    let elapsed = min(1, max(0, context.date.timeIntervalSince(positionSampledAt)))
+                TimelineView(.animation(minimumInterval: 1.0 / 20)) { _ in
+                    let elapsed = positionSampledAt.duration(to: .now).components
+                    let seconds = min(1.5, Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18)
                     HStack(spacing: 2) {
                         ForEach(0..<4) { bar in
                             let offset = (Double(bar) - 1.5) / AudioLevelTrace.samplesPerSecond
-                            Capsule().frame(width: 2, height: 4 + 11 * trace.level(at: position + elapsed + offset))
+                            Capsule().frame(width: 2, height: 4 + 11 * trace.level(at: position + seconds + offset))
                         }
                     }
                 }
@@ -2693,7 +2756,7 @@ private struct MacOutput: Equatable {
                                     shade: chrome.opacity(0.55))
                     .shadow(color: .black.opacity(0.24), radius: 13, y: 5)
                     .padding(.trailing, 14)
-                    .padding(.top, navigationHeight + 7)
+                    .padding(.top, 12)
                     .padding(.bottom, playerClearance + 8)
                     .offset(x: library.showQueue || reduceMotion ? 0 : 8)
                     .opacity(library.showQueue ? 1 : 0)
@@ -2764,8 +2827,10 @@ private struct MacOutput: Equatable {
             Text("Save \(playlistDraft.count) \(playlistDraft.count == 1 ? "song" : "songs") to your music server.")
         }
         .onChange(of: library.current?.id) { movingPlayhead = false }
-        .task(id: reduceMotion ? nil : library.current?.localURL) {
-            if !reduceMotion { await library.prepareAudioLevels(for: library.current?.localURL) }
+        .task(id: library.playing && !reduceMotion ? library.waveformRequest : nil) {
+            if library.playing && !reduceMotion, let request = library.waveformRequest {
+                await library.prepareAudioLevels(for: request)
+            }
         }
         .task { await library.restore() }
         .task { await library.restoreOutput() }
@@ -2942,8 +3007,10 @@ private struct MacOutput: Equatable {
             .buttonStyle(SubtleButton(hoverColor: .white))
             .frostedSurface(in: Capsule())
             .keyboardShortcut("k")
-            .help(library.showQueue ? "Hide Queue" : "Show Queue")
-            .accessibilityAddTraits(library.showQueue ? .isSelected : [])
+            .help("Show Queue")
+            .opacity(library.showQueue ? 0 : 1)
+            .allowsHitTesting(!library.showQueue)
+            .accessibilityHidden(library.showQueue)
         }
         .buttonStyle(SubtleButton())
         .padding(.horizontal, 24)
@@ -2995,7 +3062,7 @@ private struct MacOutput: Equatable {
                     .accessibilityLabel("Save Queue as Playlist")
                     .help("Save Queue as Playlist")
                 }
-                if !expanded { closeQueueButton(close) }
+                if !expanded && library.showQueue { closeQueueButton(close) }
             }
             ScrollViewReader { scroll in
                 ScrollView {
@@ -3121,6 +3188,7 @@ private struct MacOutput: Equatable {
                 Button(action: play) {
                     Text(track.title)
                         .font(current ? .headline : .callout.weight(.medium))
+                        .underline(queueFocus == focus)
                         .foregroundStyle(current ? selection : textColor)
                         .lineLimit(current ? 2 : 1)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3146,8 +3214,7 @@ private struct MacOutput: Equatable {
             }
         }
         .opacity(played ? 0.55 : 1)
-        .background(.white.opacity(queueFocus == focus ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 8))
-        .modifier(SubtleRow(hoverColor: .white))
+        .modifier(SubtleRow(hoverColor: current ? .clear : .white))
     }
 
     private func outputPicker(close: @escaping () -> Void) -> some View {

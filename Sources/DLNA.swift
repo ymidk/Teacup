@@ -129,6 +129,11 @@ struct DLNAPlaybackSample {
         return position >= lowerBound && position <= requestedTime + elapsedSeconds + 2
     }
 
+    func confirmsStoppedHandoff(to next: URL?, nearEnd: Bool) -> Bool {
+        guard state == "STOPPED", nearEnd, let next else { return false }
+        return belongs(to: next)
+    }
+
     func stoppedPosition(lastKnown: Double, elapsed: Duration) -> Double {
         let upperBound = lastKnown + Double(elapsed.components.seconds) + 3
         guard let position, position <= upperBound else { return lastKnown }
@@ -811,10 +816,11 @@ struct DLNAResource: Sendable {
     }
 }
 
-private final class AudioDownload: @unchecked Sendable {
+final class AudioDownload: @unchecked Sendable {
     private let lock = NSLock()
     private var task: URLSessionDownloadTask?
     private var cancelled = false
+    var isCancelled: Bool { lock.withLock { cancelled } }
 
     func start(_ task: URLSessionDownloadTask) {
         lock.withLock {

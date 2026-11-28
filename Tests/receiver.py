@@ -1,9 +1,11 @@
 """Local fixture for SoundShelf's Swift integration checks."""
 import json
+import struct
 import subprocess
 import sys
 import threading
 import time
+import wave
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -53,11 +55,11 @@ class Renderer:
                 return 0, {"TrackURI": self.uri, "RelTime": f"00:00:{elapsed:02d}", "TrackDuration": "00:00:30"}
             return 0, {}
 
-    def advance(self):
+    def advance(self, *, playing):
         with self.lock:
             self.uri = self.next_uri
             self.next_uri = None
-            self.started = time.monotonic()
+            self.started = time.monotonic() if playing else None
 
     def counts(self):
         with self.lock:
@@ -65,13 +67,13 @@ class Renderer:
 
 
 class Fixture(BaseHTTPRequestHandler):
-    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", *CANCELLATION_CASES)}
+    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", *CANCELLATION_CASES)}
 
     def log_message(self, *_):
         pass
 
     def reply(self, body, kind="text/xml"):
-        encoded = body.encode()
+        encoded = body if isinstance(body, bytes) else body.encode()
         try:
             self.send_response(200)
             self.send_header("Content-Type", kind)
@@ -83,6 +85,9 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parts = self.path.strip("/").split("/")
+        if self.path == "/waveform":
+            self.reply(Path(".build/tests/waveform.flac").read_bytes(), "audio/flac")
+            return
         if self.path.startswith("/rest/"):
             response = {"status": "ok", "version": "1.16.1", "type": "fixture"}
             endpoint = self.path.split("?", 1)[0]
@@ -100,8 +105,8 @@ class Fixture(BaseHTTPRequestHandler):
         mode, endpoint = parts
         if endpoint == "counts":
             self.reply(json.dumps(self.renderers[mode].counts()), "application/json")
-        elif endpoint == "advance" and mode == "handoff":
-            self.renderers[mode].advance()
+        elif endpoint == "advance" and mode in {"handoff", "stopped-handoff"}:
+            self.renderers[mode].advance(playing=mode == "handoff")
             self.reply("{}", "application/json")
         elif endpoint == "description":
             self.reply(
@@ -129,7 +134,20 @@ class Fixture(BaseHTTPRequestHandler):
         )
 
 
+def prepare_waveform_audio():
+    path = Path(".build/tests/waveform.wav")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as audio:
+        audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        quiet = bytes(16_000)
+        pulse = struct.pack("<hh", 16_000, -16_000) * 4_000
+        audio.writeframes(quiet + pulse + quiet)
+    subprocess.run(["/usr/bin/afconvert", "-f", "flac", "-d", "flac", str(path),
+                    str(path.with_suffix(".flac"))], check=True)
+
+
 if __name__ == "__main__":
+    prepare_waveform_audio()
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         address = f"http://127.0.0.1:{server.server_port}"
         if sys.argv[1:] == ["--server-only"]:

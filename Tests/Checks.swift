@@ -20,7 +20,9 @@ func require(_ condition: Bool, _ message: String) throws {
             try await relayChecks()
             try await recoveryChecks(origin)
             try await replacementCheck(origin)
-            try await handoffCheck(origin)
+            try await handoffCheck(origin, playing: true)
+            try await handoffCheck(origin, playing: false)
+            try await waveformCheck(origin)
             print("All SoundShelf checks passed.")
         } catch {
             print("FAIL:", error.localizedDescription)
@@ -197,8 +199,9 @@ func require(_ condition: Bool, _ message: String) throws {
         }
     }
 
-    @MainActor static func handoffCheck(_ origin: URL) async throws {
-        let device = try await renderer(origin, route: "handoff")
+    @MainActor static func handoffCheck(_ origin: URL, playing: Bool) async throws {
+        let route = playing ? "handoff" : "stopped-handoff"
+        let device = try await renderer(origin, route: route)
         let session = DLNAPlaybackSession()
         let file = URL(fileURLWithPath: CommandLine.arguments[2])
         let resource = DLNAResource(source: file, contentType: "audio/flac", suffix: "flac")
@@ -217,13 +220,36 @@ func require(_ condition: Bool, _ message: String) throws {
         await session.updateQueue(on: device)
         guard let armed = session.armed, let stream = armed.stream else { throw CheckFailure("The receiver did not arm the next relay.") }
         try require(stream != started.stream, "Queued audio must have its own URL.")
-        _ = try await URLSession.shared.data(from: origin.appendingPathComponent("handoff").appendingPathComponent("advance"))
+        _ = try await URLSession.shared.data(from: origin.appendingPathComponent(route).appendingPathComponent("advance"))
         let sample = try await device.playbackSample()
-        try require(sample.belongs(to: stream) && sample.state == "PLAYING" && session.adopt(armed),
-                    "The session must adopt the receiver’s native transition.")
-        let count = try await counts(origin, route: "handoff")
-        try require(count.plays == 1 && count.stops == 0, "A native handoff must leave playback uninterrupted.")
-        print("Native receiver handoff passed.")
+        if playing {
+            try require(sample.belongs(to: stream) && sample.state == "PLAYING" && session.adopt(armed),
+                        "The session must adopt the receiver’s native transition.")
+        } else {
+            try require(!sample.confirmsStoppedHandoff(to: stream, nearEnd: false),
+                        "Do not restart a different stream during the current song.")
+            try require(!sample.confirmsStoppedHandoff(to: started.stream, nearEnd: true),
+                        "An unrelated receiver URI must not count as a handoff.")
+            try require(sample.confirmsStoppedHandoff(to: stream, nearEnd: true),
+                        "Recognize when the receiver switched to the queued stream and stayed stopped.")
+            let recovered = try await withCheckedThrowingContinuation { continuation in
+                session.start(second, resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
+            }
+            try require(recovered.sample.state == "PLAYING" && recovered.sample.belongs(to: stream),
+                        "Restart the queued song using its prepared stream.")
+        }
+        let count = try await counts(origin, route: route)
+        try require(count.plays == (playing ? 1 : 2) && count.stops == 0,
+                    "The receiver should receive an extra Play only when the native handoff stalls.")
+        print(playing ? "Native receiver handoff passed." : "Stopped next-track handoff passed.")
     }
 
+    static func waveformCheck(_ origin: URL) async throws {
+        guard let trace = await AudioLevelTrace.sampleStream(origin.appendingPathComponent("waveform")) else {
+            throw CheckFailure("Waveform analysis could not decode a streamed audio file.")
+        }
+        try require(trace.level(at: 0.5) == 0 && trace.level(at: 1.5) > 0.5 && trace.level(at: 2.5) == 0,
+                    "The waveform must follow the decoded audio from quiet to loud and back.")
+        print("Streamed waveform matches the audio.")
+    }
 }
