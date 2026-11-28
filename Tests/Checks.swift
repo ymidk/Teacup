@@ -221,11 +221,18 @@ func require(_ condition: Bool, _ message: String) throws {
         guard let armed = session.armed, let stream = armed.stream else { throw CheckFailure("The receiver did not arm the next relay.") }
         try require(stream != started.stream, "Queued audio must have its own URL.")
         _ = try await URLSession.shared.data(from: origin.appendingPathComponent(route).appendingPathComponent("advance"))
-        let sample = try await device.playbackSample()
         if playing {
-            try require(sample.belongs(to: stream) && sample.state == "PLAYING" && session.adopt(armed),
-                        "The session must adopt the receiver’s native transition.")
+            try await Task.sleep(for: .seconds(1))
+            let sample = try await device.playbackSample()
+            try require(sample.confirmsNativeHandoff(to: stream) && session.adopt(armed),
+                        "The session must adopt the receiver’s advancing native transition.")
         } else {
+            let premature = try await device.playbackSample()
+            try require(premature.state == "PLAYING" && premature.belongs(to: stream) &&
+                        !premature.confirmsNativeHandoff(to: stream),
+                        "A PLAYING reply at 0:00 must leave the next stream armed for recovery.")
+            _ = try await URLSession.shared.data(from: origin.appendingPathComponent(route).appendingPathComponent("stall"))
+            let sample = try await device.playbackSample()
             try require(!sample.confirmsStoppedHandoff(to: stream, nearEnd: false),
                         "Do not restart a different stream during the current song.")
             try require(!sample.confirmsStoppedHandoff(to: started.stream, nearEnd: true),

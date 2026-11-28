@@ -2151,6 +2151,7 @@ enum SavedServer {
             var stoppedSamples = 0
             var lastPositionSample = ContinuousClock.now
             var recordedAdvance = false
+            var unconfirmedHandoffSince: ContinuousClock.Instant?
             let controlWarning = "Playback controls couldn’t reach \(receiverName). SoundShelf is still serving the track."
             while !Task.isCancelled {
                 guard let self else { return }
@@ -2162,20 +2163,34 @@ enum SavedServer {
                     guard !outputBusy else { continue }
                     missed = 0
                     if notice == controlWarning { notice = nil }
-                    if let armedCast = dlna.armed, let nextStream = armedCast.stream, sample.belongs(to: nextStream),
-                       sample.state == "PLAYING" || sample.state == "PAUSED_PLAYBACK" {
-                        guard adoptReceiverTrack(armedCast, sample: sample) else {
-                            finishTrack()
-                            return
+                    if let armedCast = dlna.armed, let nextStream = armedCast.stream, sample.belongs(to: nextStream) {
+                        if sample.confirmsNativeHandoff(to: nextStream) {
+                            guard adoptReceiverTrack(armedCast, sample: sample) else {
+                                finishTrack()
+                                return
+                            }
+                            stream = nextStream
+                            stoppedSamples = 0
+                            lastPositionSample = .now
+                            recordedAdvance = false
+                            unconfirmedHandoffSince = nil
+                        } else if sample.state == "PLAYING" {
+                            let began = unconfirmedHandoffSince ?? .now
+                            unconfirmedHandoffSince = began
+                            if playing, began.duration(to: .now) >= .seconds(5) {
+                                playbackLog.notice("Receiver reported the queued stream playing without progress. Starting it explicitly.")
+                                finishTrack()
+                                return
+                            }
+                            continue
                         }
-                        stream = nextStream
-                        stoppedSamples = 0
-                        lastPositionSample = .now
-                        recordedAdvance = false
+                    } else {
+                        unconfirmedHandoffSince = nil
                     }
                     if sample.state == "STOPPED" || sample.state == "NO_MEDIA_PRESENT" {
                         let nearEnd = length > 0 && position >= max(0.5, length - 3)
-                        let stoppedOnNext = sample.confirmsStoppedHandoff(to: dlna.armed?.stream, nearEnd: nearEnd)
+                        let stoppedOnNext = sample.confirmsStoppedHandoff(to: dlna.armed?.stream,
+                            nearEnd: nearEnd || unconfirmedHandoffSince != nil)
                         guard sample.belongs(to: stream) || sample.state == "NO_MEDIA_PRESENT" || stoppedOnNext else { continue }
                         stoppedSamples += 1
                         if nearEnd && dlna.armed != nil && stoppedSamples < 3 { continue }
@@ -2186,7 +2201,7 @@ enum SavedServer {
                             let lastKnown = sample.belongs(to: stream)
                                 ? sample.stoppedPosition(lastKnown: position, elapsed: lastPositionSample.duration(to: .now))
                                 : position
-                            if length > 0 && lastKnown >= max(0.5, length - 3) {
+                            if stoppedOnNext || (length > 0 && lastKnown >= max(0.5, length - 3)) {
                                 if stoppedOnNext {
                                     playbackLog.notice("Receiver loaded the queued stream but stayed stopped. Starting it explicitly.")
                                 }

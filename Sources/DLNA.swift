@@ -129,6 +129,10 @@ struct DLNAPlaybackSample {
         return position >= lowerBound && position <= requestedTime + elapsedSeconds + 2
     }
 
+    func confirmsNativeHandoff(to next: URL) -> Bool {
+        belongs(to: next) && (state == "PAUSED_PLAYBACK" || (state == "PLAYING" && (position ?? 0) > 0))
+    }
+
     func confirmsStoppedHandoff(to next: URL?, nearEnd: Bool) -> Bool {
         guard state == "STOPPED", nearEnd, let next else { return false }
         return belongs(to: next)

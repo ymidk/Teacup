@@ -23,6 +23,7 @@ class Renderer:
         self.uri = "http://127.0.0.1/previous-track"
         self.started = None
         self.next_uri = None
+        self.provisional_play = False
         self.played_old = False
 
     def command(self, mode, action, fields):
@@ -33,6 +34,7 @@ class Renderer:
                     return 3.1, {}
                 self.uri = fields["CurrentURI"]
                 self.started = None
+                self.provisional_play = False
             elif action == "SetNextAVTransportURI":
                 self.next_uri = fields["NextURI"]
             elif action == "Play":
@@ -49,7 +51,7 @@ class Renderer:
                 self.stops += 1
                 self.started = None
             elif action == "GetTransportInfo":
-                return 0, {"CurrentTransportState": "PLAYING" if self.started is not None else "STOPPED"}
+                return 0, {"CurrentTransportState": "PLAYING" if self.started is not None or self.provisional_play else "STOPPED"}
             elif action == "GetPositionInfo":
                 elapsed = int(time.monotonic() - self.started) if self.started is not None else 0
                 return 0, {"TrackURI": self.uri, "RelTime": f"00:00:{elapsed:02d}", "TrackDuration": "00:00:30"}
@@ -60,6 +62,11 @@ class Renderer:
             self.uri = self.next_uri
             self.next_uri = None
             self.started = time.monotonic() if playing else None
+            self.provisional_play = not playing
+
+    def stall(self):
+        with self.lock:
+            self.provisional_play = False
 
     def counts(self):
         with self.lock:
@@ -107,6 +114,9 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply(json.dumps(self.renderers[mode].counts()), "application/json")
         elif endpoint == "advance" and mode in {"handoff", "stopped-handoff"}:
             self.renderers[mode].advance(playing=mode == "handoff")
+            self.reply("{}", "application/json")
+        elif endpoint == "stall" and mode == "stopped-handoff":
+            self.renderers[mode].stall()
             self.reply("{}", "application/json")
         elif endpoint == "description":
             self.reply(
