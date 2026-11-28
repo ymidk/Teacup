@@ -2512,12 +2512,18 @@ private struct PlayingIndicator: View {
 private struct SubtleRow: ViewModifier {
     var fill: Color = .clear
     var pressed = false
+    var showsKeyboardFocus = false
     var hoverColor = Color.white
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var focused
     @State private var hovered = false
 
-    private var highlight: Double { isEnabled ? (pressed ? 0.56 : hovered ? 0.34 : 0) : 0 }
+    private var highlight: Double {
+        guard isEnabled else { return 0 }
+        if pressed { return 0.56 }
+        return hovered || showsKeyboardFocus && focused ? 0.34 : 0
+    }
 
     func body(content: Content) -> some View {
         content
@@ -2535,18 +2541,17 @@ private struct SubtleRow: ViewModifier {
     }
 }
 
-private struct SubtleButton: ButtonStyle {
+struct SubtleButton: ButtonStyle {
     var row = false
     var prominent = false
     var framed = false
-    var highlight = true
     var hoverColor = selection
     @Environment(\.isEnabled) private var isEnabled
 
     @ViewBuilder func makeBody(configuration: Configuration) -> some View {
         if row {
             configuration.label
-                .modifier(SubtleRow(pressed: configuration.isPressed, hoverColor: .white))
+                .modifier(SubtleRow(pressed: configuration.isPressed, showsKeyboardFocus: true, hoverColor: .white))
                 .opacity(isEnabled ? 1 : 0.36)
         } else {
             configuration.label
@@ -2554,7 +2559,7 @@ private struct SubtleButton: ButtonStyle {
                 .padding(.vertical, prominent || framed ? 5 : 0)
                 .fontWeight(prominent ? .semibold : nil)
                 .contentShape(Rectangle())
-                .modifier(ButtonFeedback(pressed: configuration.isPressed, highlighted: highlight,
+                .modifier(ButtonFeedback(pressed: configuration.isPressed,
                                          hoverColor: prominent ? .white : hoverColor,
                                          container: framed ? surface : nil))
         }
@@ -2581,51 +2586,73 @@ private struct PrefetchAlbumOnHover: ViewModifier {
 
 private struct TextLinkButton: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        LinkFeedback(label: configuration.label, pressed: configuration.isPressed)
-    }
-
-    private struct LinkFeedback<Label: View>: View {
-        let label: Label
-        let pressed: Bool
-        @State private var hovered = false
-        @Environment(\.isEnabled) private var enabled
-        @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-        var body: some View {
-            label
-                .underline(enabled && hovered)
-                .opacity(enabled ? (pressed ? 0.67 : hovered ? 0.88 : 1) : 0.38)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: hovered)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: pressed)
-                .onHover { hovered = $0 }
-        }
+        configuration.label
+            .modifier(ButtonFeedback(pressed: configuration.isPressed, underlined: true))
     }
 }
 
 private struct ButtonFeedback: ViewModifier {
     var pressed = false
-    var highlighted = true
+    var underlined = false
     var hoverColor = selection
     var container: Color? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var focused
     @State private var hovered = false
 
     func body(content: Content) -> some View {
-        let active = isEnabled && hovered && highlighted
+        let active = isEnabled && (hovered || focused)
         content
-            .opacity(isEnabled ? (pressed ? 0.73 : active ? 0.88 : 1) : 0.38)
-            .colorMultiply(active ? hoverColor : .white)
+            .underline(underlined && active)
+            .opacity(isEnabled ? (pressed ? 0.62 : active ? 0.80 : 1) : 0.38)
+            .shadow(color: !underlined && active ? hoverColor.opacity(0.55) : .clear, radius: 3)
             .background {
                 if let container {
                     RoundedRectangle(cornerRadius: 8)
                         .fill(pressed ? textColor.opacity(0.24) : active ? textColor.opacity(0.14) : container)
                 }
             }
-            .scaleEffect(pressed && !reduceMotion && isEnabled ? 0.98 : 1)
+            .scaleEffect(pressed && !reduceMotion && isEnabled ? 0.96 : 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: active)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: pressed)
             .onHover { hovered = $0 }
+    }
+}
+
+private struct QueueHint: ViewModifier {
+    let label: String
+    @State private var hovered = false
+    @State private var visible = false
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .bottom) {
+                if visible {
+                    Text(label)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(textColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(surface, in: RoundedRectangle(cornerRadius: 5))
+                        .shadow(color: .black.opacity(0.25), radius: 4, y: 2)
+                        .fixedSize()
+                        .alignmentGuide(.bottom) { _ in -4 }
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .onHover { value in
+                hovered = value
+                if !value { visible = false }
+            }
+            .task(id: hovered) {
+                guard hovered else { return }
+                do {
+                    try await Task.sleep(for: .milliseconds(220))
+                    if hovered && !Task.isCancelled { visible = true }
+                } catch {}
+            }
     }
 }
 
@@ -2846,6 +2873,7 @@ private struct MacOutput: Equatable {
             airPlayActive = $0
         }
         .task(id: library.revision) { await library.loadHomeReleases() }
+        .buttonStyle(SubtleButton())
     }
 
     private var sidebar: some View {
@@ -3007,7 +3035,8 @@ private struct MacOutput: Equatable {
             .buttonStyle(SubtleButton(hoverColor: .white))
             .frostedSurface(in: Capsule())
             .keyboardShortcut("k")
-            .help("Show Queue")
+            .accessibilityLabel("Show Queue")
+            .modifier(QueueHint(label: "Show Queue"))
             .opacity(library.showQueue ? 0 : 1)
             .allowsHitTesting(!library.showQueue)
             .accessibilityHidden(library.showQueue)
@@ -3058,12 +3087,13 @@ private struct MacOutput: Equatable {
                         Image(systemName: "text.badge.plus").frame(width: 34, height: 32)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(SubtleButton(highlight: false))
+                    .buttonStyle(SubtleButton())
                     .accessibilityLabel("Save Queue as Playlist")
-                    .help("Save Queue as Playlist")
+                    .modifier(QueueHint(label: "Save Queue as Playlist"))
                 }
                 if !expanded && library.showQueue { closeQueueButton(close) }
             }
+            .zIndex(1)
             ScrollViewReader { scroll in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 13) {
@@ -3155,9 +3185,9 @@ private struct MacOutput: Equatable {
         Button(action: action) {
             Image(systemName: "xmark").frame(width: 34, height: 32).contentShape(Rectangle())
         }
-        .buttonStyle(SubtleButton(highlight: false))
+        .buttonStyle(SubtleButton())
         .accessibilityLabel("Close Queue")
-        .help("Close Queue")
+        .modifier(QueueHint(label: "Close Queue"))
     }
 
     private func queueTrackRow(_ track: Track, focus: QueueFocus, current: Bool = false, played: Bool = false,
@@ -3181,7 +3211,7 @@ private struct MacOutput: Equatable {
                     }
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SubtleButton())
             .accessibilityHidden(true)
             .disabled(!library.canStartPlayback)
             VStack(alignment: .leading, spacing: 4) {
@@ -3194,7 +3224,7 @@ private struct MacOutput: Equatable {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(SubtleButton(highlight: false))
+                .buttonStyle(TextLinkButton())
                 .accessibilityLabel("\(action) \(track.title)")
                 .accessibilityAddTraits(current ? .isSelected : [])
                 .disabled(!library.canStartPlayback)
@@ -3234,7 +3264,9 @@ private struct MacOutput: Equatable {
                 HStack {
                     Text(airPlayActive ? "AirPlay (selected)" : "AirPlay")
                     Spacer()
-                    AirPlayPicker(player: library.macAudioPlayer).frame(width: 26, height: 24)
+                    AirPlayPicker(player: library.macAudioPlayer)
+                        .frame(width: 26, height: 24)
+                        .modifier(ButtonFeedback())
                 }
             }
             Divider()
@@ -3275,7 +3307,7 @@ private struct MacOutput: Equatable {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SubtleButton())
         .disabled(!library.canSelectOutput)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -3622,7 +3654,7 @@ struct JumpRailLayout {
                                     .frame(width: 40, height: layout.heights[index])
                                     .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(SubtleButton())
                             .disabled(!available)
                             .accessibilityLabel(letter == "#" ? "Jump to numbers and symbols" : "Jump to \(letter)")
                         }
@@ -3800,7 +3832,7 @@ struct JumpRailLayout {
                                     RecordArt(id: album.coverArt, server: library.server, zoomsOnHover: true)
                                         .frame(width: 42, height: 42)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(SubtleButton())
                                 .accessibilityLabel("Open album \(album.name)")
                                 VStack(alignment: .leading, spacing: 3) {
                                     Button { library.navigate(.album(album)) } label: {
@@ -3817,7 +3849,7 @@ struct JumpRailLayout {
                                         .frame(width: 18, height: 28)
                                         .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(SubtleButton())
                                 .accessibilityHidden(true)
                             }
                             .padding(7)
@@ -4129,6 +4161,7 @@ struct JumpRailLayout {
                     Picker("Mac Track Transitions", selection: $library.macTransition) {
                         ForEach(Library.MacTransition.allCases) { mode in Text(mode.rawValue).tag(mode) }
                     }
+                    .modifier(ButtonFeedback())
                     if library.macTransition == .crossfade {
                         Slider(value: $library.crossfadeSeconds, in: 1...10, step: 1) {
                             Text("Overlap: \(Int(library.crossfadeSeconds)) seconds")
@@ -4425,7 +4458,7 @@ struct JumpRailLayout {
                     albumCreditLinks(album).font(.caption)
                 } else if let release = item.catalog {
                     Link(destination: release.url) { releaseTile(item) }
-                        .buttonStyle(SubtleButton(highlight: false))
+                        .buttonStyle(SubtleButton())
                         .help("View \(item.title) on MusicBrainz")
                     HStack(spacing: 5) {
                         ForEach(release.credits ?? [], id: \.artist.id) { credit in
@@ -4629,7 +4662,7 @@ struct JumpRailLayout {
                     RecordArt(id: cover, server: library.server, pixels: 640, zoomsOnHover: true)
                         .frame(width: 164, height: 164)
                 }
-                .buttonStyle(SubtleButton(highlight: false))
+                .buttonStyle(SubtleButton())
                 .accessibilityLabel("Open \(title)")
             } else {
                 RecordArt(id: cover, server: library.server, pixels: 640)
@@ -4774,7 +4807,7 @@ struct JumpRailLayout {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TextLinkButton())
                         .help("Play \(track.title)")
                         .disabled(!library.canStartPlayback)
                         if showsArtwork, let name = track.album {
@@ -4885,6 +4918,7 @@ struct JumpRailLayout {
                                 }
                             }
                         }
+                        .modifier(ButtonFeedback())
                     }
                     .disabled(library.restoring || library.outputBusy)
                 }
@@ -5181,6 +5215,7 @@ private struct AirPlayPicker: NSViewRepresentable {
                     Text(selected?.rawValue ?? "Custom")
                 }
                 .menuStyle(.borderlessButton)
+                .modifier(ButtonFeedback())
                 .fixedSize()
                 .accessibilityLabel("Equalizer Preset")
                 .accessibilityValue(selected?.rawValue ?? "Custom")
@@ -5415,7 +5450,7 @@ private struct AirPlayPicker: NSViewRepresentable {
                 .frame(width: 34, height: 32)
                 .foregroundStyle(canAutoplay ? textColor : mutedText)
                 .accessibilityLabel(canAutoplay ? "Autoplay On" : "Autoplay on when repeat is off")
-                .help(canAutoplay ? "Autoplay plays related songs when the queue ends" : "Repeat takes priority over autoplay")
+                .modifier(QueueHint(label: canAutoplay ? "Autoplay on" : "Autoplay paused by repeat"))
         }
     }
 
@@ -5431,7 +5466,7 @@ private struct AirPlayPicker: NSViewRepresentable {
         .buttonStyle(SubtleButton(hoverColor: .white))
         .accessibilityLabel(label)
         .accessibilityAddTraits(active ? .isSelected : [])
-        .help(label)
+        .modifier(QueueHint(label: label))
     }
 }
 
@@ -5733,6 +5768,7 @@ private struct AirPlayPicker: NSViewRepresentable {
                 Text("No matching lyrics found.").foregroundStyle(mutedText)
             }
             Link("Lyrics from LRCLIB", destination: URL(string: "https://lrclib.net")!)
+                .buttonStyle(TextLinkButton())
                 .font(.caption2).foregroundStyle(mutedText)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -5751,7 +5787,7 @@ private struct AirPlayPicker: NSViewRepresentable {
             .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: opacity)
         if synced, let start = line.start {
             Button { library.seek(start / 1000) } label: { label }
-                .buttonStyle(.plain)
+                .buttonStyle(TextLinkButton())
                 .accessibilityAddTraits(distance == 0 ? .isSelected : [])
         } else {
             label
@@ -5874,6 +5910,7 @@ private enum ServerConnectionMode {
                                 }
                                 .menuStyle(.borderlessButton)
                                 .menuIndicator(.hidden)
+                                .modifier(ButtonFeedback())
                                 .accessibilityLabel("Protocol")
                                 .accessibilityValue(scheme.rawValue + "://")
                                 .fixedSize()

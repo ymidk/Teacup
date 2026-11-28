@@ -193,6 +193,7 @@ extension Server {
                               name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
+        .buttonStyle(SubtleButton(framed: true))
         .padding(22)
         .frame(width: 550, height: 530)
         .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.json]) { result in
