@@ -25,6 +25,8 @@ class Renderer:
         self.started = None
         self.next_uri = None
         self.provisional_play = False
+        self.report_false_start = False
+        self.paused = False
         self.played_old = False
 
     def command(self, mode, action, fields):
@@ -36,6 +38,7 @@ class Renderer:
                 self.uri = fields["CurrentURI"]
                 self.started = None
                 self.provisional_play = False
+                self.paused = False
             elif action == "SetNextAVTransportURI":
                 self.next_uri = fields["NextURI"]
             elif action == "Play":
@@ -45,6 +48,9 @@ class Renderer:
                 if mode in CANCELLATION_CASES and self.plays == 1:
                     return 2.0, {}
                 self.played_old |= self.uri.endswith("/previous-track")
+                if mode == "false-start-paused":
+                    self.report_false_start = True
+                    return 0, {}
                 self.started = time.monotonic()
                 if mode == "lost-reply" and self.plays == 1:
                     return 3.1, {}
@@ -52,6 +58,12 @@ class Renderer:
                 self.stops += 1
                 self.started = None
             elif action == "GetTransportInfo":
+                if self.report_false_start:
+                    self.report_false_start = False
+                    self.paused = True
+                    return 0, {"CurrentTransportState": "PLAYING"}
+                if self.paused:
+                    return 0, {"CurrentTransportState": "PAUSED_PLAYBACK"}
                 return 0, {"CurrentTransportState": "PLAYING" if self.started is not None or self.provisional_play else "STOPPED"}
             elif action == "GetPositionInfo":
                 elapsed = int(time.monotonic() - self.started) if self.started is not None else 0
@@ -75,7 +87,7 @@ class Renderer:
 
 
 class Fixture(BaseHTTPRequestHandler):
-    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", *CANCELLATION_CASES)}
+    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", *CANCELLATION_CASES)}
 
     def log_message(self, *_):
         pass

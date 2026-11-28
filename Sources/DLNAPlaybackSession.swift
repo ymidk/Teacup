@@ -92,17 +92,20 @@ import OSLog
                     }
                 }
                 let audio: DLNARelay
-                if let prefetched = await prepared?.task?.value {
-                    audio = prefetched
+                if let prepared, let prefetched = await prepared.task?.value {
+                    if prepared.stream != nil {
+                        // Keep the buffered file, but make an explicit Play open its own connection.
+                        defer { prefetched.stop() }
+                        audio = try prefetched.freshListener()
+                    } else {
+                        audio = prefetched
+                    }
                 } else {
                     audio = try await DLNARelay.prepare(resource: resource, peer: device.address)
                 }
                 try Task.checkCancellation()
-                audio.setAwaitingHandoff(false)
                 relay = audio
-                let stream: URL
-                if let prefetchedURL = prepared?.stream { stream = prefetchedURL }
-                else { stream = try await audio.start() }
+                let stream = try await audio.start()
 
                 let result: Started
                 if let wakeStarted, wakeStarted.duration(to: .now) < .seconds(25) {

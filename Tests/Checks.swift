@@ -23,6 +23,7 @@ func require(_ condition: Bool, _ message: String) throws {
             try await replacementCheck(origin)
             try await handoffCheck(origin, playing: true)
             try await handoffCheck(origin, playing: false)
+            try await falseStartCheck(origin)
             try await waveformCheck(origin)
             print("All SoundShelf checks passed.")
         } catch {
@@ -291,13 +292,40 @@ func require(_ condition: Bool, _ message: String) throws {
             let recovered = try await withCheckedThrowingContinuation { continuation in
                 session.start(second, resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
             }
-            try require(recovered.sample.state == "PLAYING" && recovered.sample.belongs(to: stream),
-                        "Restart the queued song using its prepared stream.")
+            try require(recovered.sample.state == "PLAYING" && recovered.sample.belongs(to: recovered.stream)
+                        && recovered.stream != stream,
+                        "Explicitly starting queued audio must use a fresh URL, independent of the prefetched connection.")
         }
         let count = try await counts(origin, route: route)
         try require(count.plays == (playing ? 1 : 2) && count.stops == 0,
                     "The receiver should receive an extra Play only when the native handoff stalls.")
         print(playing ? "Native receiver handoff passed." : "Stopped next-track handoff passed.")
+    }
+
+    static func falseStartCheck(_ origin: URL) async throws {
+        let device = try await renderer(origin, route: "false-start-paused")
+        let source = URL(fileURLWithPath: CommandLine.arguments[2])
+        let resource = DLNAResource(source: source, contentType: "audio/flac", suffix: "flac")
+        let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1")
+        defer { relay.stop() }
+        let stream = try await relay.start()
+        _ = try await URLSession.shared.data(from: stream)
+        try require(relay.audioTransferStarted, "The fixture must simulate a receiver that has already read audio.")
+        let zeroDuration = DLNAPlaybackSample(state: "PLAYING", trackURI: stream.absoluteString, position: 0, duration: 0)
+        try require(!zeroDuration.confirmsStart(of: stream, at: 0, elapsed: .seconds(1)),
+                    "A receiver reporting zero duration must still show progress.")
+        do {
+            _ = try await device.startPlayback(stream, mime: resource.mime, title: "Skipped Track",
+                                               artist: nil, resumeAt: 0, relay: relay)
+            throw CheckFailure("PLAYING at 0:00 before a pause must not count as a successful start.")
+        } catch let failure as DLNAStartTimeout {
+            try require(failure.sample?.state == "PAUSED_PLAYBACK" && failure.errorDescription != nil,
+                        "A receiver that immediately pauses before advancing must surface a start error.")
+        }
+        let count = try await counts(origin, route: "false-start-paused")
+        try require(count.plays == 1 && count.stops == 0,
+                    "An explicit pause must not be overridden by another Play.")
+        print("False receiver start reports an error.")
     }
 
     static func waveformCheck(_ origin: URL) async throws {

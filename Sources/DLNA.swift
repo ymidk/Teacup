@@ -121,10 +121,11 @@ struct DLNAPlaybackSample {
         return belongs(to: stream) ? .play : .loadAndPlay
     }
 
-    func confirmsStart(of stream: URL, at requestedTime: Double, elapsed: Duration, audioSent: Bool = false) -> Bool {
+    func confirmsStart(of stream: URL, at requestedTime: Double, elapsed: Duration) -> Bool {
         guard state == "PLAYING", belongs(to: stream), let position else { return false }
         let elapsedSeconds = Double(elapsed.components.seconds)
-        let needsPositionAdvance = (requestedTime > 0 || !audioSent) && (duration ?? 3) > requestedTime + 2
+        let knownDuration = duration.flatMap { $0 > 0 ? $0 : nil }
+        let needsPositionAdvance = (knownDuration ?? 3) > requestedTime + 2
         let lowerBound = floor(requestedTime) + (needsPositionAdvance ? 1 : 0)
         return position >= lowerBound && position <= requestedTime + elapsedSeconds + 2
     }
@@ -401,8 +402,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             try Task.checkCancellation()
             if let sample {
                 lastSample = sample
-                if sample.confirmsStart(of: stream, at: requestedTime, elapsed: start.duration(to: .now),
-                                        audioSent: relay?.audioTransferStarted == true) {
+                if sample.confirmsStart(of: stream, at: requestedTime, elapsed: start.duration(to: .now)) {
                     if let relay {
                         playbackLog.notice("Stream \(relay.traceID, privacy: .public) confirmed PLAYING at \(sample.position ?? 0, privacy: .public)s.")
                     }
