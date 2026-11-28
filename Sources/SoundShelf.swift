@@ -2106,7 +2106,7 @@ enum SavedServer {
         dlna.interruptedPosition = nil
         recordedCurrentTrack = false
         waitingForAutoplay = false
-        recordListening()
+        if playing || position > 0 { recordListening() }
         prepareAutoplay()
         prepareNextCast()
         return true
@@ -2130,6 +2130,7 @@ enum SavedServer {
                     notice = "\(device.name) is playing, but couldn’t resume at \(clock(resumeAt))."
                 }
                 playing = true
+                dlna.relay?.noteReceiverProgress()
                 recordListening()
                 beginPolling(device, stream: confirmed.stream)
                 prepareNextCast()
@@ -2164,6 +2165,12 @@ enum SavedServer {
                     missed = 0
                     if notice == controlWarning { notice = nil }
                     if let armedCast = dlna.armed, let nextStream = armedCast.stream, sample.belongs(to: nextStream) {
+                        let pausedAtStart = playing && sample.pausedBeforeProgress
+                        if pausedAtStart {
+                            let began = unconfirmedHandoffSince ?? .now
+                            unconfirmedHandoffSince = began
+                            if began.duration(to: .now) < .seconds(2) { continue }
+                        }
                         if sample.confirmsNativeHandoff(to: nextStream) {
                             guard adoptReceiverTrack(armedCast, sample: sample) else {
                                 finishTrack()
@@ -2174,6 +2181,11 @@ enum SavedServer {
                             lastPositionSample = .now
                             recordedAdvance = false
                             unconfirmedHandoffSince = nil
+                            if pausedAtStart {
+                                dlna.interruptedPosition = 0
+                                notice = "(receiverName) paused before starting this track. Press Play to retry."
+                                playbackLog.notice("Receiver paused before the queued track advanced.")
+                            }
                         } else if sample.state == "PLAYING" {
                             let began = unconfirmedHandoffSince ?? .now
                             unconfirmedHandoffSince = began
@@ -2215,9 +2227,12 @@ enum SavedServer {
                     } else if sample.belongs(to: stream) {
                         stoppedSamples = 0
                         if let seconds = sample.position {
-                            if !recordedAdvance, sample.state == "PLAYING", seconds > position, let relay = dlna.relay {
-                                playbackLog.notice("Stream \(relay.traceID, privacy: .public) playback advanced to \(seconds, privacy: .public)s.")
-                                recordedAdvance = true
+                            if sample.state == "PLAYING", seconds > position, let relay = dlna.relay {
+                                relay.noteReceiverProgress()
+                                if !recordedAdvance {
+                                    playbackLog.notice("Stream \(relay.traceID, privacy: .public) playback advanced to \(seconds, privacy: .public)s.")
+                                    recordedAdvance = true
+                                }
                             }
                             position = seconds
                             lastPositionSample = .now

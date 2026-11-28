@@ -130,6 +130,10 @@ struct DLNAPlaybackSample {
         return position >= lowerBound && position <= requestedTime + elapsedSeconds + 2
     }
 
+    var pausedBeforeProgress: Bool {
+        state == "PAUSED_PLAYBACK" && (position ?? 0) == 0
+    }
+
     func confirmsNativeHandoff(to next: URL) -> Bool {
         belongs(to: next) && (state == "PAUSED_PLAYBACK" || (state == "PLAYING" && (position ?? 0) > 0))
     }
@@ -1009,11 +1013,13 @@ final class DLNARelay: @unchecked Sendable {
     private let work = DispatchQueue(label: "local.soundshelf.dlna-relay")
     private static let headerTimeout = DispatchTimeInterval.seconds(5)
     private static let writeTimeout = DispatchTimeInterval.seconds(10)
+    private static let receiverProgressWindow = Duration.seconds(10)
     private let lock = NSLock()
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var stopped = false
     private var requestedAudio = false
     private var awaitingHandoff = false
+    private var lastReceiverProgress: ContinuousClock.Instant?
     private var loggedPrefetchWait = false
     private var sentAudio = false
     var audioTransferStarted: Bool { lock.withLock { sentAudio } }
@@ -1038,7 +1044,14 @@ final class DLNARelay: @unchecked Sendable {
     }
 
     func setAwaitingHandoff(_ waiting: Bool) {
-        lock.withLock { awaitingHandoff = waiting }
+        lock.withLock {
+            awaitingHandoff = waiting
+            lastReceiverProgress = waiting ? nil : .now
+        }
+    }
+
+    func noteReceiverProgress() {
+        lock.withLock { lastReceiverProgress = .now }
     }
 
     func freshListener() throws -> DLNARelay {
@@ -1188,7 +1201,10 @@ final class DLNARelay: @unchecked Sendable {
             let (waiting, shouldLog) = lock.withLock {
                 let shouldLog = writing && awaitingHandoff && !loggedPrefetchWait
                 if shouldLog { loggedPrefetchWait = true }
-                return (awaitingHandoff, shouldLog)
+                let recentlyAdvancing = lastReceiverProgress.map {
+                    $0.duration(to: .now) < Self.receiverProgressWindow
+                } ?? false
+                return (awaitingHandoff || recentlyAdvancing, shouldLog)
             }
             if shouldLog {
                 playbackLog.notice("Stream \(self.traceID, privacy: .public) queued receiver paused reading before handoff; retaining the audio connection.")

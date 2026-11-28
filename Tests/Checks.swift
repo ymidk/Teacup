@@ -160,6 +160,9 @@ func require(_ condition: Bool, _ message: String) throws {
         // A renderer may open the next stream early and leave its receive window full.
         try await Task.sleep(for: .seconds(11))
         relay.setAwaitingHandoff(false)
+        try await Task.sleep(for: .seconds(7))
+        relay.noteReceiverProgress()
+        try await Task.sleep(for: .seconds(4))
         var response = Data()
         var buffer = [UInt8](repeating: 0, count: 65_536)
         let deadline = ContinuousClock.now.advanced(by: .seconds(15))
@@ -175,7 +178,7 @@ func require(_ condition: Bool, _ message: String) throws {
             throw CheckFailure("Queued audio did not return an HTTP response.")
         }
         try require(response.suffix(from: headers.upperBound) == original,
-                    "A paused prefetch must still deliver the complete, unmodified FLAC after the handoff.")
+                    "Buffered FLAC must survive pausing reads during prefetch and while receiver playback advances.")
         print("Queued receiver backpressure and FLAC integrity passed.")
     }
 
@@ -319,7 +322,7 @@ func require(_ condition: Bool, _ message: String) throws {
                                                artist: nil, resumeAt: 0, relay: relay)
             throw CheckFailure("PLAYING at 0:00 before a pause must not count as a successful start.")
         } catch let failure as DLNAStartTimeout {
-            try require(failure.sample?.state == "PAUSED_PLAYBACK" && failure.errorDescription != nil,
+            try require(failure.sample?.pausedBeforeProgress == true && failure.errorDescription != nil,
                         "A receiver that immediately pauses before advancing must surface a start error.")
         }
         let count = try await counts(origin, route: "false-start-paused")
