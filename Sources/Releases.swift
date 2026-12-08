@@ -13,9 +13,13 @@ struct ReleaseDate: Decodable, Comparable, Hashable, Sendable {
 
     init(_ isoDate: String) {
         let parts = isoDate.split(separator: "-", omittingEmptySubsequences: false)
-        self.init(year: parts.first.flatMap { Int($0) },
-                  month: parts.dropFirst().first.flatMap { Int($0) },
-                  day: parts.dropFirst(2).first.flatMap { Int($0) })
+        let values = parts.compactMap { Int($0) }
+        guard (1...3).contains(parts.count), values.count == parts.count else {
+            self.init(year: nil)
+            return
+        }
+        self.init(year: values[0], month: values.count > 1 ? values[1] : nil,
+                  day: values.count > 2 ? values[2] : nil)
     }
 
     private static var calendar: Calendar { Calendar(identifier: .gregorian) }

@@ -10,7 +10,7 @@ import OSLog
     }
 
     @MainActor final class Upcoming {
-        let track: Track
+        let entry: PlaybackQueue.Entry
         let device: DLNARenderer
         let resource: DLNAResource
         fileprivate var task: Task<DLNARelay?, Never>?
@@ -18,8 +18,8 @@ import OSLog
         fileprivate(set) var stream: URL?
         fileprivate var attempted = false
 
-        init(track: Track, device: DLNARenderer, resource: DLNAResource) {
-            self.track = track
+        init(entry: PlaybackQueue.Entry, device: DLNARenderer, resource: DLNAResource) {
+            self.entry = entry
             self.device = device
             self.resource = resource
             task = Task { [weak self] in
@@ -69,10 +69,10 @@ import OSLog
         await cleanup?.value
     }
 
-    func start(_ track: Track, resource: DLNAResource, on device: DLNARenderer, at resumeAt: Double,
+    func start(_ entry: PlaybackQueue.Entry, resource: DLNAResource, on device: DLNARenderer, at resumeAt: Double,
                completion: @escaping (Result<Started, Error>) -> Void) {
         cancelStart()
-        let prepared = takeUpcoming(for: track, on: device)
+        let prepared = takeUpcoming(for: entry, on: device)
         stopTransport()
         let previous = cleanup
         startTask = Task {
@@ -109,14 +109,14 @@ import OSLog
 
                 let result: Started
                 if let wakeStarted, wakeStarted.duration(to: .now) < .seconds(25) {
-                    let started = try await device.startAfterDenonWake(stream, mime: resource.mime, title: track.title,
-                        artist: track.artist, relay: audio, wokeAt: wakeStarted) { submitted = true }
+                    let started = try await device.startAfterDenonWake(stream, mime: resource.mime, title: entry.track.title,
+                        artist: entry.track.artist, relay: audio, wokeAt: wakeStarted) { submitted = true }
                     let (sample, resumed) = try await device.resumePlayback(stream, from: started, at: resumeAt)
                     result = Started(sample: sample, resumed: resumed, stream: stream)
                 } else {
                     submitted = true
-                    let confirmed = try await device.startPlayback(stream, mime: resource.mime, title: track.title,
-                        artist: track.artist, resumeAt: resumeAt, relay: audio)
+                    let confirmed = try await device.startPlayback(stream, mime: resource.mime, title: entry.track.title,
+                        artist: entry.track.artist, resumeAt: resumeAt, relay: audio)
                     try Task.checkCancellation()
                     if confirmed.relay !== audio {
                         audio.stop()
@@ -169,14 +169,14 @@ import OSLog
         upcoming = nil
     }
 
-    func prepareUpcoming(_ track: Track, resource: DLNAResource, device: DLNARenderer) {
-        if upcoming?.track.id == track.id && upcoming?.device == device { return }
+    func prepareUpcoming(_ entry: PlaybackQueue.Entry, resource: DLNAResource, device: DLNARenderer) {
+        if upcoming?.entry.id == entry.id && upcoming?.device == device { return }
         clearUpcoming()
-        upcoming = Upcoming(track: track, device: device, resource: resource)
+        upcoming = Upcoming(entry: entry, device: device, resource: resource)
     }
 
-    private func takeUpcoming(for track: Track, on device: DLNARenderer) -> Upcoming? {
-        guard let item = upcoming, item.track.id == track.id, item.device == device,
+    private func takeUpcoming(for entry: PlaybackQueue.Entry, on device: DLNARenderer) -> Upcoming? {
+        guard let item = upcoming, item.entry.id == entry.id, item.device == device,
               item.relay != nil, !item.attempted || item.stream != nil else {
             clearUpcoming()
             return nil
@@ -200,7 +200,7 @@ import OSLog
                 next.stream = stream
                 try Task.checkCancellation()
                 guard upcoming === next else { return }
-                try await device.setNext(stream, mime: next.resource.mime, title: next.track.title, artist: next.track.artist)
+                try await device.setNext(stream, mime: next.resource.mime, title: next.entry.track.title, artist: next.entry.track.artist)
                 try Task.checkCancellation()
                 armed?.relay?.stop()
                 armed = next

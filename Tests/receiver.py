@@ -20,7 +20,7 @@ CANCELLATION_CASES = {"replace", "pause", "switch-output"}
 class Renderer:
     def __init__(self):
         self.lock = threading.Lock()
-        self.loads = self.plays = self.stops = 0
+        self.loads = self.plays = self.stops = self.next_loads = 0
         self.uri = "http://127.0.0.1/previous-track"
         self.started = None
         self.next_uri = None
@@ -41,19 +41,27 @@ class Renderer:
                 self.paused = False
             elif action == "SetNextAVTransportURI":
                 self.next_uri = fields["NextURI"]
+                self.next_loads += 1
+                if mode in {"slow-queue-update", "slow-catalog-update", "rapid-skip-preload"}:
+                    return 1.5, {}
             elif action == "Play":
                 self.plays += 1
                 if mode == "missing-play" and self.plays == 1:
                     return 3.1, {}
-                if mode in CANCELLATION_CASES and self.plays == 1:
+                if (mode in CANCELLATION_CASES and self.plays == 1) or (mode == "rapid-skip" and self.plays == 2):
                     return 2.0, {}
                 self.played_old |= self.uri.endswith("/previous-track")
                 if mode == "false-start-paused":
                     self.report_false_start = True
                     return 0, {}
+                self.paused = False
                 self.started = time.monotonic()
                 if mode == "lost-reply" and self.plays == 1:
                     return 3.1, {}
+            elif action == "Pause":
+                self.paused = True
+                if mode == "slow-queue-update":
+                    return 0.35, {}
             elif action == "Stop":
                 self.stops += 1
                 self.started = None
@@ -62,11 +70,21 @@ class Renderer:
                     self.report_false_start = False
                     self.paused = True
                     return 0, {"CurrentTransportState": "PLAYING"}
+                if mode == "end-clock-reset" and self.loads == 1 and self.started is not None:
+                    if time.monotonic() - self.started >= 6:
+                        return 0, {"CurrentTransportState": "STOPPED"}
                 if self.paused:
                     return 0, {"CurrentTransportState": "PAUSED_PLAYBACK"}
                 return 0, {"CurrentTransportState": "PLAYING" if self.started is not None or self.provisional_play else "STOPPED"}
             elif action == "GetPositionInfo":
                 elapsed = int(time.monotonic() - self.started) if self.started is not None else 0
+                if mode == "slow-position":
+                    elapsed = max(0, elapsed - 4)
+                if mode == "end-clock-reset" and self.loads == 1:
+                    if 2 <= elapsed < 4:
+                        elapsed = 28
+                    elif elapsed >= 4:
+                        elapsed = 0
                 return 0, {"TrackURI": self.uri, "RelTime": f"00:00:{elapsed:02d}", "TrackDuration": "00:00:30"}
             return 0, {}
 
@@ -83,11 +101,11 @@ class Renderer:
 
     def counts(self):
         with self.lock:
-            return {"loads": self.loads, "plays": self.plays, "stops": self.stops, "playedOld": self.played_old}
+            return {"loads": self.loads, "plays": self.plays, "stops": self.stops, "playedOld": self.played_old, "nextLoads": self.next_loads}
 
 
 class Fixture(BaseHTTPRequestHandler):
-    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", *CANCELLATION_CASES)}
+    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", *CANCELLATION_CASES)}
 
     def log_message(self, *_):
         pass
@@ -103,8 +121,29 @@ class Fixture(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    waveform_requests = 0
+
     def do_GET(self):
         parts = self.path.strip("/").split("/")
+        if self.path == "/waveform-request-count":
+            self.reply(json.dumps(type(self).waveform_requests), "application/json")
+            return
+        if self.path == "/waveform-prefix":
+            type(self).waveform_requests += 1
+            audio = Path(".build/tests/backpressure-audio.flac")
+            limit = {"bytes=0-1048575": 1024 * 1024, "bytes=0-524287": 512 * 1024}.get(self.headers.get("Range"))
+            if limit is not None:
+                with audio.open("rb") as stream:
+                    prefix = stream.read(limit)
+                self.send_response(206)
+                self.send_header("Content-Type", "audio/flac")
+                self.send_header("Content-Range", f"bytes 0-{len(prefix) - 1}/{audio.stat().st_size}")
+                self.send_header("Content-Length", str(len(prefix)))
+                self.end_headers()
+                self.wfile.write(prefix)
+            else:
+                self.reply(audio.read_bytes(), "audio/flac")
+            return
         if self.path == "/buffered-flac":
             self.reply(Path(".build/tests/backpressure-audio.flac").read_bytes(), "audio/flac")
             return
@@ -115,7 +154,11 @@ class Fixture(BaseHTTPRequestHandler):
             response = {"status": "ok", "version": "1.16.1", "type": "fixture"}
             endpoint = self.path.split("?", 1)[0]
             repeat = {"id": "heard-sibling", "title": "Another Song", "albumId": "heard-album"}
-            if endpoint == "/rest/getSonicSimilarTracks.view":
+            if endpoint == "/rest/getArtists.view":
+                response["artists"] = {"index": [{"artist": [
+                    {"id": str(number), "name": f"Artist {number:02}"} for number in range(1, 43)
+                ]}]}
+            elif endpoint == "/rest/getSonicSimilarTracks.view":
                 response["sonicMatch"] = [{"entry": repeat}]
             elif endpoint == "/rest/getRandomSongs.view":
                 fresh = {"id": "unplayed-library-song", "title": "Unplayed Song", "albumId": "unplayed-album"}
@@ -149,7 +192,11 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         action = self.headers["SOAPAction"].strip('"').split("#")[-1]
-        doc = ET.fromstring(self.rfile.read(int(self.headers["Content-Length"])))
+        length = int(self.headers["Content-Length"])
+        body = self.rfile.read(length)
+        if len(body) < length:
+            return  # A superseded command may disconnect while sending its body.
+        doc = ET.fromstring(body)
         fields = {element.tag.rsplit("}", 1)[-1]: element.text for element in doc.iter()}
         delay, response = self.renderers[mode].command(mode, action, fields)
         time.sleep(delay)
@@ -167,7 +214,8 @@ def prepare_waveform_audio():
         audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
         quiet = bytes(16_000)
         pulse = struct.pack("<hh", 16_000, -16_000) * 4_000
-        audio.writeframes(quiet + pulse + quiet)
+        lull = struct.pack("<hh", 1_200, -1_200) * 4_000
+        audio.writeframes(quiet + pulse + quiet + lull)
     subprocess.run(["/usr/bin/afconvert", "-f", "flac", "-d", "flac", str(path),
                     str(path.with_suffix(".flac"))], check=True)
 

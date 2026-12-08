@@ -15,6 +15,8 @@ func require(_ condition: Bool, _ message: String) throws {
         do {
             let origin = URL(string: CommandLine.arguments[1])!
             try connectionChecks()
+            try metadataChecks()
+            try automaticDropoutChecks()
             try autoplayChecks()
             try await autoplayLibraryCheck(origin)
             try await relayChecks()
@@ -24,7 +26,16 @@ func require(_ condition: Bool, _ message: String) throws {
             try await handoffCheck(origin, playing: true)
             try await handoffCheck(origin, playing: false)
             try await falseStartCheck(origin)
+            try await slowPositionCheck(origin)
+            try await queueSelectionCheck(origin)
+            try await rapidSkipCheck(origin)
+            try await catalogShuffleCheck(origin)
+            try await endClockResetCheck(origin)
+            try await pausedQueueRestoreCheck(origin)
+            try await macPlaybackRetryCheck(origin)
             try await waveformCheck(origin)
+            try await bufferedWaveformCheck(origin)
+            try await releaseResumeCheck(origin)
             print("All SoundShelf checks passed.")
         } catch {
             print("FAIL:", error.localizedDescription)
@@ -47,6 +58,43 @@ func require(_ condition: Bool, _ message: String) throws {
         let url = connect("https://music.example.com")?.url("ping")
         try require(url?.absoluteString.contains("fixture-password") == false, "The password must not appear in the URL.")
         print("Connection policy passed.")
+    }
+
+    static func metadataChecks() throws {
+        try require(dlnaSeconds("00:01:07.5") == 67.5 && dlnaSeconds("00:bad:01:07") == nil
+                    && dlnaSeconds("00:61:00") == nil && dlnaSeconds("00:01:inf") == nil,
+                    "Only valid Denon timestamps should reach the playback clock.")
+        try require(ReleaseDate("2026").isValid && ReleaseDate("2026-02").isValid
+                    && !ReleaseDate("2026-02-typo").isValid && !ReleaseDate("2026-02-29").isValid,
+                    "Partial release dates are valid, but malformed and impossible dates must stay unknown.")
+        print("Playback timestamps and release dates validated.")
+    }
+
+    static func automaticDropoutChecks() throws {
+        let diagnostics = PlaybackDiagnostics()
+        let start = Date.now
+        diagnostics.record(.slowReceiverWrite, stream: "playing", milliseconds: 2_500)
+        diagnostics.record(.slowSourceRead, stream: "preloading", milliseconds: 2_500)
+        diagnostics.record(.slowSourceRead, stream: "playing", milliseconds: 900)
+        try require(diagnostics.recentTransferFault(stream: "playing", since: start) == nil,
+                    "Scheduled receiver backpressure and reads on other streams must not mark a dropout.")
+        diagnostics.record(.slowSourceRead, stream: "playing", byteOffset: 524_288, milliseconds: 2_411)
+        guard let fault = diagnostics.recentTransferFault(stream: "playing", since: start) else {
+            throw CheckFailure("The startup source stall should trigger an automatic report.")
+        }
+        try require(fault.trigger == .sourceStall
+                    && diagnostics.recentTransferFault(stream: "playing", since: fault.time) == nil,
+                    "A long read on the playing stream should be handled only once.")
+        let mark = PlaybackDiagnostics.Mark(time: fault.time, title: "Fixture", artist: nil,
+            output: "Receiver", positionSeconds: 2, playing: true, stream: "playing")
+        let report = diagnostics.report(for: mark, trigger: fault.trigger)
+        let directory = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("dropout-reports", isDirectory: true)
+        let first = try PlaybackDiagnostics.save(report, to: directory)
+        let second = try PlaybackDiagnostics.save(report, to: directory)
+        try require(first == second && report.events.contains(where: { $0.milliseconds == 2_411 }),
+                    "The automatic report should retain the evidence and reuse its report file.")
+        print("Automatic dropout reports preserve active-stream stalls and stay bounded.")
     }
 
     static func autoplayChecks() throws {
@@ -75,6 +123,17 @@ func require(_ condition: Bool, _ message: String) throws {
                                                              recent: [playbackDuringSearch] + recent, queued: [queued])
         try require(refreshed.map(\.id) == ["fresh-second"],
                     "Suggestions from a pending search must respect music played while searching.")
+        let longRecent = recent + (30...95).map { Track(id: "older-\($0)", title: "Older \($0)") }
+        let replay = Track(id: "crowded-out", title: "Domesticated Animals", artist: "Queens of the Stone Age",
+                           albumId: "villains")
+        let otherSong = Track(id: "album-neighbor", title: "The Evil Has Landed", artist: "Queens of the Stone Age",
+                              albumId: "villains")
+        let alternative = Track(id: "unplayed", title: "Unplayed")
+        let pool = [replay, otherSong, alternative].map { RelatedTrack(track: $0, source: .sonic) }
+        let eligible = RecommendationRanking.select(pool, seed: seed, recent: longRecent + [replay],
+                                                    queued: [], limit: 10)
+        try require(Set(eligible.map(\.id)) == [otherSong.id, alternative.id],
+                    "A song heard more than 40 tracks ago should remain excluded without blocking its whole album.")
         print("Autoplay cooldown passed.")
     }
 
@@ -194,6 +253,7 @@ func require(_ condition: Bool, _ message: String) throws {
         let plays: Int
         let stops: Int
         let playedOld: Bool
+        let nextLoads: Int
     }
 
     static func counts(_ origin: URL, route: String) async throws -> Counts {
@@ -229,7 +289,7 @@ func require(_ condition: Bool, _ message: String) throws {
             var abandonedCompleted = false
             let first = Track(id: "first", title: "First")
             let second = Track(id: "second", title: "Second")
-            session.start(first, resource: resource, on: device, at: 0) { _ in abandonedCompleted = true }
+            session.start(PlaybackQueue.Entry(track: first), resource: resource, on: device, at: 0) { _ in abandonedCompleted = true }
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
             while try await counts(origin, route: route).plays == 0 {
                 try require(ContinuousClock.now < deadline, "The first Play did not reach the test receiver.")
@@ -239,7 +299,7 @@ func require(_ condition: Bool, _ message: String) throws {
             await session.whenIdle()
             if route == "replace" {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    session.start(second, resource: resource, on: device, at: 0) { result in
+                    session.start(PlaybackQueue.Entry(track: second), resource: resource, on: device, at: 0) { result in
                         continuation.resume(with: result.map { _ in () })
                     }
                 }
@@ -262,9 +322,10 @@ func require(_ condition: Bool, _ message: String) throws {
         let second = Track(id: "second", title: "Second")
         defer { session.stopTransport(); session.clearUpcoming() }
         let started = try await withCheckedThrowingContinuation { continuation in
-            session.start(first, resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
+            session.start(PlaybackQueue.Entry(track: first), resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
         }
-        session.prepareUpcoming(second, resource: resource, device: device)
+        let next = PlaybackQueue.Entry(track: second)
+        session.prepareUpcoming(next, resource: resource, device: device)
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while !session.hasQueueUpdate {
             try require(ContinuousClock.now < deadline, "The next relay did not become ready.")
@@ -293,7 +354,7 @@ func require(_ condition: Bool, _ message: String) throws {
             try require(sample.confirmsStoppedHandoff(to: stream, nearEnd: true),
                         "Recognize when the receiver switched to the queued stream and stayed stopped.")
             let recovered = try await withCheckedThrowingContinuation { continuation in
-                session.start(second, resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
+                session.start(next, resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
             }
             try require(recovered.sample.state == "PLAYING" && recovered.sample.belongs(to: recovered.stream)
                         && recovered.stream != stream,
@@ -331,12 +392,387 @@ func require(_ condition: Bool, _ message: String) throws {
         print("False receiver start reports an error.")
     }
 
+    static func slowPositionCheck(_ origin: URL) async throws {
+        let route = "slow-position"
+        let device = try await renderer(origin, route: route)
+        let source = URL(fileURLWithPath: CommandLine.arguments[2])
+        let resource = DLNAResource(source: source, contentType: "audio/flac", suffix: "flac")
+        let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1")
+        defer { relay.stop() }
+        let stream = try await relay.start()
+        let result = try await device.startPlayback(stream, mime: resource.mime, title: "Slow position",
+                                                    artist: nil, resumeAt: 0, relay: relay)
+        if result.relay !== relay { result.relay.stop() }
+        let count = try await counts(origin, route: route)
+        try require(result.stream == stream && (result.sample.position ?? 0) >= 1 && count.loads == 1 && count.plays == 1,
+                    "A late playback clock must confirm the original stream without loading it again.")
+        print("Delayed receiver position confirms the original Play.")
+    }
+
+    @MainActor static func queueSelectionCheck(_ origin: URL) async throws {
+        let route = "slow-queue-update"
+        let receiver = try await renderer(origin, route: route)
+        let library = Library()
+        library.addDiscoveredOutput(receiver)
+        library.selectOutput(receiver)
+        let path = URL(fileURLWithPath: CommandLine.arguments[2]).absoluteString
+        let first = Track(id: path, title: "Current")
+        let intervening = Track(id: path + "#repeated", title: "Intervening")
+        let chosen = Track(id: intervening.id, title: "Chosen")
+        library.play([first])
+        try require(library.current == nil, "Playback must reject a local file that the user has not imported.")
+        library.files = [first, intervening, chosen]
+        library.play(library.files)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while try await counts(origin, route: route).nextLoads == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try require(library.outputBusy && library.canRequestPlayback,
+                    "Queue rows must remain usable while the receiver preloads its next track.")
+        let selectedID = library.queue[2].id
+        library.requestPlayback(.queued(selectedID))
+        library.changeUpcoming(selectedID, by: -1)
+        let untilPlaying = ContinuousClock.now.advanced(by: .seconds(7))
+        while (library.playbackQueue.currentID != selectedID || !library.playing), ContinuousClock.now < untilPlaying {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let count = try await counts(origin, route: route)
+        try require(library.playbackQueue.currentID == selectedID && library.current?.title == chosen.title
+                    && library.playing && count.loads == 2 && count.plays == 2,
+                    "A queue click during preloading must start the selected track exactly once.")
+        let folder = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("dropout-reports", isDirectory: true)
+        await library.markDropout(directory: folder)
+        guard let capture = library.dropoutCapture else { throw CheckFailure("No dropout report was saved.") }
+        let file = try capture.get()
+        let data = try Data(contentsOf: file)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        let report = try decoder.decode(PlaybackDiagnostics.Report.self, from: data)
+        let captured = try await counts(origin, route: route)
+        try require(report.mark.title == chosen.title && report.mark.output == receiver.name
+                    && report.mark.playing && report.mark.positionSeconds != nil,
+                    "The marker should save the track, output, and position at the time of the click.")
+        try require(report.events.contains { $0.kind == .receiverSample && $0.time < report.mark.time }
+                    && report.events.contains { $0.kind == .receiverSample && $0.time >= report.mark.time
+                        && $0.stream == report.mark.stream && $0.transport == "PLAYING" && $0.expectedStream == true },
+                    "A report should preserve position samples from before and after the marker.")
+        try require(!String(decoding: data, as: UTF8.self).contains("127.0.0.1")
+                    && !String(decoding: data, as: UTF8.self).contains("file:"),
+                    "A report should omit stream URLs and local file paths.")
+        try require(captured.loads == count.loads && captured.plays == count.plays && captured.stops == count.stops,
+                    "Marking a dropout must leave the receiver’s playback commands alone.")
+        library.toggle()
+        try require(library.outputBusy && library.canRequestPlayback,
+                    "Waiting for the receiver to pause must not dim or disable library buttons.")
+        let pauseDeadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while library.outputBusy, ContinuousClock.now < pauseDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try require(!library.playing && !library.outputBusy, "The receiver should finish pausing.")
+        library.toggle()
+        try require(library.outputBusy && library.canRequestPlayback,
+                    "Waiting for the receiver to resume must not disable library buttons.")
+        let resumeDeadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while library.outputBusy, ContinuousClock.now < resumeDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try require(library.playing && !library.outputBusy, "The receiver should finish resuming.")
+        library.selectOutput(nil)
+        print("Queue selection survives an in-flight receiver update.")
+        print("Dropout report captures receiver samples without interrupting playback.")
+    }
+
+    @MainActor static func rapidSkipCheck(_ origin: URL) async throws {
+        for (route, whilePreloading) in [("rapid-skip", false), ("rapid-skip-preload", true)] {
+            let receiver = try await renderer(origin, route: route)
+            let library = Library()
+            library.addDiscoveredOutput(receiver)
+            library.selectOutput(receiver)
+            let path = URL(fileURLWithPath: CommandLine.arguments[2]).absoluteString
+            library.files = (1...3).map { Track(id: path, title: "Skip Track \($0)") }
+            library.play(library.files)
+            let untilReady = ContinuousClock.now.advanced(by: .seconds(8))
+            if whilePreloading {
+                while try await counts(origin, route: route).nextLoads == 0, ContinuousClock.now < untilReady {
+                    try await Task.sleep(for: .milliseconds(30))
+                }
+                try require(library.outputBusy && library.playing, "The receiver should be preloading the next track.")
+            } else {
+                while !library.playing, ContinuousClock.now < untilReady {
+                    try await Task.sleep(for: .milliseconds(30))
+                }
+                try require(library.playing && !library.outputBusy, "The first track should be playing before the skips.")
+            }
+            library.next()
+            if !whilePreloading {
+                // The first skip must be in flight before the user presses Next again.
+                while try await counts(origin, route: route).plays < 2, ContinuousClock.now < untilReady {
+                    try await Task.sleep(for: .milliseconds(30))
+                }
+                try require(library.preparingCast, "The second track should still be starting.")
+            }
+            try require(library.canAdvance, "The second skip should be available before the first finishes.")
+            library.next()
+            let untilPlaying = ContinuousClock.now.advanced(by: .seconds(8))
+            while (library.current?.title != "Skip Track 3" || !library.playing), ContinuousClock.now < untilPlaying {
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            let count = try await counts(origin, route: route)
+            try require(library.current?.title == "Skip Track 3" && library.playing
+                        && count.plays == (whilePreloading ? 2 : 3),
+                        "Two Next actions should land on the third track from either receiver state.")
+            library.selectOutput(nil)
+        }
+        print("Two quick skips reach the correct track during start and receiver preloading.")
+    }
+
+    @MainActor static func catalogShuffleCheck(_ origin: URL) async throws {
+        let route = "slow-catalog-update"
+        let receiver = try await renderer(origin, route: route)
+        let library = Library()
+        library.addDiscoveredOutput(receiver)
+        library.selectOutput(receiver)
+        let path = URL(fileURLWithPath: CommandLine.arguments[2]).absoluteString
+        let original = [Track(id: path, title: "Original"), Track(id: path + "#old", title: "Old Next")]
+        let catalog = [Track(id: path + "#one", title: "Shuffle One"), Track(id: path + "#two", title: "Shuffle Two")]
+        library.files = original + catalog
+        library.play(original)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while try await counts(origin, route: route).nextLoads == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try require(library.outputBusy && library.canRequestPlayback, "Shuffle must be available during receiver queue updates.")
+        library.shuffle(catalog)
+        let untilPlaying = ContinuousClock.now.advanced(by: .seconds(8))
+        while (library.current.map { !catalog.map(\.id).contains($0.id) } ?? true || !library.playing),
+              ContinuousClock.now < untilPlaying {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let count = try await counts(origin, route: route)
+        try require(library.playing && Set(library.queue.map { $0.track.id }) == Set(catalog.map(\.id))
+                    && count.loads == 2 && count.plays == 2,
+                    "One Shuffle click during a receiver update must replace the queue and start the new catalog once.")
+        library.selectOutput(nil)
+        print("Shuffle survives an in-flight receiver queue update.")
+    }
+
+    @MainActor static func endClockResetCheck(_ origin: URL) async throws {
+        let route = "end-clock-reset"
+        let receiver = try await renderer(origin, route: route)
+        let library = Library()
+        library.addDiscoveredOutput(receiver)
+        library.selectOutput(receiver)
+        let path = URL(fileURLWithPath: CommandLine.arguments[2]).absoluteString
+        let first = Track(id: path, title: "Finishing track", duration: 30)
+        let second = Track(id: path + "#next", title: "Queued track", duration: 30)
+        library.files = [first, second]
+        library.play(library.files)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(13))
+        while (library.current?.id != second.id || !library.playing), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let count = try await counts(origin, route: route)
+        try require(library.current?.id == second.id && library.playing && library.notice == nil && count.plays == 2,
+                    "A reset to 0:00 before STOPPED must preserve the end position and start the queued track once.")
+        library.selectOutput(nil)
+        print("Receiver clock reset at track end advances the queue.")
+    }
+
+    @MainActor static func pausedQueueRestoreCheck(_ origin: URL) async throws {
+        guard let defaults = UserDefaults(suiteName: "local.soundshelf.checkpoint-fixture") else {
+            throw CheckFailure("No fixture preferences available.")
+        }
+        let server = try Server(address: origin.absoluteString, username: "checkpoint", password: "fixture-password",
+                                allowLocalHTTP: true)
+        let otherServer = try Server(address: origin.absoluteString, username: "other-account", password: "fixture-password",
+                                     allowLocalHTTP: true)
+        let track = Track(id: "repeated", title: "Repeated", duration: 120)
+        let upcoming = Track(id: "upcoming", title: "Upcoming")
+        var queue = PlaybackQueue()
+        queue.replace(with: [track, track, upcoming], startingAt: 1, shuffle: false)
+        let checkpoint = PlaybackCheckpoint(queue: queue, serverID: server.historyKey, position: 39,
+                                            repeatMode: .one, shuffle: true)
+        defaults.set(try JSONEncoder().encode(checkpoint), forKey: PlaybackCheckpoint.key)
+        let library = Library(checkpointDefaults: defaults)
+        try await library.connect(otherServer, remember: false)
+        try require(library.queue.isEmpty && !library.playing && library.macAudioPlayer.currentItem == nil,
+                    "An account change must not expose a different account’s queue.")
+        try await library.connect(server, remember: false)
+        try require(library.queue.map(\.id) == queue.entries.map(\.id)
+                    && library.playbackQueue.currentID == queue.entries[1].id && library.position == 39
+                    && !library.playing && library.macAudioPlayer.currentItem == nil,
+                    "Restore the same duplicate occurrence and position without preparing or playing audio.")
+        let automatic = library.playbackQueue.next(repeatMode: library.repeatMode, automatic: true, autoplay: [])
+        let manual = library.playbackQueue.next(repeatMode: library.repeatMode, automatic: false, autoplay: [])
+        try require(library.shuffleEnabled && automatic?.id == queue.entries[1].id && manual?.id == queue.entries[2].id,
+                    "Repeat-one must repeat the same entry automatically while manual Next advances.")
+        library.seek(27)
+        let reopened = Library(checkpointDefaults: defaults)
+        try await reopened.connect(server, remember: false)
+        try require(reopened.position == 27 && !reopened.playing && reopened.macAudioPlayer.currentItem == nil,
+                    "A manual seek in the restored queue must save the new paused position.")
+        print("Queue checkpoint restores the exact occurrence and position paused for its own account.")
+    }
+
+    @MainActor static func macPlaybackRetryCheck(_ origin: URL) async throws {
+        let library = Library()
+        library.selectOutput(nil)
+        library.server = try Server(address: origin.absoluteString, username: "tester", password: "fixture-password",
+                                    allowLocalHTTP: true)
+        library.play([Track(id: "broken-fixture", title: "Broken audio")])
+        guard let failedItem = library.macAudioPlayer.currentItem else { throw CheckFailure("Missing Mac audio item.") }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while library.notice == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        try require(failedItem.status == .failed && !library.playing && library.notice != nil,
+                    "An unreadable Mac stream must visibly stop with a playback warning.")
+        library.toggle()
+        try require(library.macAudioPlayer.currentItem != nil && library.macAudioPlayer.currentItem !== failedItem,
+                    "Play after failure must create a fresh audio item.")
+        print("Mac playback retries a failed audio item.")
+    }
+
+    static func bufferedWaveformCheck(_ origin: URL) async throws {
+        func requests() async throws -> Int {
+            let (data, _) = try await URLSession.shared.data(from: origin.appendingPathComponent("waveform-request-count"))
+            return try JSONDecoder().decode(Int.self, from: data)
+        }
+        let source = origin.appendingPathComponent("waveform-prefix")
+        let resource = DLNAResource(source: source, contentType: "audio/flac", suffix: "flac")
+        let before = try await requests()
+        let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1", fullyBuffered: true)
+        defer { relay.stop() }
+        let preview = WaveformPreviewCheck()
+        let complete = await relay.waveform { await preview.record($0) }
+        let opening = await preview.trace
+        let after = try await requests()
+        try require(complete.complete && opening?.window(at: 0.5) != nil
+                    && complete.trace?.window(at: 15) != nil && after == before + 1,
+                    "A fully buffered relay must supply the entire waveform from its original network request.")
+
+        let ranged = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1")
+        defer { ranged.stop() }
+        let prefix = await ranged.waveform { _ in }
+        let afterPrefix = try await requests()
+        try require(!prefix.complete && prefix.trace?.window(at: 0.5) != nil
+                    && prefix.trace?.window(at: 15) == nil && afterPrefix == after + 1,
+                    "A range-backed relay must reuse the opening bytes it already fetched.")
+        print("Buffered DLNA waveform reuses full files and opening ranges without another request.")
+    }
+
+    @MainActor static func releaseResumeCheck(_ origin: URL) async throws {
+        guard let defaults = UserDefaults(suiteName: "local.soundshelf.release-scan-fixture") else {
+            throw CheckFailure("No fixture preferences available.")
+        }
+        let server = try Server(address: origin.absoluteString, username: "release-scan", password: "fixture-password",
+                                allowLocalHTTP: true)
+        let date = Date.now.formatted(.iso8601.year().month().day().dateSeparator(.dash))
+        let first = ArtistRelease(id: UUID(), title: "Saved Batch Album", format: "Album",
+                                  firstReleaseDate: date, releases: nil, credits: nil)
+        let second = ArtistRelease(id: UUID(), title: "Resumed Batch Album", format: "Album",
+                                   firstReleaseDate: date, releases: nil, credits: nil)
+        let firstRun = Library()
+        firstRun.server = server
+        let firstScan = Task {
+            await firstRun.loadHomeReleases(refresh: true, defaults: defaults) { batch, _, _ in
+                if batch.contains(where: { $0.id == "41" || $0.id == "42" }) {
+                    try await Task.sleep(for: .seconds(10))
+                    throw CheckFailure("The second batch is temporarily unavailable.")
+                }
+                return [first]
+            }
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while firstRun.homeReleases.isEmpty, firstRun.checkingHomeReleases || firstRun.homeReleaseProgress == nil,
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        firstScan.cancel()
+        await firstScan.value
+        try require(firstRun.homeReleasesIncomplete && firstRun.homeReleases.map(\.title) == [first.title],
+                    "An interrupted scan must keep its completed release cards on screen.")
+
+        let reopened = Library()
+        reopened.server = server
+        let recorder = ReleaseResumeRecorder()
+        await reopened.loadHomeReleases(defaults: defaults) { batch, _, _ in
+            let visible = await reopened.homeReleases.map(\.title)
+            await recorder.record(batch.map(\.id), visible: visible)
+            return [second]
+        }
+        let batches = await recorder.batches
+        let visible = await recorder.visible
+        try require(batches.count == 1 && Set(batches[0]) == ["41", "42"] && visible == [first.title],
+                    "Reopening must show the saved cards and query only the unfinished artist IDs.")
+        try require(!reopened.homeReleasesIncomplete && Set(reopened.homeReleases.map(\.title)) == [first.title, second.title],
+                    "Finishing a resumed scan must merge both batches and clear the incomplete state.")
+        print("New Releases resumes only unfinished artists and keeps completed cards visible.")
+    }
+
     static func waveformCheck(_ origin: URL) async throws {
         guard let trace = await AudioLevelTrace.sampleStream(origin.appendingPathComponent("waveform")) else {
             throw CheckFailure("Waveform analysis could not decode a streamed audio file.")
         }
-        try require(trace.level(at: 0.5) == 0 && trace.level(at: 1.5) > 0.5 && trace.level(at: 2.5) == 0,
-                    "The waveform must follow the decoded audio from quiet to loud and back.")
-        print("Streamed waveform matches the audio.")
+        let loud = trace.window(at: 1.5)?.bands
+        try require(trace.window(at: 0.5)?.bands == .zero && trace.window(at: 2.5)?.bands == .zero,
+                    "Silent parts of the audio should have no band energy.")
+        try require((loud?[3] ?? 0) > 0.5 && (loud?[3] ?? 0) > (loud?[0] ?? 0) + 0.25,
+                    "The high-frequency tone should move the treble bar more than the bass bar.")
+
+        let preview = WaveformPreviewCheck()
+        let complete = await AudioLevelTrace.sampleStream(origin.appendingPathComponent("waveform-prefix")) {
+            await preview.record($0)
+        }
+        let first = await preview.trace
+        try require(first?.window(at: 0.5) != nil && first?.window(at: 15) == nil && complete?.window(at: 15) != nil,
+                    "The first FLAC range should provide opening levels before the entire track arrives.")
+        let silent = PlayingIndicatorLevels.bars(trace: trace, position: 0.5, animationTime: 1)
+        let waiting = PlayingIndicatorLevels.bars(trace: nil, position: 0, animationTime: 1)
+        let afterWaiting = PlayingIndicatorLevels.bars(trace: nil, position: 0, animationTime: 1.25)
+        let later = PlayingIndicatorLevels.bars(trace: first, position: 15, animationTime: 1.25)
+        let recovered = PlayingIndicatorLevels.bars(trace: complete, position: 15, animationTime: 1.25)
+        try require(silent == Array(repeating: 0, count: 5)
+                    && waiting != afterWaiting && later == afterWaiting && recovered != later,
+                    "Keep motion when samples are missing and let actual silence settle all five bars.")
+        let loudBars = PlayingIndicatorLevels.bars(trace: trace, position: 1.5, animationTime: 1)
+        let lullBars = PlayingIndicatorLevels.bars(trace: trace, position: 3.5, animationTime: 1)
+        try require(loudBars[2] == loudBars.max() && lullBars[2] == lullBars.max()
+                    && loudBars[2] > 0.8 && lullBars[2] > 0 && lullBars[2] < 0.16
+                    && loudBars[2] - lullBars[2] > loudBars[1] - lullBars[1]
+                    && loudBars[2] - lullBars[2] > loudBars[3] - lullBars[3],
+                    "The center bar must respond most strongly and visibly contract during a quiet passage.")
+        var clock = PlayingIndicatorClock()
+        let now = ContinuousClock.now
+        clock.sync(to: 10, at: now, easing: false)
+        let poll = now.advanced(by: .milliseconds(1200))
+        let beforePoll = clock.position(at: poll)
+        clock.sync(to: 11, at: poll, easing: true)
+        try require(abs(clock.position(at: poll) - beforePoll) < 0.001
+                    && abs(clock.position(at: poll.advanced(by: .milliseconds(800))) - 11.8) < 0.001,
+                    "Smooth small receiver-clock corrections instead of jumping between samples.")
+        clock.sync(to: 35, at: poll.advanced(by: .seconds(1)), easing: true)
+        try require(abs(clock.position(at: poll.advanced(by: .seconds(1))) - 35) < 0.001,
+                    "A seek must move the waveform to the new position immediately.")
+
+        print("Streamed waveform follows the audio and keeps moving while samples load.")
+    }
+}
+
+private actor WaveformPreviewCheck {
+    private(set) var trace: AudioLevelTrace?
+
+    func record(_ trace: AudioLevelTrace) {
+        self.trace = trace
+    }
+}
+
+
+private actor ReleaseResumeRecorder {
+    private(set) var batches: [[String]] = []
+    private(set) var visible: [String] = []
+
+    func record(_ artists: [String], visible: [String]) {
+        batches.append(artists)
+        self.visible = visible
     }
 }

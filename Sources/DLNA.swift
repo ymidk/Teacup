@@ -109,7 +109,7 @@ struct DLNAPlaybackSample {
 
     func allowsStartRetry(for stream: URL) -> Bool {
         hasEmptyTransport || state == "STOPPED" || state == "NO_MEDIA_PRESENT" ||
-            (belongs(to: stream) && state != "PAUSED_PLAYBACK")
+            (belongs(to: stream) && state != "PLAYING" && state != "PAUSED_PLAYBACK")
     }
 
     enum StartRecovery {
@@ -393,7 +393,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
                                  relay: DLNARelay? = nil, window: Duration = .seconds(8),
                                  retryEarly: Bool = false) async throws -> DLNAPlaybackSample {
         let start = ContinuousClock.now
-        let deadline = start.advanced(by: window)
+        var deadline = start.advanced(by: window)
         var observations: [String] = []
         var firstReplies: [DLNAReplyTrace] = []
         var lastReplies: [DLNAReplyTrace] = []
@@ -406,6 +406,10 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             try Task.checkCancellation()
             if let sample {
                 lastSample = sample
+                if retryEarly, sample.state == "PLAYING", sample.belongs(to: stream) {
+                    // Denon can deliver audio before its position starts advancing.
+                    deadline = start.advanced(by: .seconds(10))
+                }
                 if sample.confirmsStart(of: stream, at: requestedTime, elapsed: start.duration(to: .now)) {
                     if let relay {
                         playbackLog.notice("Stream \(relay.traceID, privacy: .public) confirmed PLAYING at \(sample.position ?? 0, privacy: .public)s.")
@@ -683,9 +687,11 @@ private func xml(_ value: String) -> String {
 
 func dlnaSeconds(_ time: String?) -> Double? {
     guard let time else { return nil }
-    let parts = time.split(separator: ":").compactMap { Double($0) }
-    guard parts.count == 3, parts.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return nil }
-    return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    let parts = time.split(separator: ":", omittingEmptySubsequences: false)
+    guard parts.count == 3, let hours = Int(parts[0]), (0...24_000).contains(hours),
+          let minutes = Int(parts[1]), (0..<60).contains(minutes),
+          let seconds = Double(parts[2]), (0..<60).contains(seconds) else { return nil }
+    return Double(hours * 3600 + minutes * 60) + seconds
 }
 
 func dlnaClock(_ seconds: Double) -> String {
@@ -852,15 +858,17 @@ private final class DLNAAudioFile: @unchecked Sendable {
     private static let blockSize: UInt64 = 512 * 1024
     let length: UInt64
     private let handle: FileHandle
+    private let bufferedLength: UInt64
+    private let waveformLock = NSLock()
     private let ranges: RemoteAudioRanges?
 
     private init(_ url: URL, totalLength: UInt64? = nil, ranges: RemoteAudioRanges? = nil) throws {
         let handle = try FileHandle(forReadingFrom: url)
         self.handle = handle
         self.ranges = ranges
-        let size = try handle.seekToEnd()
-        length = totalLength ?? size
-        guard size > 0 else { throw DLNAError(message: "The audio file is empty.") }
+        bufferedLength = try handle.seekToEnd()
+        length = totalLength ?? bufferedLength
+        guard bufferedLength > 0 else { throw DLNAError(message: "The audio file is empty.") }
     }
 
     static func prepare(_ source: URL, using session: URLSession, fullyBuffered: Bool) async throws -> DLNAAudioFile {
@@ -923,6 +931,34 @@ private final class DLNAAudioFile: @unchecked Sendable {
                 download.start(task)
             }
         } onCancel: { download.cancel() }
+    }
+
+    func waveform(publishPreview: @escaping @Sendable (AudioLevelTrace) async -> Void) async
+        -> (trace: AudioLevelTrace?, complete: Bool) {
+        let complete = bufferedLength == length
+        guard length <= AudioLevelTrace.maximumBytes else { return (nil, false) }
+        if complete, let opening = await sampleBuffered(partial: false, limit: 90) {
+            await publishPreview(opening)
+        }
+        guard !Task.isCancelled else { return (nil, complete) }
+        return (await sampleBuffered(partial: !complete), complete)
+    }
+
+    private func sampleBuffered(partial: Bool, limit: Int? = nil) async -> AudioLevelTrace? {
+        let task = Task.detached(priority: .utility) { [self] in
+            waveformLock.withLock {
+                guard !Task.isCancelled else { return nil as AudioLevelTrace? }
+                // URLSession removes the path. The relay’s descriptor remains open and its reads use pread.
+                do { try handle.seek(toOffset: 0) } catch { return nil }
+                let url = URL(fileURLWithPath: "/dev/fd/\(handle.fileDescriptor)")
+                return AudioLevelTrace.read(url, preview: partial, sampleLimit: limit, cancelled: { Task.isCancelled })
+            }
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     func read(at offset: UInt64, count: Int) async throws -> Data {
@@ -1006,6 +1042,11 @@ final class DLNARelay: @unchecked Sendable {
     private let local: String
     private let audio: DLNAAudioFile
     var byteCount: UInt64 { audio.length }
+
+    func waveform(publishPreview: @escaping @Sendable (AudioLevelTrace) async -> Void) async
+        -> (trace: AudioLevelTrace?, complete: Bool) {
+        await audio.waveform(publishPreview: publishPreview)
+    }
     private let mime: String
     private let suffix: String
     let traceID = UUID().uuidString
@@ -1154,7 +1195,10 @@ final class DLNARelay: @unchecked Sendable {
                 requestedAudio = true
                 return true
             }
-            if firstRequest { playbackLog.notice("Stream \(self.traceID, privacy: .public) receiver requested audio.") }
+            if firstRequest {
+                PlaybackDiagnostics.shared.record(.audioRequested, stream: traceID)
+                playbackLog.notice("Stream \(self.traceID, privacy: .public) receiver requested audio.")
+            }
         }
         let range = lines.first { $0.lowercased().hasPrefix("range:") }?
             .dropFirst("range:".count).trimmingCharacters(in: .whitespaces)
@@ -1171,19 +1215,45 @@ final class DLNARelay: @unchecked Sendable {
         guard !head else { return }
         var offset = bytes.start
         let endOffset = bytes.start + bytes.count
+        var lastSlowRead: ContinuousClock.Instant?
+        var lastSlowWrite: ContinuousClock.Instant?
         while offset < endOffset {
+            let readStarted = ContinuousClock.now
             let data: Data
             do {
                 data = try await audio.read(at: offset, count: Int(min(endOffset - offset, 65_536)))
             } catch {
                 let failure = error as NSError
+                PlaybackDiagnostics.shared.record(.sourceReadFailed, stream: traceID, byteOffset: offset)
                 playbackLog.error("Audio read failed at byte \(offset, privacy: .public); error \(failure.domain, privacy: .public) \(failure.code, privacy: .public)")
                 throw error
             }
-            try await send(data, to: connection)
+            let writeStarted = ContinuousClock.now
+            logSlowTransfer(.slowSourceRead, "read from source", from: readStarted, to: writeStarted, at: offset, lastLog: &lastSlowRead)
+            do {
+                try await send(data, to: connection)
+            } catch {
+                logSlowTransfer(.receiverWriteInterrupted, "write interrupted", from: writeStarted, to: .now, at: offset, lastLog: &lastSlowWrite)
+                throw error
+            }
+            logSlowTransfer(.slowReceiverWrite, "write to receiver", from: writeStarted, to: .now, at: offset, lastLog: &lastSlowWrite)
             if offset == bytes.start { lock.withLock { sentAudio = true } }
             offset += UInt64(data.count)
         }
+    }
+
+    private func logSlowTransfer(_ kind: PlaybackDiagnostics.EventKind, _ phase: String,
+                                 from start: ContinuousClock.Instant, to end: ContinuousClock.Instant,
+                                 at offset: UInt64, lastLog: inout ContinuousClock.Instant?) {
+        let elapsed = start.duration(to: end)
+        guard elapsed >= .milliseconds(750),
+              lastLog.map({ $0.duration(to: end) >= .seconds(5) }) ?? true,
+              lock.withLock({ !awaitingHandoff && !stopped }) else { return }
+        lastLog = end
+        let parts = elapsed.components
+        let milliseconds = parts.seconds * 1_000 + parts.attoseconds / 1_000_000_000_000_000
+        PlaybackDiagnostics.shared.record(kind, stream: traceID, byteOffset: offset, milliseconds: milliseconds)
+        playbackLog.notice("Stream \(self.traceID, privacy: .public) slow \(phase, privacy: .public) at byte \(offset, privacy: .public): \(milliseconds, privacy: .public) ms.")
     }
 
     private func connectionDeadline(_ interval: DispatchTimeInterval, for connection: NWConnection) -> DispatchWorkItem {
@@ -1211,6 +1281,7 @@ final class DLNARelay: @unchecked Sendable {
             }
             if !waiting {
                 if writing {
+                    PlaybackDiagnostics.shared.record(.receiverWriteTimedOut, stream: traceID)
                     playbackLog.notice("Stream \(self.traceID, privacy: .public) receiver write timed out during playback.")
                 }
                 connection?.cancel()

@@ -622,16 +622,17 @@ enum SavedServer {
     }
 }
 
+@MainActor private final class PlaybackPosition: ObservableObject {
+    @Published var seconds = 0.0
+}
+
 @MainActor final class Library: ObservableObject {
     enum MacTransition: String, CaseIterable, Identifiable {
         case standard = "Standard", gapless = "Gapless", crossfade = "Crossfade"
         var id: Self { self }
     }
 
-    enum RepeatMode: String, CaseIterable, Identifiable {
-        case off = "Repeat Off", all = "Repeat Queue", one = "Repeat Song"
-        var id: Self { self }
-    }
+    typealias RepeatMode = PlaybackQueue.RepeatMode
 
     enum Page: String, CaseIterable, Identifiable {
         case home = "Home", search = "Search", artists = "Artists", albums = "Albums"
@@ -660,10 +661,10 @@ enum SavedServer {
 
     enum Route: Hashable {
         case page(Page), album(Album), artist(Artist), playlist(MusicPlaylist), genre(LibraryGenre)
-        case decade(Int), directory(id: String, title: String)
+        case decade(Int), directory(id: String, title: String), newReleases
 
         enum Key: Hashable {
-            case page(Page), album(String), artist(String), playlist(String), genre(String), decade(Int), directory(String)
+            case page(Page), album(String), artist(String), playlist(String), genre(String), decade(Int), directory(String), newReleases
         }
 
         var key: Key {
@@ -675,6 +676,7 @@ enum SavedServer {
             case .genre(let genre): .genre(genre.id)
             case .decade(let year): .decade(year)
             case .directory(let id, _): .directory(id)
+            case .newReleases: .newReleases
             }
         }
 
@@ -687,6 +689,7 @@ enum SavedServer {
             case .genre(let genre): genre.value
             case .decade(let year): "\(year)s"
             case .directory(_, let title): title
+            case .newReleases: "New Releases"
             }
         }
 
@@ -717,10 +720,18 @@ enum SavedServer {
     private var homeReleaseScan: UUID?
 
     private struct ReleaseSnapshot: Codable {
+        struct Progress: Codable {
+            let remaining: Set<String>
+            let matches: [ArtistRelease]
+        }
+
         let artists: [String]
         let savedAt: Date
         let releases: [ArtistRelease]
+        let progress: Progress?
     }
+
+    typealias ReleaseLookup = @Sendable ([Artist], Server, [Album]) async throws -> [ArtistRelease]
 
     @Published private(set) var favoriteOverrides: [String: Bool] = [:]
     @Published private(set) var favoriteRevision = 0
@@ -730,12 +741,26 @@ enum SavedServer {
     @Published var searchText = ""
     @Published private(set) var searchFocusRequest = 0
     @Published var notice: String?
+    @Published var dropoutCapture: Result<URL, Error>?
+    @Published private(set) var capturingDropout = false
+    private var pendingDropoutReports: Set<PlaybackDiagnostics.Trigger> = []
+    var canMarkDropout: Bool { renderer != nil && current != nil && !capturingDropout }
     @Published var server: Server?
     @Published private(set) var serverName: String?
-    @Published var queue: [Track] = []
-    @Published var index: Int?
+    @Published private(set) var playbackQueue = PlaybackQueue()
+    var queue: [PlaybackQueue.Entry] { playbackQueue.entries }
+    private var index: Int? { playbackQueue.currentIndex }
     @Published var playing = false
-    @Published var position = 0.0
+    // Position changes frequently during playback. Only displays of the playback clock subscribe.
+    fileprivate let playbackPosition = PlaybackPosition()
+    var position: Double {
+        get { playbackPosition.seconds }
+        set {
+            guard newValue != playbackPosition.seconds else { return }
+            playbackPosition.seconds = newValue
+            if current != nil { savePlaybackCheckpoint(force: false) }
+        }
+    }
     @Published var length = 0.0
     @Published var volume = 0.8 { didSet { updateMacVolume() } }
     @Published var replayGainEnabled = UserDefaults.standard.bool(forKey: "mac-replay-gain") {
@@ -750,6 +775,7 @@ enum SavedServer {
             prepareAutoplay()
             prepareNextCast()
             prepareMacUpcoming()
+            savePlaybackCheckpoint()
         }
     }
     @Published var macTransition = MacTransition(rawValue: UserDefaults.standard.string(forKey: "mac-transition") ?? "") ?? .gapless {
@@ -799,6 +825,17 @@ enum SavedServer {
     private var lastOutputScan: ContinuousClock.Instant?
     @Published private(set) var outputError: String?
     @Published private(set) var outputBusy = false
+    private var deferringPlaybackRequests = false
+    private var pendingPlaybackRequest: PlaybackRequest?
+
+    enum PlaybackRequest {
+        case catalog([Track], index: Int, openQueue: Bool)
+        case current(UUID, pause: Bool)
+        case next(skipping: Int)
+        case history(Track)
+        case queued(UUID)
+        case autoplay(PlaybackQueue.Entry)
+    }
     @Published private(set) var preparingCast = false
     private let dlna = DLNAPlaybackSession()
     @Published private(set) var receiverVolume: Double?
@@ -809,7 +846,7 @@ enum SavedServer {
     private var volumeWriter: Task<Void, Never>?
     private var player = AVQueuePlayer()
     private struct MacUpcoming {
-        let index: Int
+        let entry: PlaybackQueue.Entry
         let item: AVPlayerItem
         let overlap: AVQueuePlayer?
     }
@@ -822,7 +859,7 @@ enum SavedServer {
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var itemObserver: NSKeyValueObservation?
-    @Published private var audioLevels: (request: WaveformRequest, trace: AudioLevelTrace)?
+    @Published private var audioLevels: (request: WaveformRequest, trace: AudioLevelTrace, complete: Bool)?
     private var playbackObserver: NSKeyValueObservation?
 
     fileprivate struct WaveformRequest: Hashable {
@@ -831,7 +868,7 @@ enum SavedServer {
     }
 
     fileprivate var waveformRequest: WaveformRequest? {
-        guard let current else { return nil }
+        guard let current, renderer == nil ? macCurrentItem != nil : dlna.relay != nil else { return nil }
         if current.localURL != nil { return WaveformRequest(trackID: current.id, serverID: nil) }
         guard let server else { return nil }
         return WaveformRequest(trackID: current.id, serverID: server.historyKey)
@@ -843,7 +880,21 @@ enum SavedServer {
     }
 
     fileprivate func prepareAudioLevels(for request: WaveformRequest) async {
-        guard audioLevels?.request != request, waveformRequest == request, let track = current else { return }
+        guard waveformRequest == request, let track = current,
+              audioLevels?.request != request || audioLevels?.complete != true else { return }
+        let publish: @Sendable (AudioLevelTrace) async -> Void = { [weak self] trace in
+            await self?.publishAudioLevels(trace, for: request)
+        }
+        var usedBufferedOpening = false
+        if let relay = dlna.relay {
+            let buffered = await relay.waveform(publishPreview: publish)
+            if let trace = buffered.trace {
+                publishAudioLevels(trace, for: request, complete: buffered.complete)
+                if buffered.complete { return }
+                usedBufferedOpening = true
+            }
+        }
+        guard !Task.isCancelled, waveformRequest == request else { return }
         let trace: AudioLevelTrace?
         if let url = track.localURL {
             trace = await AudioLevelTrace.sample(url)
@@ -852,14 +903,29 @@ enum SavedServer {
                   let url = server?.url("stream", ["id": track.id, "format": "raw"]) else { return }
             if let bitRate = track.bitRate,
                Double(bitRate) * 125 * duration > Double(AudioLevelTrace.maximumBytes) { return }
-            trace = await AudioLevelTrace.sampleStream(url)
+            let initial = await AudioLevelTrace.sampleStream(url, publishPreview: usedBufferedOpening ? nil : publish)
+            if let initial { trace = initial }
+            else {
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                guard waveformRequest == request else { return }
+                trace = await AudioLevelTrace.sampleStream(url)
+            }
         }
-        guard let trace, !Task.isCancelled, waveformRequest == request else { return }
-        audioLevels = (request, trace)
+        if let trace { publishAudioLevels(trace, for: request, complete: true) }
     }
+
+    private func publishAudioLevels(_ trace: AudioLevelTrace, for request: WaveformRequest, complete: Bool = false) {
+        guard !Task.isCancelled, waveformRequest == request,
+              complete || audioLevels?.request != request || audioLevels?.complete != true else { return }
+        audioLevels = (request, trace, complete)
+    }
+    private let checkpointDefaults: UserDefaults?
+    private var pendingCheckpoint: PlaybackCheckpoint?
+    private var restoringCheckpoint = false
+    private var lastCheckpointWrite: ContinuousClock.Instant?
     private var attemptedRestore = false
     private var recordedCurrentTrack = false
-    var current: Track? { index.flatMap { queue.indices.contains($0) ? queue[$0] : nil } }
+    var current: Track? { playbackQueue.current?.track }
     var sourceDetails: AudioStreamDetails? {
         guard let current else { return nil }
         return AudioStreamDetails(
@@ -877,7 +943,7 @@ enum SavedServer {
         return macCurrentItem == nil ? nil : macStreamDetails
     }
 
-    var firstUpcoming: Int { index.map { $0 + 1 } ?? 0 }
+    var firstUpcoming: Int { playbackQueue.firstUpcoming }
 
     var autoplayPreview: ArraySlice<RelatedTrack> {
         guard repeatMode == .off else { return [] }
@@ -886,12 +952,19 @@ enum SavedServer {
     var macAudioPlayer: AVPlayer { player }
     var canStartPlayback: Bool { (!outputBusy || preparingCast) && !restoringOutput }
     var canSelectOutput: Bool { !outputBusy || preparingCast }
+    var canRequestPlayback: Bool { canStartPlayback || deferringPlaybackRequests }
+    private var pendingSkipCount: Int {
+        if case let .next(skipping) = pendingPlaybackRequest { return skipping + 1 }
+        return 0
+    }
     var canAdvance: Bool {
-        guard !queue.isEmpty, canStartPlayback else { return false }
-        return firstUpcoming < queue.count || repeatMode == .all || (repeatMode == .off && !autoplayTracks.isEmpty)
+        canRequestPlayback && nextPlaybackEntry(automatic: false, skipping: pendingSkipCount) != nil
     }
 
-    init() {
+    init(checkpointDefaults: UserDefaults? = nil) {
+        self.checkpointDefaults = checkpointDefaults
+        pendingCheckpoint = checkpointDefaults?.data(forKey: PlaybackCheckpoint.key)
+            .flatMap { try? JSONDecoder().decode(PlaybackCheckpoint.self, from: $0) }
         restoringOutput = preferredOutput != nil
         if let data = UserDefaults.standard.data(forKey: "local-library"),
            let tracks = try? JSONDecoder().decode([Track].self, from: data) { files = tracks }
@@ -908,6 +981,44 @@ enum SavedServer {
                 self.endMacTrack()
             }
         }
+        restorePlaybackCheckpoint()
+    }
+
+    private func restorePlaybackCheckpoint() {
+        guard playbackQueue.entries.isEmpty, var snapshot = pendingCheckpoint,
+              snapshot.serverID == server?.historyKey else { return }
+        pendingCheckpoint = nil
+        restoringCheckpoint = true
+        defer { restoringCheckpoint = false }
+        let imported = Set(files.map(\.id))
+        let includesServerTracks = snapshot.serverID != nil
+        snapshot.queue.removeUnavailable { track in
+            if let local = track.localURL {
+                return imported.contains(track.id) && FileManager.default.isReadableFile(atPath: local.path)
+            }
+            return includesServerTracks
+        }
+        playbackQueue = snapshot.queue
+        length = current?.duration ?? 0
+        let restoredPosition = PlaybackDiagnostics.validPosition(snapshot.position) ?? 0
+        position = current == nil ? 0 : (length > 0 ? min(length, restoredPosition) : restoredPosition)
+        repeatMode = snapshot.repeatMode
+        shuffleEnabled = snapshot.shuffle
+    }
+
+    func savePlaybackCheckpoint(force: Bool = true) {
+        guard let checkpointDefaults, !restoringCheckpoint,
+              pendingCheckpoint == nil || !queue.isEmpty else { return }
+        let now = ContinuousClock.now
+        if !force, let lastCheckpointWrite, lastCheckpointWrite.duration(to: now) < .seconds(5) { return }
+        let containsServerTracks = queue.contains { $0.track.localURL == nil }
+        guard !containsServerTracks || server != nil else { return }
+        let snapshot = PlaybackCheckpoint(queue: playbackQueue, serverID: containsServerTracks ? server?.historyKey : nil,
+            position: PlaybackDiagnostics.validPosition(position) ?? 0, repeatMode: repeatMode, shuffle: shuffleEnabled)
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        checkpointDefaults.set(data, forKey: PlaybackCheckpoint.key)
+        pendingCheckpoint = nil
+        lastCheckpointWrite = now
     }
 
     private func attachMacObservers() {
@@ -918,12 +1029,13 @@ enum SavedServer {
             forInterval: CMTime(seconds: 0.06, preferredTimescale: 600), queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.renderer == nil, !self.outputBusy else { return }
+                guard let self, self.renderer == nil, !self.outputBusy, self.macCurrentItem != nil else { return }
                 self.adoptGaplessItem()
                 let time = self.player.currentTime().seconds
                 if time.isFinite { self.position = max(0, time) }
                 self.applyCrossfade(at: time)
-                if let duration = self.player.currentItem?.duration.seconds, duration.isFinite, duration > 0 {
+                if let duration = self.player.currentItem?.duration.seconds,
+                   duration.isFinite, duration > 0, duration != self.length {
                     self.length = duration
                 }
             }
@@ -931,8 +1043,9 @@ enum SavedServer {
         playbackObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in
                 guard let self, self.renderer == nil, !self.outputBusy else { return }
-                self.playing = self.player.timeControlStatus != .paused
-                if self.player.timeControlStatus == .playing { self.recordListening() }
+                let status = self.player.timeControlStatus
+                if self.playing != (status != .paused) { self.playing = status != .paused }
+                if status == .playing { self.recordListening() }
             }
         }
     }
@@ -1085,7 +1198,11 @@ enum SavedServer {
     }
 
     func connect(_ candidate: Server, remember: Bool) async throws {
+        guard !restoring else { throw MusicError(message: "Wait for the current server connection to finish.") }
+        restoring = true
+        defer { restoring = false }
         let ping = try await candidate.request("ping")
+        try Task.checkCancellation()
         guard !outputBusy else { throw MusicError(message: "Wait for the current playback change to finish.") }
         if remember {
             try await Task.detached { try SavedServer.save(candidate) }.value
@@ -1110,6 +1227,7 @@ enum SavedServer {
         defer { restoring = false }
         do {
             let ping = try await selected.pingForReconnect()
+            try Task.checkCancellation()
             guard !outputBusy else { throw MusicError(message: "Wait for the current playback change to finish.") }
             try await Task.detached { try SavedServer.save(selected) }.value
             profile = selected
@@ -1121,6 +1239,9 @@ enum SavedServer {
     }
 
     func forget(_ selected: Server) async throws {
+        guard !restoring else { throw MusicError(message: "Wait for the current server connection to finish.") }
+        restoring = true
+        defer { restoring = false }
         try await Task.detached { try SavedServer.forget(selected) }.value
         if profile?.historyKey == selected.historyKey { profile = nil }
         otherServers.removeAll { $0.historyKey == selected.historyKey }
@@ -1153,6 +1274,7 @@ enum SavedServer {
         favoriteOverrides = [:]
         ratingOverrides = [:]
         notice = nil
+        restorePlaybackCheckpoint()
         revision += 1
     }
 
@@ -1164,7 +1286,10 @@ enum SavedServer {
         homeReleaseProgress = nil
     }
 
-    func loadHomeReleases(refresh: Bool = false) async {
+    func loadHomeReleases(refresh: Bool = false, defaults: UserDefaults = .standard,
+                          lookup: @escaping ReleaseLookup = { artists, server, albums in
+        try await ReleaseCatalog.shared.recentReleases(for: artists, on: server, ownedAlbums: albums)
+    }) async {
         guard let server, !checkingHomeReleases else { return }
         let scan = UUID()
         homeReleaseScan = scan
@@ -1173,13 +1298,14 @@ enum SavedServer {
         homeReleaseProgress = nil
         defer {
             if homeReleaseScan == scan {
+                if Task.isCancelled { homeReleasesIncomplete = true }
                 checkingHomeReleases = false
                 homeReleaseProgress = nil
             }
         }
 
         let cacheKey = "new-release-albums:" + server.historyKey
-        let cached = UserDefaults.standard.data(forKey: cacheKey)
+        let cached = defaults.data(forKey: cacheKey)
             .flatMap { try? JSONDecoder().decode(ReleaseSnapshot.self, from: $0) }
         let savedReleases = cached?.releases.filter { $0.date.isRecent() } ?? []
         if homeReleases.isEmpty {
@@ -1203,13 +1329,16 @@ enum SavedServer {
             let name = ReleaseCatalog.normalizedName($0.name)
             return !name.isEmpty && name != "various artists" && name != "[unknown]"
         }
-        let artistKeys = artists.map { "\($0.id)|\($0.musicBrainzId ?? $0.name)" }.sorted()
+        func key(_ artist: Artist) -> String { "\(artist.id)|\(artist.musicBrainzId ?? artist.name)" }
+        let artistKeys = Set(artists.map(key)).sorted()
         let sameArtists = cached?.artists == artistKeys
         let former = sameArtists ? savedReleases : []
+        let progress = sameArtists ? cached?.progress : nil
         if cached != nil && !sameArtists {
-            homeReleases = HomeRelease.merge(albums: local ?? [], catalog: [])
+            let visibleAlbums = local ?? homeReleases.compactMap(\.album).filter { $0.releaseDate.isRecent() }
+            homeReleases = HomeRelease.merge(albums: visibleAlbums, catalog: [])
         }
-        if !refresh, let cached, sameArtists, Date.now.timeIntervalSince(cached.savedAt) < 21600 {
+        if !refresh, let cached, sameArtists, progress == nil, Date.now.timeIntervalSince(cached.savedAt) < 21600 {
             homeReleasesIncomplete = local == nil
             return
         }
@@ -1224,14 +1353,28 @@ enum SavedServer {
         }
 
         let scanStarted = Date.now
-        let albums = local ?? []
+        let albums = local ?? homeReleases.compactMap(\.album).filter { $0.releaseDate.isRecent() }
+        var remaining = (progress?.remaining ?? Set(artistKeys)).intersection(artistKeys)
+        var planned = remaining
+        let outstanding = ordered.filter { planned.remove(key($0)) != nil }
         let batchSize = 40
-        let batches = stride(from: 0, to: ordered.count, by: batchSize).map {
-            Array(ordered[$0..<min($0 + batchSize, ordered.count)])
+        let batches = stride(from: 0, to: outstanding.count, by: batchSize).map {
+            Array(outstanding[$0..<min($0 + batchSize, outstanding.count)])
         }
-        var releases: [ArtistRelease] = []
-        var coveredArtists = 0
-        homeReleaseProgress = (0, ordered.count)
+        var releases = progress?.matches.filter { $0.date.isRecent() } ?? []
+        homeReleaseProgress = (artistKeys.count - remaining.count, artistKeys.count)
+
+        func saveProgress() {
+            var seen = Set<UUID>()
+            releases = releases.filter { seen.insert($0.id).inserted }
+            let visible = (remaining.isEmpty ? releases : releases + former)
+            homeReleases = HomeRelease.merge(albums: albums, catalog: visible)
+            seen.removeAll()
+            let snapshot = ReleaseSnapshot(artists: artistKeys, savedAt: .now,
+                releases: visible.filter { seen.insert($0.id).inserted },
+                progress: remaining.isEmpty ? nil : .init(remaining: remaining, matches: releases))
+            if let data = try? JSONEncoder().encode(snapshot) { defaults.set(data, forKey: cacheKey) }
+        }
 
         func collect(_ batches: [[Artist]]) async -> [[Artist]] {
             var failed: [[Artist]] = []
@@ -1239,9 +1382,7 @@ enum SavedServer {
                 var pending = batches.makeIterator()
                 func submit(_ batch: [Artist]) {
                     group.addTask {
-                        let entries = try? await ReleaseCatalog.shared.recentReleases(
-                            for: batch, on: server, ownedAlbums: albums
-                        )
+                        let entries = try? await lookup(batch, server, albums)
                         return (batch, entries)
                     }
                 }
@@ -1253,9 +1394,9 @@ enum SavedServer {
                     }
                     if let entries {
                         releases += entries
-                        coveredArtists += batch.count
-                        homeReleaseProgress = (coveredArtists, ordered.count)
-                        homeReleases = HomeRelease.merge(albums: albums, catalog: releases + former)
+                        remaining.subtract(batch.map(key))
+                        homeReleaseProgress = (artistKeys.count - remaining.count, artistKeys.count)
+                        saveProgress()
                     } else {
                         failed.append(batch)
                     }
@@ -1265,6 +1406,7 @@ enum SavedServer {
             return failed
         }
 
+        saveProgress()
         let failed = await collect(batches)
         guard homeReleaseScan == scan, !Task.isCancelled else { return }
         if !failed.isEmpty, failed.count < batches.count {
@@ -1276,19 +1418,12 @@ enum SavedServer {
             _ = await collect(retryBatches)
         }
         guard homeReleaseScan == scan, !Task.isCancelled else { return }
-        let incomplete = coveredArtists < ordered.count
-        homeReleases = HomeRelease.merge(albums: albums, catalog: incomplete ? releases + former : releases)
-        homeReleasesIncomplete = incomplete || local == nil
+        homeReleasesIncomplete = !remaining.isEmpty || local == nil
+        let coveredArtists = artistKeys.count - remaining.count
         let seconds = Date.now.timeIntervalSince(scanStarted)
         Logger(subsystem: "local.soundshelf.player", category: "releases").notice(
-            "Release scan covered \(coveredArtists, privacy: .public)/\(ordered.count, privacy: .public) artists in \(seconds, privacy: .public) seconds"
+            "Release scan covered \(coveredArtists, privacy: .public)/\(artistKeys.count, privacy: .public) artists in \(seconds, privacy: .public) seconds"
         )
-        if !incomplete {
-            var seen = Set<UUID>()
-            let saved = ReleaseSnapshot(artists: artistKeys, savedAt: .now,
-                                        releases: releases.filter { seen.insert($0.id).inserted })
-            if let data = try? JSONEncoder().encode(saved) { UserDefaults.standard.set(data, forKey: cacheKey) }
-        }
     }
 
     private func resetNavigation() {
@@ -1299,7 +1434,7 @@ enum SavedServer {
     }
 
     var savableQueue: [Track] {
-        let active = Array(queue.dropFirst(index ?? 0))
+        let active = queue.dropFirst(index ?? 0).map(\.track)
         return server != nil && active.allSatisfy { $0.localURL == nil } ? active : []
     }
 
@@ -1371,7 +1506,7 @@ enum SavedServer {
     }
 
     private func clearRemotePlayback() {
-        guard queue.contains(where: { $0.localURL == nil }) else { return }
+        guard queue.contains(where: { $0.track.localURL == nil }) else { return }
         resetAutoplay()
         clearNextCast()
         stopRelay()
@@ -1387,31 +1522,25 @@ enum SavedServer {
         playing = false
         player.removeAllItems()
         macCurrentItem = nil
-        queue = []
-        index = nil
+        playbackQueue = PlaybackQueue()
         position = 0
         length = 0
+        savePlaybackCheckpoint()
     }
 
     func play(_ tracks: [Track], at index: Int = 0) {
-        guard canStartPlayback, tracks.indices.contains(index), let url = playableURL(for: tracks[index]) else { return }
-        resetAutoplay()
-        if shuffleEnabled {
-            queue = Array(tracks.prefix(index + 1)) + tracks.dropFirst(index + 1).shuffled()
-        } else {
-            queue = tracks
-        }
-        start(index, url: url)
+        requestPlayback(.catalog(tracks, index: index, openQueue: false))
     }
 
     func enqueue(_ tracks: [Track], next: Bool = false) {
         guard !tracks.isEmpty else { return }
         let shouldStart = waitingForAutoplay
-        let insertion = next ? firstUpcoming : queue.count
         resetAutoplay()
-        queue.insert(contentsOf: shuffleEnabled && !next ? tracks.shuffled() : tracks, at: insertion)
+        let additions = shuffleEnabled && !next ? tracks.shuffled() : tracks
+        playbackQueue.insert(additions.map { PlaybackQueue.Entry(track: $0) }, next: next)
+        savePlaybackCheckpoint()
         showQueue = true
-        if shouldStart { start(firstUpcoming) }
+        if shouldStart { advanceQueue(automatic: false) }
         else {
             prepareAutoplay()
             prepareNextCast()
@@ -1423,14 +1552,9 @@ enum SavedServer {
         enqueue([track], next: true)
     }
 
-    func changeUpcoming(at source: Int, to destination: Int?) {
-        guard source >= firstUpcoming, queue.indices.contains(source) else { return }
-        if let destination {
-            guard destination >= firstUpcoming, queue.indices.contains(destination), source != destination else { return }
-            queue.insert(queue.remove(at: source), at: destination)
-        } else {
-            queue.remove(at: source)
-        }
+    func changeUpcoming(_ id: UUID, by offset: Int?) {
+        guard playbackQueue.changeUpcoming(id, by: offset) else { return }
+        savePlaybackCheckpoint()
         resetAutoplay()
         prepareAutoplay()
         prepareNextCast()
@@ -1447,36 +1571,71 @@ enum SavedServer {
 
     func toggleShuffle() {
         shuffleEnabled.toggle()
-        guard shuffleEnabled, queue.count - firstUpcoming > 1 else { return }
-        let upcoming = queue[firstUpcoming...].shuffled()
-        queue.replaceSubrange(firstUpcoming..., with: upcoming)
+        if shuffleEnabled { playbackQueue.shuffleUpcoming() }
+        savePlaybackCheckpoint()
+        guard shuffleEnabled else { return }
         resetAutoplay()
         prepareNextCast()
         prepareMacUpcoming()
     }
 
     func startRadio(_ seed: Track) {
-        guard seed.localURL == nil, server != nil, canStartPlayback else { return }
-        play([seed])
-        showQueue = true
+        guard seed.localURL == nil, server != nil else { return }
+        requestPlayback(.catalog([seed], index: 0, openQueue: true))
     }
 
-    func replayFromHistory(_ track: Track) {
+    func requestPlayback(_ choice: PlaybackRequest) {
+        if deferringPlaybackRequests {
+            pendingPlaybackRequest = choice
+            return
+        }
+        guard canStartPlayback else { return }
+        switch choice {
+        case .catalog(let tracks, let index, let openQueue):
+            guard tracks.indices.contains(index), let url = playableURL(for: tracks[index]) else { return }
+            resetAutoplay()
+            playbackQueue.replace(with: tracks, startingAt: index, shuffle: shuffleEnabled)
+            start(queue[index], url: url)
+            if openQueue { showQueue = true }
+        case .current(let id, let pause):
+            guard playbackQueue.currentID == id, (playing || preparingCast) != pause else { return }
+            toggle()
+        case .next(let offset):
+            advanceQueue(automatic: false, skipping: offset)
+        case .history(let track):
+            replayFromHistory(track)
+        case .queued(let id):
+            guard let target = playbackQueue.index(of: id) else { return }
+            if id != playbackQueue.currentID { start(queue[target]) }
+            else if !playing && !preparingCast { toggle() }
+        case .autoplay(let entry):
+            if let offset = autoplayTracks.firstIndex(where: { $0.entry.id == entry.id }) {
+                playAutoplayTrack(at: offset)
+            } else if playbackQueue.index(of: entry.id) != nil {
+                requestPlayback(.queued(entry.id))
+            } else {
+                replayFromHistory(entry.track)
+            }
+        }
+    }
+
+    private func replayFromHistory(_ track: Track) {
         guard canStartPlayback, let url = playableURL(for: track) else { return }
-        let target = firstUpcoming
         resetAutoplay()
-        queue.insert(track, at: target)
-        start(target, url: url)
+        let entry = PlaybackQueue.Entry(track: track)
+        playbackQueue.insert([entry], next: true)
+        start(entry, url: url)
     }
 
-    func start(_ index: Int) {
-        guard canStartPlayback, queue.indices.contains(index), let url = playableURL(for: queue[index]) else { return }
-        start(index, url: url)
+    private func start(_ entry: PlaybackQueue.Entry) {
+        guard canStartPlayback, let url = playableURL(for: entry.track) else { return }
+        start(entry, url: url)
     }
 
     private func playableURL(for track: Track) -> URL? {
         if let file = track.localURL {
-            guard FileManager.default.isReadableFile(atPath: file.path) else {
+            guard files.contains(where: { $0.id == track.id }),
+                  FileManager.default.isReadableFile(atPath: file.path) else {
                 notice = "This audio file is no longer available."
                 return nil
             }
@@ -1485,17 +1644,17 @@ enum SavedServer {
         return server?.url("stream", ["id": track.id])
     }
 
-    private func start(_ index: Int, url: URL) {
-        let track = queue[index]
-        self.index = index
+    private func start(_ entry: PlaybackQueue.Entry, url: URL) {
+        guard playbackQueue.select(entry.id) else { return }
         position = 0
-        length = track.duration ?? 0
+        length = entry.track.duration ?? 0
+        savePlaybackCheckpoint()
         recordedCurrentTrack = false
         waitingForAutoplay = false
         if let renderer {
-            cast(track, origin: url, to: renderer)
+            cast(entry.track, origin: url, to: renderer)
         } else {
-            startMac(index, url: url)
+            startMac(url, at: 0)
         }
         prepareAutoplay()
     }
@@ -1550,7 +1709,7 @@ enum SavedServer {
         if let fadeBeginning, let overlap = macUpcoming?.overlap, let upcoming = macUpcoming {
             let progress = min(1, max(0, (position - fadeBeginning) / fadeDuration))
             player.volume = macGain(current) * Float(cos(progress * .pi / 2))
-            overlap.volume = macGain(queue.indices.contains(upcoming.index) ? queue[upcoming.index] : nil)
+            overlap.volume = macGain(upcoming.entry.track)
                 * Float(sin(progress * .pi / 2))
         } else {
             player.volume = macGain(current)
@@ -1574,26 +1733,25 @@ enum SavedServer {
 
     private func prepareMacUpcoming() {
         guard renderer == nil, let macCurrentItem, player.currentItem === macCurrentItem,
-              let index, macTransition != .standard else { return }
-        let next: Int?
-        if repeatMode == .one { next = index }
-        else if queue.indices.contains(index + 1) { next = index + 1 }
-        else if repeatMode == .all, !queue.isEmpty { next = 0 }
-        else { next = nil }
+              macTransition != .standard else { return }
+        let next = nextPlaybackEntry(automatic: true)
+        let crossfade = macTransition == .crossfade && !player.isExternalPlaybackActive
+        if let next, let pending = macUpcoming, pending.entry.id == next.id,
+           (pending.overlap != nil) == crossfade { return }
         clearMacUpcoming()
-        guard let next, let url = playableURL(for: queue[next]) else { return }
+        guard let next, let url = playableURL(for: next.track) else { return }
         let item = AVPlayerItem(url: url)
         configureEqualizer(for: item)
-        if macTransition == .crossfade && !player.isExternalPlaybackActive {
+        if crossfade {
             let overlap = AVQueuePlayer(items: [item])
             overlap.actionAtItemEnd = .pause
             overlap.allowsExternalPlayback = false
             overlap.volume = 0
-            macUpcoming = MacUpcoming(index: next, item: item, overlap: overlap)
+            macUpcoming = MacUpcoming(entry: next, item: item, overlap: overlap)
         } else if player.canInsert(item, after: player.currentItem) {
             player.insert(item, after: player.currentItem)
             player.actionAtItemEnd = .advance
-            macUpcoming = MacUpcoming(index: next, item: item, overlap: nil)
+            macUpcoming = MacUpcoming(entry: next, item: item, overlap: nil)
         }
     }
 
@@ -1623,10 +1781,14 @@ enum SavedServer {
     private func adoptMacItem(_ pending: MacUpcoming) {
         macUpcoming = nil
         fadeBeginning = nil
-        index = pending.index
+        guard adoptUpcomingEntry(pending.entry) else {
+            finishTrack()
+            return
+        }
         macCurrentItem = pending.item
         position = pending.item.currentTime().seconds.isFinite ? pending.item.currentTime().seconds : 0
         length = current?.duration ?? 0
+        savePlaybackCheckpoint()
         recordedCurrentTrack = false
         observeMacItem(pending.item)
         updateMacVolume()
@@ -1654,9 +1816,9 @@ enum SavedServer {
         finishTrack()
     }
 
-    private func startMac(_ index: Int, url: URL, at time: Double = 0, autoplay: Bool = true) {
+    private func startMac(_ url: URL, at time: Double, autoplay: Bool = true) {
         clearMacUpcoming()
-        self.index = index
+        notice = nil
         updateMacVolume()
         let item = AVPlayerItem(url: url)
         configureEqualizer(for: item)
@@ -1664,7 +1826,7 @@ enum SavedServer {
         observeMacItem(item)
         player.removeAllItems()
         player.insert(item, after: nil)
-        if time > 0 { seek(time) }
+        if time > 0 { player.seek(to: CMTime(seconds: time, preferredTimescale: 600)) }
         if autoplay { player.play() }
         else { player.pause() }
         prepareMacUpcoming()
@@ -1679,6 +1841,8 @@ enum SavedServer {
                 guard let self, self.macCurrentItem === observed, self.renderer == nil else { return }
                 if status == .failed {
                     guard self.player.currentItem === observed else { return }
+                    self.player.pause()
+                    self.playing = false
                     self.notice = "Couldn’t play this track. Check the file format or server connection."
                 } else if let audio = try? await observed.asset.loadTracks(withMediaType: .audio).first {
                     let descriptions = try? await audio.load(.formatDescriptions)
@@ -1706,7 +1870,7 @@ enum SavedServer {
         if preparingCast { cancelCast(); return }
         guard canStartPlayback else { return }
         guard let current else {
-            start(0)
+            advanceQueue(automatic: false)
             return
         }
         if waitingForAutoplay { resetAutoplay() }
@@ -1719,6 +1883,11 @@ enum SavedServer {
         } else if playing {
             player.pause()
             macUpcoming?.overlap?.pause()
+        } else if macCurrentItem == nil || macCurrentItem?.status == .failed {
+            if let url = playableURL(for: current) {
+                startMac(url, at: position)
+                prepareAutoplay()
+            }
         } else {
             player.play()
             if fadeBeginning != nil { macUpcoming?.overlap?.play() }
@@ -1727,14 +1896,35 @@ enum SavedServer {
 
     func previous() {
         guard let index else { return }
-        if position > 3 || index == 0 { seek(0) } else { start(index - 1) }
+        if position > 3 || index == 0 { seek(0) } else { start(queue[index - 1]) }
     }
 
     func next() {
-        guard !outputBusy else { return }
-        if firstUpcoming < queue.count { start(firstUpcoming) }
-        else if repeatMode == .all { start(0) }
-        else { _ = playAutoplayTrack() }
+        guard canAdvance else { return }
+        requestPlayback(.next(skipping: pendingSkipCount))
+    }
+
+    private func nextPlaybackEntry(automatic: Bool, skipping offset: Int = 0) -> PlaybackQueue.Entry? {
+        playbackQueue.next(repeatMode: repeatMode, automatic: automatic, skipping: offset,
+                           autoplay: autoplayTracks.map(\.entry))
+    }
+
+    private func advanceQueue(automatic: Bool, skipping offset: Int = 0) {
+        guard (!automatic || !outputBusy), canStartPlayback,
+              let next = nextPlaybackEntry(automatic: automatic, skipping: offset) else { return }
+        if playbackQueue.index(of: next.id) != nil { start(next) }
+        else if let offset = autoplayTracks.firstIndex(where: { $0.entry.id == next.id }) {
+            playAutoplayTrack(at: offset)
+        }
+    }
+
+    private func adoptUpcomingEntry(_ entry: PlaybackQueue.Entry) -> Bool {
+        guard nextPlaybackEntry(automatic: true)?.id == entry.id else { return false }
+        if let offset = autoplayTracks.firstIndex(where: { $0.entry.id == entry.id }) {
+            autoplayTracks.remove(at: offset)
+            playbackQueue.insert([entry], next: true)
+        }
+        return playbackQueue.select(entry.id)
     }
 
     func adjustVolume(by amount: Double) {
@@ -1746,13 +1936,9 @@ enum SavedServer {
     }
 
     private func finishTrack() {
-        guard let index else { return }
-        if repeatMode == .one {
-            start(index)
-            return
-        }
-        if canAdvance {
-            next()
+        guard playbackQueue.currentID != nil else { return }
+        if canStartPlayback, nextPlaybackEntry(automatic: true) != nil {
+            advanceQueue(automatic: true)
             return
         }
         player.pause()
@@ -1760,6 +1946,7 @@ enum SavedServer {
         position = 0
         if renderer == nil { seek(0) }
         playing = false
+        savePlaybackCheckpoint()
         guard let current, current.localURL == nil, server != nil else { return }
         waitingForAutoplay = true
         prepareAutoplay()
@@ -1767,16 +1954,18 @@ enum SavedServer {
 
     @discardableResult
     func playAutoplayTrack(at offset: Int = 0) -> Bool {
-        guard !outputBusy, repeatMode == .off, autoplayTracks.indices.contains(offset),
+        guard canStartPlayback, repeatMode == .off, autoplayTracks.indices.contains(offset),
               let url = playableURL(for: autoplayTracks[offset].track) else { return false }
-        queue.append(contentsOf: autoplayTracks.prefix(offset + 1).map(\.track))
-        autoplayTracks.removeFirst(offset + 1)
-        start(queue.count - 1, url: url)
+        let chosen = autoplayTracks.remove(at: offset).entry
+        playbackQueue.insert([chosen], next: true)
+        start(chosen, url: url)
         return true
     }
 
     private func autoplayHistory(startingWith track: Track) -> [Track] {
-        [track] + history.lazy.filter { $0.id != track.id }.prefix(39)
+        let earlierQueue = queue.prefix(index ?? 0).reversed().map(\.track)
+        var seen = Set<String>()
+        return ([track] + history + earlierQueue).filter { seen.insert($0.id).inserted }
     }
 
     private func prepareAutoplay() {
@@ -1784,7 +1973,7 @@ enum SavedServer {
         let seed = autoplaySeed ?? track
         autoplaySeed = seed
         let recent = autoplayHistory(startingWith: track)
-        let upcoming = Array(queue.dropFirst(firstUpcoming))
+        let upcoming = queue.dropFirst(firstUpcoming).map(\.track)
         let validPreview = RecommendationRanking.withoutRepeats(autoplayTracks, seed: seed, recent: recent, queued: upcoming)
         if validPreview.count != autoplayTracks.count { autoplayTracks = validPreview }
         guard autoplayTask == nil, upcoming.count + autoplayTracks.count < 5 else { return }
@@ -1799,11 +1988,12 @@ enum SavedServer {
                 autoplayLoading = false
                 autoplayTask = nil
                 guard let current, current.localURL == nil else { return }
-                let queued = Array(queue.dropFirst(firstUpcoming)) + autoplayTracks.map(\.track)
+                let queued = queue.dropFirst(firstUpcoming).map(\.track) + autoplayTracks.map(\.track)
                 let fresh = RecommendationRanking.withoutRepeats(suggestions, seed: seed,
                     recent: autoplayHistory(startingWith: current), queued: queued)
                 autoplayTracks.append(contentsOf: fresh.prefix(max(0, 10 - queued.count)))
                 prepareNextCast()
+                prepareMacUpcoming()
                 advanceWaitingAutoplay()
             } catch {
                 guard !Task.isCancelled else { return }
@@ -1836,18 +2026,24 @@ enum SavedServer {
     }
 
     func seek(_ seconds: Double) {
-        guard current != nil, length > 0, !outputBusy else { return }
+        guard current != nil, length.isFinite, length > 0, seconds.isFinite, !outputBusy else { return }
         let target = min(max(0, seconds), length)
         if renderer != nil {
-            guard dlna.relay != nil else { position = target; return }
+            guard dlna.relay != nil else {
+                position = target
+                savePlaybackCheckpoint()
+                return
+            }
             sendOutput("Seek", fields: [("Unit", "REL_TIME"), ("Target", dlnaClock(target))]) {
                 self.position = target
                 if self.dlna.interruptedPosition != nil { self.dlna.interruptedPosition = target }
+                self.savePlaybackCheckpoint()
             }
         } else {
             clearMacUpcoming()
             position = target
             player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+            savePlaybackCheckpoint()
             prepareMacUpcoming()
         }
     }
@@ -1913,13 +2109,13 @@ enum SavedServer {
         addDiscoveredOutput(device)
     }
 
-    private func addDiscoveredOutput(_ device: DLNARenderer) {
+    func addDiscoveredOutput(_ device: DLNARenderer) {
         guard !Task.isCancelled else { return }
         outputVerifiedAt[device.rememberedID] = .now
         var currentOutputs = verifiedOutputs.filter { $0.rememberedID != device.rememberedID }
         currentOutputs.append(device)
         verifiedOutputs = currentOutputs.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        if renderer == nil, current == nil, !outputBusy, preferredOutput == device.rememberedID {
+        if renderer == nil, !playing, !preparingCast, !outputBusy, preferredOutput == device.rememberedID {
             restoringOutput = false
             activateOutput(device, prewake: false)
         }
@@ -1967,11 +2163,11 @@ enum SavedServer {
                 advanceWaitingAutoplay()
                 return
             }
-            guard let index, let current, let url = playableURL(for: current) else { return }
+            guard let current, let url = playableURL(for: current) else { return }
             if let destination {
                 if wasPlaying { cast(current, origin: url, to: destination, at: resumeAt) }
             } else {
-                startMac(index, url: url, at: resumeAt, autoplay: wasPlaying)
+                startMac(url, at: resumeAt, autoplay: wasPlaying)
             }
         }
         if dlna.hasPendingCleanup || playedHere {
@@ -2059,23 +2255,20 @@ enum SavedServer {
     }
 
     private func castResource(_ song: Track, fallback: URL? = nil) -> DLNAResource? {
-        guard let source = song.localURL ?? server?.url("stream", ["id": song.id, "format": "raw"]) ?? fallback else {
-            return nil
+        let source: URL?
+        if let local = song.localURL {
+            guard files.contains(where: { $0.id == song.id }) else { return nil }
+            source = local
+        } else {
+            source = server?.url("stream", ["id": song.id, "format": "raw"]) ?? fallback
         }
+        guard let source else { return nil }
         return DLNAResource(source: source, contentType: song.contentType, suffix: song.suffix)
-    }
-
-    private func nextCastIndex() -> Int? {
-        if repeatMode == .one { return index }
-        if queue.indices.contains(firstUpcoming) { return firstUpcoming }
-        if repeatMode == .all && !queue.isEmpty { return 0 }
-        return nil
     }
 
     private func prepareNextCast() {
         guard let renderer, dlna.relay != nil else { return }
-        let next = nextCastIndex().map { queue[$0] } ?? autoplayTracks.first?.track
-        guard let next, let resource = castResource(next) else {
+        guard let next = nextPlaybackEntry(automatic: true), let resource = castResource(next.track) else {
             clearNextCast()
             return
         }
@@ -2084,24 +2277,27 @@ enum SavedServer {
 
     private func updateReceiverQueue(_ device: DLNARenderer) async {
         guard dlna.hasQueueUpdate else { return }
+        deferringPlaybackRequests = true
         outputBusy = true
-        defer { if !Task.isCancelled { outputBusy = false } }
         await dlna.updateQueue(on: device)
+        finishDeferredReceiverCommand()
+    }
+
+    private func finishDeferredReceiverCommand() {
+        deferringPlaybackRequests = false
+        let choice = pendingPlaybackRequest
+        pendingPlaybackRequest = nil
+        guard !Task.isCancelled else { return }
+        outputBusy = false
+        if let choice { requestPlayback(choice) }
     }
 
     private func adoptReceiverTrack(_ armed: DLNAPlaybackSession.Upcoming, sample: DLNAPlaybackSample) -> Bool {
-        guard dlna.upcoming === armed, armed.relay != nil else { return false }
-        if let nextIndex = nextCastIndex(), queue[nextIndex].id == armed.track.id {
-            index = nextIndex
-        } else if nextCastIndex() == nil, autoplayTracks.first?.id == armed.track.id {
-            queue.append(autoplayTracks.removeFirst().track)
-            index = queue.count - 1
-        } else {
-            return false
-        }
-        guard dlna.adopt(armed) else { return false }
+        guard dlna.upcoming === armed, armed.relay != nil,
+              adoptUpcomingEntry(armed.entry), dlna.adopt(armed) else { return false }
         position = sample.position ?? 0
-        length = sample.duration.flatMap { $0 > 0 ? $0 : nil } ?? armed.track.duration ?? 0
+        length = sample.duration.flatMap { $0 > 0 ? $0 : nil } ?? armed.entry.track.duration ?? 0
+        savePlaybackCheckpoint()
         playing = sample.state == "PLAYING"
         dlna.interruptedPosition = nil
         recordedCurrentTrack = false
@@ -2113,12 +2309,13 @@ enum SavedServer {
     }
 
     private func cast(_ track: Track, origin: URL, to device: DLNARenderer, at resumeAt: Double = 0) {
-        guard let resource = castResource(track, fallback: origin) else { return }
+        guard let entry = playbackQueue.current, entry.track.id == track.id,
+              let resource = castResource(track, fallback: origin) else { return }
         outputBusy = true
         preparingCast = true
         playing = false
         notice = nil
-        dlna.start(track, resource: resource, on: device, at: resumeAt) { [weak self] result in
+        dlna.start(entry, resource: resource, on: device, at: resumeAt) { [weak self] result in
             guard let self else { return }
             outputBusy = false
             preparingCast = false
@@ -2133,7 +2330,9 @@ enum SavedServer {
                 dlna.relay?.noteReceiverProgress()
                 recordListening()
                 beginPolling(device, stream: confirmed.stream)
+                savePlaybackCheckpoint()
                 prepareNextCast()
+                prepareAutoplay()
             case let .failure(error):
                 notice = error.localizedDescription
             }
@@ -2144,6 +2343,45 @@ enum SavedServer {
         dlna.stopTransport()
     }
 
+    private func dropoutMark(at time: Date = .now) -> PlaybackDiagnostics.Mark? {
+        guard let current, let renderer else { return nil }
+        return PlaybackDiagnostics.Mark(time: time, title: current.title, artist: current.artist,
+            output: renderer.name, positionSeconds: PlaybackDiagnostics.validPosition(position),
+            playing: playing, stream: dlna.relay?.traceID)
+    }
+
+    private func captureDropout(_ trigger: PlaybackDiagnostics.Trigger, at time: Date = .now) {
+        guard let mark = dropoutMark(at: time), pendingDropoutReports.insert(trigger).inserted else { return }
+        Task { [weak self] in
+            defer { self?.pendingDropoutReports.remove(trigger) }
+            do {
+                try await Task.sleep(for: .seconds(3))
+                let report = PlaybackDiagnostics.shared.report(for: mark, trigger: trigger)
+                _ = try await Task.detached(priority: .utility) { try PlaybackDiagnostics.save(report) }.value
+            } catch {
+                playbackLog.error("Couldn’t save automatic dropout report. Error \((error as NSError).code).")
+            }
+        }
+    }
+
+    func markDropout(directory: URL? = nil) async {
+        guard canMarkDropout, let mark = dropoutMark() else { return }
+        capturingDropout = true
+        defer { capturingDropout = false }
+        do {
+            try await Task.sleep(for: .seconds(3))
+            let report = PlaybackDiagnostics.shared.report(for: mark)
+            let file = try await Task.detached(priority: .utility) {
+                try PlaybackDiagnostics.save(report, to: directory)
+            }.value
+            dropoutCapture = .success(file)
+        } catch is CancellationError {
+            return
+        } catch {
+            dropoutCapture = .failure(error)
+        }
+    }
+
     private func beginPolling(_ device: DLNARenderer, stream: URL) {
         let receiverName = device.name
         dlna.observe { [weak self] in
@@ -2152,6 +2390,8 @@ enum SavedServer {
             var stoppedSamples = 0
             var lastPositionSample = ContinuousClock.now
             var recordedAdvance = false
+            var lastObservedTransferFault = Date.distantPast
+            var loggedPositionReset = false
             var unconfirmedHandoffSince: ContinuousClock.Instant?
             let controlWarning = "Playback controls couldn’t reach \(receiverName). SoundShelf is still serving the track."
             while !Task.isCancelled {
@@ -2159,10 +2399,21 @@ enum SavedServer {
                 do {
                     try await Task.sleep(for: .seconds(missed >= 3 ? 3 : 1))
                     guard !outputBusy else { continue }
+                    if playing, let relay = dlna.relay,
+                       let fault = PlaybackDiagnostics.shared.recentTransferFault(stream: relay.traceID,
+                                                                                since: lastObservedTransferFault) {
+                        lastObservedTransferFault = fault.time
+                        captureDropout(fault.trigger, at: fault.time)
+                    }
                     let sample = try await device.playbackSample()
                     guard !Task.isCancelled else { return }
                     guard !outputBusy else { continue }
                     missed = 0
+                    let queued = dlna.armed.flatMap { item in
+                        item.stream.flatMap { sample.belongs(to: $0) ? item : nil }
+                    }
+                    PlaybackDiagnostics.shared.record(.receiverSample, stream: queued?.relay?.traceID ?? dlna.relay?.traceID,
+                        sample: sample, expected: queued?.stream ?? stream)
                     if notice == controlWarning { notice = nil }
                     if let armedCast = dlna.armed, let nextStream = armedCast.stream, sample.belongs(to: nextStream) {
                         let pausedAtStart = playing && sample.pausedBeforeProgress
@@ -2180,10 +2431,12 @@ enum SavedServer {
                             stoppedSamples = 0
                             lastPositionSample = .now
                             recordedAdvance = false
+                            loggedPositionReset = false
                             unconfirmedHandoffSince = nil
                             if pausedAtStart {
+                                captureDropout(.receiverPaused)
                                 dlna.interruptedPosition = 0
-                                notice = "(receiverName) paused before starting this track. Press Play to retry."
+                                notice = "\(receiverName) paused before starting this track. Press Play to retry."
                                 playbackLog.notice("Receiver paused before the queued track advanced.")
                             }
                         } else if sample.state == "PLAYING" {
@@ -2220,28 +2473,44 @@ enum SavedServer {
                                 finishTrack()
                                 return
                             }
+                            let traceID = dlna.relay?.traceID ?? "unknown"
+                            let reportedPosition = sample.position.map { clock($0) } ?? "missing"
+                            let trackMatch = sample.belongs(to: stream)
+                            playbackLog.notice("Stream \(traceID, privacy: .public) interrupted: state=\(sample.state ?? "missing", privacy: .public), position=\(reportedPosition, privacy: .public), expected URI matches=\(trackMatch, privacy: .public), resume position=\(clock(lastKnown), privacy: .public).")
                             dlna.interruptedPosition = lastKnown
                             position = lastKnown
+                            captureDropout(.receiverStopped)
                             notice = "\(device.name) stopped at \(clock(lastKnown)). Press Play to resume."
                         }
                     } else if sample.belongs(to: stream) {
                         stoppedSamples = 0
                         if let seconds = sample.position {
-                            if sample.state == "PLAYING", seconds > position, let relay = dlna.relay {
-                                relay.noteReceiverProgress()
-                                if !recordedAdvance {
-                                    playbackLog.notice("Stream \(relay.traceID, privacy: .public) playback advanced to \(seconds, privacy: .public)s.")
-                                    recordedAdvance = true
+                            if seconds == 0, position >= 3 {
+                                // The Denon can clear the clock before reporting that the current stream stopped.
+                                if !loggedPositionReset {
+                                    let priorPosition = clock(position)
+                                    playbackLog.notice("Receiver reset its clock to zero on the same stream at \(priorPosition, privacy: .public). Holding the last position.")
+                                    loggedPositionReset = true
                                 }
+                            } else {
+                                loggedPositionReset = false
+                                if sample.state == "PLAYING", seconds > position, let relay = dlna.relay {
+                                    relay.noteReceiverProgress()
+                                    if !recordedAdvance {
+                                        playbackLog.notice("Stream \(relay.traceID, privacy: .public) playback advanced to \(seconds, privacy: .public)s.")
+                                        recordedAdvance = true
+                                    }
+                                }
+                                position = seconds
+                                lastPositionSample = .now
                             }
-                            position = seconds
-                            lastPositionSample = .now
                         }
-                        if let duration = sample.duration, duration > 0 { length = duration }
+                        if let duration = sample.duration, duration > 0, duration != length { length = duration }
                         if sample.state == "PLAYING" {
                             dlna.interruptedPosition = nil
-                            playing = true
-                        } else if sample.state == "PAUSED_PLAYBACK" {
+                            if !playing { playing = true }
+                        } else if sample.state == "PAUSED_PLAYBACK", playing {
+                            captureDropout(.receiverPaused)
                             playing = false
                         }
                         await updateReceiverQueue(device)
@@ -2249,6 +2518,7 @@ enum SavedServer {
                 } catch {
                     guard !Task.isCancelled else { return }
                     missed += 1
+                    PlaybackDiagnostics.shared.record(.receiverPollFailed, stream: dlna.relay?.traceID)
                     if missed == 3 { notice = controlWarning }
                 }
             }
@@ -2258,9 +2528,10 @@ enum SavedServer {
     private func sendOutput(_ action: String, fields: [(String, String)] = [],
                             update: @escaping @MainActor () -> Void) {
         guard let renderer, !outputBusy else { return }
+        deferringPlaybackRequests = true
         outputBusy = true
         Task {
-            defer { outputBusy = false }
+            defer { finishDeferredReceiverCommand() }
             do {
                 try await dlna.control(action, fields: fields, on: renderer)
                 update()
@@ -2426,11 +2697,18 @@ struct AudioLevelTrace: Sendable {
         configuration.timeoutIntervalForResource = 30
         return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
     }()
-    let levels: [Float]
+    private static let previewBytes = 1024 * 1024
+    struct Window: Sendable {
+        let bands: SIMD4<Float>
+        let overall: Float
+    }
+
+    private let levels: [Window]
+    private let windowsPerSecond: Double
 
     static func sample(_ url: URL) async -> Self? {
         let task = Task.detached(priority: .utility) {
-            read(url, cancelled: { Task.isCancelled })
+            read(url, preview: false, cancelled: { Task.isCancelled })
         }
         return await withTaskCancellationHandler {
             await task.value
@@ -2439,21 +2717,41 @@ struct AudioLevelTrace: Sendable {
         }
     }
 
-    static func sampleStream(_ source: URL) async -> Self? {
+    static func sampleStream(_ source: URL, publishPreview: (@Sendable (Self) async -> Void)? = nil) async -> Self? {
+        if let publishPreview, let initial = await download(source, preview: true) {
+            if initial.complete { return initial.trace }
+            await publishPreview(initial.trace)
+        }
+        guard !Task.isCancelled else { return nil }
+        return await download(source, preview: false)?.trace
+    }
+
+    private static func download(_ source: URL, preview: Bool) async -> (trace: Self, complete: Bool)? {
         let download = AudioDownload()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let request = URLRequest(url: source, timeoutInterval: 10)
+                var request = URLRequest(url: source, timeoutInterval: 10)
+                if preview {
+                    request.setValue("bytes=0-\(previewBytes - 1)", forHTTPHeaderField: "Range")
+                    request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                }
                 let task = session.downloadTask(with: request) { url, response, error in
                     guard error == nil, let url, let response = response as? HTTPURLResponse,
-                          response.statusCode == 200, let mime = response.mimeType,
-                          mime.hasPrefix("audio/") || mime == "application/octet-stream",
+                          let mime = response.mimeType, mime.hasPrefix("audio/") || mime == "application/octet-stream",
                           let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
                           size > 0, size <= maximumBytes, !download.isCancelled else {
                         continuation.resume(returning: nil)
                         return
                     }
-                    continuation.resume(returning: read(url, cancelled: { download.isCancelled }))
+                    let range = response.value(forHTTPHeaderField: "Content-Range") ?? ""
+                    let isPrefix = preview && response.statusCode == 206 && range.hasPrefix("bytes 0-") && size <= previewBytes
+                    let complete = response.statusCode == 200 || (isPrefix && range == "bytes 0-\(size - 1)/\(size)")
+                    guard complete || isPrefix,
+                          let trace = read(url, preview: !complete, cancelled: { download.isCancelled }) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    continuation.resume(returning: (trace, complete))
                 }
                 task.priority = URLSessionTask.lowPriority
                 download.start(task)
@@ -2463,76 +2761,169 @@ struct AudioLevelTrace: Sendable {
         }
     }
 
-    private static func read(_ url: URL, cancelled: () -> Bool) -> Self? {
+    static func read(_ url: URL, preview: Bool, sampleLimit: Int? = nil, cancelled: () -> Bool) -> Self? {
         guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
         else { return nil }
         let format = file.processingFormat
         let rate = format.sampleRate
         guard (8_000...384_000).contains(rate), file.length > 0,
               Double(file.length) / rate <= maximumDuration else { return nil }
-        let framesPerSample = max(1, Int(rate / samplesPerSecond))
-        let capacity = AVAudioFrameCount(framesPerSample * 24)
+        let framesPerSample = max(1, Int((rate / samplesPerSecond).rounded()))
+        let capacity = AVAudioFrameCount(framesPerSample * (preview || sampleLimit != nil ? 8 : 24))
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
-        var levels: [Float] = []
+
+        let step = max(1, Int(rate / 32_000))
+        let cutoffs: SIMD4<Float> = [130, 550, 2_200, 0]
+        let scale = Float(2 * Double.pi * Double(step) / rate)
+        let smoothing = SIMD4<Float>(1 - exp(-cutoffs[0] * scale), 1 - exp(-cutoffs[1] * scale),
+                                     1 - exp(-cutoffs[2] * scale), 0)
+        let channelCount = Int(format.channelCount)
+        var filters = Array(repeating: SIMD4<Float>.zero, count: channelCount)
+        var levels: [Window] = []
         do {
-            while file.framePosition < file.length {
+            while file.framePosition < file.length, sampleLimit.map({ levels.count < $0 }) ?? true {
                 if cancelled() { return nil }
                 try file.read(into: buffer, frameCount: capacity)
                 let count = Int(buffer.frameLength)
                 guard count > 0, let channels = buffer.floatChannelData else { break }
                 for first in stride(from: 0, to: count, by: framesPerSample) {
                     let end = min(count, first + framesPerSample)
-                    var energy: Float = 0
+                    var energy = SIMD4<Float>.zero
+                    var totalEnergy: Float = 0
                     var samples = 0
-                    for channel in 0..<Int(format.channelCount) {
-                        for frame in stride(from: first, to: end, by: 4) {
+                    for channel in 0..<channelCount {
+                        var filter = filters[channel]
+                        for frame in stride(from: first, to: end, by: step) {
                             let amplitude = channels[channel][frame]
-                            energy += amplitude * amplitude
+                            filter += (SIMD4(repeating: amplitude) - filter) * smoothing
+                            let bands = SIMD4(filter[0], filter[1] - filter[0],
+                                              filter[2] - filter[1], amplitude - filter[2])
+                            energy += bands * bands
+                            totalEnergy += amplitude * amplitude
                             samples += 1
                         }
+                        filters[channel] = filter
                     }
-                    let rms = sqrt(energy / Float(max(1, samples)))
-                    levels.append(min(1, sqrt(rms) * 1.45))
+                    let divisor = Float(max(1, samples))
+                    let average = energy / divisor
+                    let bands = SIMD4(visibleLevel(average[0]), visibleLevel(average[1]),
+                                      visibleLevel(average[2]), visibleLevel(average[3]))
+                    let decibels = 10 * log10(max(1e-8, totalEnergy / divisor))
+                    let overall = min(1, max(0, (decibels + 36) / 31))
+                    levels.append(Window(bands: bands, overall: overall * overall))
                 }
             }
-        } catch { return nil }
-        return levels.isEmpty ? nil : Self(levels: levels)
+        } catch {
+            guard preview else { return nil }
+        }
+        return levels.isEmpty ? nil : Self(levels: levels, windowsPerSecond: rate / Double(framesPerSample))
     }
 
-    func level(at seconds: Double) -> Double {
-        let index = Int(max(0, seconds) * Self.samplesPerSecond)
-        guard levels.indices.contains(index) else { return 0 }
-        return Double(levels[index])
+    private static func visibleLevel(_ energy: Float) -> Float {
+        let decibels = 10 * log10(max(1e-8, energy))
+        return min(1, max(0, (decibels + 46) / 43))
     }
+
+    func window(at seconds: Double) -> Window? {
+        guard seconds.isFinite, seconds >= 0, seconds < Self.maximumDuration else { return nil }
+        let sample = seconds * windowsPerSecond
+        let index = Int(sample)
+        guard levels.indices.contains(index) else { return nil }
+        let current = levels[index]
+        let next = levels[min(index + 1, levels.count - 1)]
+        let fraction = Float(sample - Double(index))
+        return Window(bands: current.bands + (next.bands - current.bands) * fraction,
+                      overall: current.overall + (next.overall - current.overall) * fraction)
+    }
+}
+
+struct PlayingIndicatorClock {
+    private var sampledAt = ContinuousClock.now
+    private var sample = 0.0
+    private var correction = 0.0
+
+    mutating func sync(to position: Double, at now: ContinuousClock.Instant, easing: Bool) {
+        let difference = self.position(at: now) - position
+        correction = easing && abs(difference) <= 0.5 ? difference : 0
+        sample = position
+        sampledAt = now
+    }
+
+    func position(at now: ContinuousClock.Instant) -> Double {
+        let elapsed = sampledAt.duration(to: now).components
+        let seconds = max(0, Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18)
+        return max(0, sample + min(seconds, 1.5) + correction * max(0, 1 - seconds / 0.65))
+    }
+}
+
+enum PlayingIndicatorLevels {
+    static func bars(trace: AudioLevelTrace?, position: Double, animationTime: Double) -> [Float] {
+        if let trace, let current = trace.window(at: position) {
+            // Smooth over roughly one sample on each side of the interpolated playhead.
+            let early = trace.window(at: position - 0.025) ?? current
+            let late = trace.window(at: position + 0.025) ?? current
+            let bands = (early.bands + current.bands * 2 + late.bands) / 4
+            let center = (early.overall + current.overall * 2 + late.overall) / 4
+            return [center * (0.25 + 0.25 * bands[0]),
+                    center * (0.48 + 0.29 * bands[1]),
+                    center,
+                    center * (0.48 + 0.29 * bands[2]),
+                    center * (0.25 + 0.25 * bands[3])]
+        }
+        // A subdued pulse indicates playback while decoded samples are unavailable.
+        func pulse(_ phase: Double) -> Float {
+            Float(0.18 + 0.09 * sin(animationTime * 4.3 + phase))
+        }
+        return [pulse(0) * 0.5, pulse(0.9) * 0.7, pulse(1.35) * 1.25, pulse(1.8) * 0.7, pulse(2.7) * 0.5]
+    }
+}
+
+@MainActor private struct PlaybackPositionReader<Content: View>: View {
+    @ObservedObject var clock: PlaybackPosition
+    @ViewBuilder let content: (Double) -> Content
+
+    var body: some View { content(clock.seconds) }
 }
 
 private struct PlayingIndicator: View {
     let playing: Bool
-    let position: Double
+    let visible: Bool
+    let clock: PlaybackPosition
     let trace: AudioLevelTrace?
     var tint = selection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var positionSampledAt = ContinuousClock.now
+    @State private var playhead = PlayingIndicatorClock()
+
+    private var animating: Bool { playing && visible && !reduceMotion }
 
     var body: some View {
         Group {
-            if playing && !reduceMotion, let trace {
-                TimelineView(.animation(minimumInterval: 1.0 / 20)) { _ in
-                    let elapsed = positionSampledAt.duration(to: .now).components
-                    let seconds = min(1.5, Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18)
-                    HStack(spacing: 2) {
-                        ForEach(0..<4) { bar in
-                            let offset = (Double(bar) - 1.5) / AudioLevelTrace.samplesPerSecond
-                            Capsule().frame(width: 2, height: 4 + 11 * trace.level(at: position + seconds + offset))
+            if animating {
+                PlaybackPositionReader(clock: clock) { position in
+                    TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+                        let bars = PlayingIndicatorLevels.bars(trace: trace, position: playhead.position(at: .now),
+                            animationTime: timeline.date.timeIntervalSinceReferenceDate)
+                        Canvas { context, size in
+                            let width = 1.8
+                            let gap = 1.6
+                            let totalWidth = Double(bars.count) * width + Double(bars.count - 1) * gap
+                            var x = (size.width - totalWidth) / 2
+                            for bar in bars {
+                                let height = 2 + 16 * Double(bar)
+                                let rect = CGRect(x: x, y: (size.height - height) / 2, width: width, height: height)
+                                context.fill(Path(roundedRect: rect, cornerRadius: width / 2), with: .foreground)
+                                x += width + gap
+                            }
                         }
+                    }
+                    .onChange(of: position, initial: true) { old, new in
+                        playhead.sync(to: new, at: .now, easing: old != new)
                     }
                 }
             } else {
                 Image(systemName: "waveform").font(.system(size: 14, weight: .medium))
             }
         }
-        .onChange(of: position, initial: true) { positionSampledAt = .now }
-        .onChange(of: playing) { positionSampledAt = .now }
         .foregroundStyle(tint.opacity(playing ? 1 : 0.70))
         .frame(width: 19, height: 19)
         .accessibilityHidden(true)
@@ -2650,7 +3041,7 @@ private struct ButtonFeedback: ViewModifier {
     }
 }
 
-private struct QueueHint: ViewModifier {
+private struct ControlTooltip: ViewModifier {
     let label: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered = false
@@ -2736,6 +3127,7 @@ private struct MacOutput: Equatable {
 
 @MainActor struct Shelf: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appearsActive) private var windowActive
     @ObservedObject var library: Library
     @State private var importing = false
     @State private var connectionMode: ServerConnectionMode?
@@ -2745,7 +3137,6 @@ private struct MacOutput: Equatable {
     @State private var airPlayActive = false
     @State private var railHovered = false
 
-    @State private var opensLyrics = false
     private let railWidth: CGFloat = 56
     private let expandedRailWidth: CGFloat = 168
     private let railInset: CGFloat = 12
@@ -2764,8 +3155,16 @@ private struct MacOutput: Equatable {
     @State private var playhead = 0.0
     @FocusState private var queueFocus: QueueFocus?
 
+    private var libraryMotionVisible: Bool {
+        windowActive && !showingNowPlaying && connectionMode == nil && !showingPlaylistBuilder
+    }
+
+    private var waveformAnalysisRequest: Library.WaveformRequest? {
+        windowActive && library.playing && !reduceMotion ? library.waveformRequest : nil
+    }
+
     private enum QueueRow: Hashable {
-        case history(String), queued(Int), autoplay(String)
+        case history(String), queued(UUID), autoplay(UUID)
     }
 
     private struct QueueFocus: Hashable {
@@ -2780,6 +3179,7 @@ private struct MacOutput: Equatable {
                 ForEach(library.recentRoutes, id: \.key) { route in
                     let active = route.key == library.route.key
                     LibraryPage(library: library, route: route, active: active,
+                                motionVisible: active && libraryMotionVisible,
                                 connect: { connectionMode = .existing }, addFiles: { importing = true },
                                 buildPlaylist: { showingPlaylistBuilder = true })
                         .id(library.revision)
@@ -2795,13 +3195,18 @@ private struct MacOutput: Equatable {
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.19), value: library.route.key)
             .overlay(alignment: .top) {
                 if let notice = library.notice {
-                    HStack {
+                    let shape = RoundedRectangle(cornerRadius: 14)
+                    HStack(spacing: 12) {
                         Label(notice, systemImage: "exclamationmark.circle")
-                        Spacer()
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
                         Button("Dismiss") { library.notice = nil }
+                            .buttonStyle(SubtleButton())
                     }
                     .padding(12)
-                    .background(selection.opacity(0.12))
+                    .background(selection.opacity(0.12), in: shape)
+                    .background(surface, in: shape)
+                    .padding(.horizontal, 14)
                     .padding(.top, navigationHeight)
                 }
             }
@@ -2813,24 +3218,35 @@ private struct MacOutput: Equatable {
                     .padding(.leading, railInset)
                     .padding(.vertical, railInset)
             }
-            .overlay(alignment: .trailing) {
-                queuePanel(expanded: false) { library.showQueue = false }
-                    .frostedSurface(in: RoundedRectangle(cornerRadius: 22),
-                                    shade: chrome.opacity(0.55))
-                    .shadow(color: .black.opacity(0.24), radius: 13, y: 5)
-                    .padding(.trailing, 14)
-                    .padding(.top, 12)
-                    .padding(.bottom, playerClearance + 8)
-                    .offset(x: library.showQueue || reduceMotion ? 0 : 8)
-                    .opacity(library.showQueue ? 1 : 0)
-                    .allowsHitTesting(library.showQueue)
-                    .accessibilityHidden(!library.showQueue)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.19), value: library.showQueue)
-            }
             .clipped()
         }
         .overlay(alignment: .bottom) {
             transport.padding(.bottom, 14)
+        }
+        .overlay(alignment: .trailing) {
+            ZStack(alignment: .trailing) {
+                if library.showQueue {
+                    let shape = RoundedRectangle(cornerRadius: 22)
+                    queuePanel(expanded: false) { library.showQueue = false }
+                        .frostedSurface(in: shape, shade: chrome.opacity(0.55))
+                        .background {
+                            if !showingNowPlaying && connectionMode == nil {
+                                QueueOutsideClickRegion {
+                                    library.showQueue = false
+                                }
+                                .accessibilityHidden(true)
+                            }
+                        }
+                        .shadow(color: .black.opacity(0.24), radius: 13, y: 5)
+                        .padding(.trailing, 14)
+                        .padding(.top, 12)
+                        .padding(.bottom, playerClearance + 8)
+                        .transition(reduceMotion ? .identity : .offset(x: 8, y: 0).combined(with: .opacity))
+                }
+            }
+            .allowsHitTesting(library.showQueue)
+            .accessibilityHidden(!library.showQueue)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.19), value: library.showQueue)
         }
         .allowsHitTesting(!showingNowPlaying && connectionMode == nil)
         .disabled(showingNowPlaying || connectionMode != nil)
@@ -2860,8 +3276,8 @@ private struct MacOutput: Equatable {
                     Button(action: closePlayer) { Color.black.opacity(0.68) }
                         .buttonStyle(.plain)
                         .accessibilityHidden(true)
-                    NowPlaying(library: library, startsWithLyrics: opensLyrics,
-                               selectedOutput: selectedOutput, close: closePlayer,
+                    NowPlaying(library: library, selectedOutput: selectedOutput, close: closePlayer,
+                               motionVisible: windowActive && !showingPlaylistBuilder,
                                outputPicker: { dismiss in outputPicker(close: dismiss) },
                                queue: { queuePanel(expanded: true, close: {}) },
                                newPlaylist: { track in
@@ -2889,15 +3305,34 @@ private struct MacOutput: Equatable {
         } message: {
             Text("Save \(playlistDraft.count) \(playlistDraft.count == 1 ? "song" : "songs") to your music server.")
         }
-        .onChange(of: library.current?.id) { movingPlayhead = false }
-        .task(id: library.playing && !reduceMotion ? library.waveformRequest : nil) {
-            if library.playing && !reduceMotion, let request = library.waveformRequest {
+        .alert("Dropout Report", isPresented: Binding(
+            get: { library.dropoutCapture != nil },
+            set: { if !$0 { library.dropoutCapture = nil } }
+        )) {
+            if case .success(let file) = library.dropoutCapture {
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+            }
+            Button("Done", role: .cancel) {}
+        } message: {
+            if case .failure(let error) = library.dropoutCapture {
+                Text("Couldn’t save the dropout report. \(error.localizedDescription)")
+            } else {
+                Text("Saved playback details. You can find the report in Finder.")
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            library.savePlaybackCheckpoint()
+        }
+        .onChange(of: library.playbackQueue.currentID) { movingPlayhead = false }
+        .task(id: waveformAnalysisRequest) {
+            if let request = waveformAnalysisRequest {
                 await library.prepareAudioLevels(for: request)
             }
         }
         .task { await library.restore() }
         .task { await library.restoreOutput() }
-        .task {
+        .task(id: windowActive) {
+            guard windowActive else { return }
             while !Task.isCancelled {
                 let current = MacOutput.current()
                 if macOutput != current { macOutput = current }
@@ -3072,7 +3507,7 @@ private struct MacOutput: Equatable {
             .frostedSurface(in: Capsule())
             .keyboardShortcut("k")
             .accessibilityLabel("Show Queue")
-            .modifier(QueueHint(label: "Show Queue"))
+            .modifier(ControlTooltip(label: "Show Queue"))
             .opacity(library.showQueue ? 0 : 1)
             .allowsHitTesting(!library.showQueue)
             .accessibilityHidden(library.showQueue)
@@ -3097,13 +3532,13 @@ private struct MacOutput: Equatable {
     private let queueWidth: CGFloat = 282
 
     private func queuePanel(expanded: Bool, close: @escaping () -> Void) -> some View {
-        let queuedIDs = Set(library.queue.map(\.id))
+        let queuedIDs = Set(library.queue.map { $0.track.id })
         let recent = Array(library.history.lazy.filter { !queuedIDs.contains($0.id) }.prefix(6))
         let rows = recent.reversed().map { QueueRow.history($0.id) }
-            + library.queue.indices.map { QueueRow.queued($0) }
-            + library.autoplayPreview.map { QueueRow.autoplay($0.id) }
+            + library.queue.map { QueueRow.queued($0.id) }
+            + library.autoplayPreview.map { QueueRow.autoplay($0.entry.id) }
         func revealCurrent(_ scroll: ScrollViewProxy, moveFocus: Bool = true) {
-            let row = library.index.map(QueueRow.queued) ?? rows.first
+            let row = library.playbackQueue.currentID.map(QueueRow.queued) ?? rows.first
             if let row {
                 scroll.scrollTo(row, anchor: .top)
                 if moveFocus { queueFocus = QueueFocus(row: row, expanded: expanded) }
@@ -3125,7 +3560,7 @@ private struct MacOutput: Equatable {
                     }
                     .buttonStyle(SubtleButton())
                     .accessibilityLabel("Save Queue as Playlist")
-                    .modifier(QueueHint(label: "Save Queue as Playlist"))
+                    .modifier(ControlTooltip(label: "Save Queue as Playlist"))
                 }
                 if !expanded && library.showQueue { closeQueueButton(close) }
             }
@@ -3138,16 +3573,14 @@ private struct MacOutput: Equatable {
                             switch row {
                             case .history(let id):
                                 if let track = recent.first(where: { $0.id == id }) {
-                                    queueTrackRow(track, focus: focus, played: true) { library.replayFromHistory(track) }
+                                    queueTrackRow(track, focus: focus, played: true) { library.requestPlayback(.history(track)) }
                                 }
-                            case .queued(let index):
-                                queueItem(at: index, focus: focus)
+                            case .queued(let id):
+                                if let row = library.playbackQueue.index(of: id) { queueItem(at: row, focus: focus) }
                             case .autoplay(let id):
-                                if let pick = library.autoplayPreview.first(where: { $0.id == id }) {
+                                if let pick = library.autoplayPreview.first(where: { $0.entry.id == id }) {
                                     queueTrackRow(pick.track, focus: focus) {
-                                        if let offset = library.autoplayTracks.firstIndex(where: { $0.id == id }) {
-                                            library.playAutoplayTrack(at: offset)
-                                        }
+                                        library.requestPlayback(.autoplay(pick.entry))
                                     }
                                 }
                             }
@@ -3165,7 +3598,7 @@ private struct MacOutput: Equatable {
                     }
                 }
                 .onAppear { if expanded || library.showQueue { revealCurrent(scroll) } }
-                .onChange(of: library.index) { _, _ in
+                .onChange(of: library.playbackQueue.currentID) { _, _ in
                     if expanded || library.showQueue && !showingNowPlaying {
                         revealCurrent(scroll, moveFocus: queueFocus?.expanded == expanded)
                     }
@@ -3200,19 +3633,24 @@ private struct MacOutput: Equatable {
     }
 
     private func queueItem(at row: Int, focus: QueueFocus) -> some View {
-        let current = row == library.index
+        let entry = library.queue[row]
+        let current = entry.id == library.playbackQueue.currentID
         let upcoming = row >= library.firstUpcoming
-        return queueTrackRow(library.queue[row], focus: focus, current: current, played: !current && !upcoming) {
-            if current { library.toggle() }
-            else { library.start(row) }
+        let track = entry.track
+        return queueTrackRow(track, focus: focus, current: current, played: !current && !upcoming) {
+            if current {
+                library.requestPlayback(.current(entry.id, pause: library.playing || library.preparingCast))
+            } else {
+                library.requestPlayback(.queued(entry.id))
+            }
         }
         .contextMenu {
             if upcoming {
-                Button("Move Up") { library.changeUpcoming(at: row, to: row - 1) }
+                Button("Move Up") { library.changeUpcoming(entry.id, by: -1) }
                     .disabled(row == library.firstUpcoming)
-                Button("Move Down") { library.changeUpcoming(at: row, to: row + 1) }
+                Button("Move Down") { library.changeUpcoming(entry.id, by: 1) }
                     .disabled(row + 1 == library.queue.count)
-                Button("Remove from Queue") { library.changeUpcoming(at: row, to: nil) }
+                Button("Remove from Queue") { library.changeUpcoming(entry.id, by: nil) }
             }
         }
     }
@@ -3223,7 +3661,7 @@ private struct MacOutput: Equatable {
         }
         .buttonStyle(SubtleButton())
         .accessibilityLabel("Close Queue")
-        .modifier(QueueHint(label: "Close Queue"))
+        .modifier(ControlTooltip(label: "Close Queue"))
     }
 
     private func queueTrackRow(_ track: Track, focus: QueueFocus, current: Bool = false, played: Bool = false,
@@ -3238,9 +3676,12 @@ private struct MacOutput: Equatable {
                         if current {
                             ZStack {
                                 RoundedRectangle(cornerRadius: 9).fill(.black.opacity(0.59))
-                                PlayingIndicator(playing: library.playing, position: library.position,
-                                                 trace: library.currentAudioLevels, tint: .white)
-                                    .scaleEffect(1.30)
+                                PlayingIndicator(playing: library.playing,
+                                                 visible: focus.expanded
+                                                    ? windowActive && !showingPlaylistBuilder
+                                                    : library.showQueue && libraryMotionVisible,
+                                                 clock: library.playbackPosition, trace: library.currentAudioLevels, tint: .white)
+                                    .scaleEffect(1.12)
                             }
                             .allowsHitTesting(false)
                         }
@@ -3249,7 +3690,7 @@ private struct MacOutput: Equatable {
             }
             .buttonStyle(SubtleButton())
             .accessibilityHidden(true)
-            .disabled(!library.canStartPlayback)
+            .disabled(!library.canRequestPlayback)
             VStack(alignment: .leading, spacing: 4) {
                 Button(action: play) {
                     Text(track.title)
@@ -3263,12 +3704,12 @@ private struct MacOutput: Equatable {
                 .buttonStyle(TextLinkButton())
                 .accessibilityLabel("\(action) \(track.title)")
                 .accessibilityAddTraits(current ? .isSelected : [])
-                .disabled(!library.canStartPlayback)
-                .focusable(library.canStartPlayback)
+                .disabled(!library.canRequestPlayback)
+                .focusable(library.canRequestPlayback)
                 .focused($queueFocus, equals: focus)
                 .focusEffectDisabled()
                 .onKeyPress(.return) {
-                    guard library.canStartPlayback else { return .ignored }
+                    guard library.canRequestPlayback else { return .ignored }
                     play()
                     return .handled
                 }
@@ -3348,8 +3789,7 @@ private struct MacOutput: Equatable {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func openPlayer(lyrics: Bool = false) {
-        opensLyrics = lyrics
+    private func openPlayer() {
         showingNowPlaying = true
     }
 
@@ -3386,25 +3826,27 @@ private struct MacOutput: Equatable {
             .frame(width: sideWidth, alignment: .leading)
             VStack(spacing: 5) {
                 PlayerTransport(library: library, expanded: false)
-                HStack(spacing: 8) {
-                    Text(clock(movingPlayhead ? playhead : library.position))
-                        .frame(width: 44, alignment: .trailing)
-                    AccentSlider(value: Binding(
-                        get: { movingPlayhead ? playhead : library.position },
-                        set: { value in
-                            if movingPlayhead { playhead = value }
-                            else { library.seek(value) }
+                PlaybackPositionReader(clock: library.playbackPosition) { position in
+                    HStack(spacing: 8) {
+                        Text(clock(movingPlayhead ? playhead : position))
+                            .frame(width: 44, alignment: .trailing)
+                        AccentSlider(value: Binding(
+                            get: { movingPlayhead ? playhead : position },
+                            set: { value in
+                                if movingPlayhead { playhead = value }
+                                else { library.seek(value) }
+                            }
+                        ), range: 0...max(library.length, 1), label: "Playback Position", step: 1,
+                           smoothing: library.playing ? (library.renderer == nil ? 0.20 : 0.88) : 0) { editing in
+                            if editing { playhead = library.position }
+                            else { library.seek(playhead) }
+                            movingPlayhead = editing
                         }
-                    ), range: 0...max(library.length, 1), label: "Playback Position", step: 1,
-                       smoothing: library.playing ? (library.renderer == nil ? 0.20 : 0.88) : 0) { editing in
-                        if editing { playhead = library.position }
-                        else { library.seek(playhead) }
-                        movingPlayhead = editing
+                        .id(library.current?.id)
+                        .disabled(library.length <= 0 || library.outputBusy)
+                        Text(clock(library.length > 0 ? library.length : nil))
+                            .frame(width: 44, alignment: .leading)
                     }
-                    .id(library.current?.id)
-                    .disabled(library.length <= 0 || library.outputBusy)
-                    Text(clock(library.length > 0 ? library.length : nil))
-                        .frame(width: 44, alignment: .leading)
                 }
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(mutedText)
@@ -3417,7 +3859,7 @@ private struct MacOutput: Equatable {
             }
             .frame(maxWidth: .infinity)
             HStack(spacing: 14) {
-                Button { openPlayer(lyrics: true) } label: {
+                Button { openPlayer() } label: {
                     Image(systemName: "quote.bubble")
                         .font(.system(size: 15, weight: .medium))
                         .frame(width: 36, height: 36)
@@ -3452,6 +3894,53 @@ private struct MacOutput: Equatable {
         .frame(width: 650)
         .frostedSurface(in: RoundedRectangle(cornerRadius: 23), shade: chrome.opacity(0.22))
         .contentShape(RoundedRectangle(cornerRadius: 23))
+    }
+}
+
+private struct QueueOutsideClickRegion: NSViewRepresentable {
+    let dismiss: () -> Void
+
+    func makeNSView(context: Context) -> QueueOutsideClickView { QueueOutsideClickView() }
+
+    func updateNSView(_ view: QueueOutsideClickView, context: Context) {
+        view.dismiss = dismiss
+    }
+
+    static func dismantleNSView(_ view: QueueOutsideClickView, coordinator: ()) {
+        view.stopMonitoring()
+    }
+}
+
+private final class QueueOutsideClickView: NSView {
+    var dismiss: (() -> Void)?
+    private var clickMonitor: Any?
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        stopMonitoring()
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        // Observe clicks without laying a hit target over the scrollable page.
+        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            guard let self, let window, window === event.window, let content = window.contentView,
+                  content.bounds.contains(content.convert(event.locationInWindow, from: nil)),
+                  !bounds.contains(convert(event.locationInWindow, from: nil)),
+                  let dismiss else { return event }
+            dismiss()
+            return event
+        }
+    }
+
+    func stopMonitoring() {
+        if let clickMonitor {
+            NSEvent.removeMonitor(clickMonitor)
+            self.clickMonitor = nil
+        }
     }
 }
 
@@ -3738,9 +4227,11 @@ struct JumpRailLayout {
 }
 
 @MainActor private struct LibraryPage: View {
+    @Environment(\.appearsActive) private var windowActive
     @ObservedObject var library: Library
     let route: Library.Route
     let active: Bool
+    let motionVisible: Bool
     let connect: () -> Void
     let addFiles: () -> Void
     let buildPlaylist: () -> Void
@@ -3759,7 +4250,6 @@ struct JumpRailLayout {
     }
     private enum ArtistAction { case play, shuffle, queue, radio }
     @State private var artistAction: ArtistAction?
-    @State private var homeReleaseLimit = 12
     @State private var releaseCatalog: ReleaseCatalog.Result?
     @State private var checkingArtistReleases = false
     @State private var artistCatalogLoaded = false
@@ -3799,7 +4289,8 @@ struct JumpRailLayout {
     }
 
     private var loadingPage: Bool {
-        busy || (!hasLoadedPage && library.server != nil && (route.needsServer || route == .page(.home)))
+        if route == .page(.home) { return !hasLoadedPage && library.server != nil }
+        return busy || (!hasLoadedPage && library.server != nil && route.needsServer)
     }
 
     var body: some View {
@@ -3921,8 +4412,21 @@ struct JumpRailLayout {
         .task(id: artistAction) {
             if let artistAction { await performArtistAction(artistAction) }
         }
+        .task(id: active ? windowActive : nil) {
+            guard route == .page(.home), active, library.server != nil else { return }
+            repeat {
+                while busy && !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                guard !Task.isCancelled else { return }
+                await refreshRecentlyAdded()
+                guard windowActive else { return }
+                do { try await Task.sleep(for: .seconds(60)) }
+                catch { return }
+            } while !Task.isCancelled
+        }
         .task(id: pageLoadKey) {
-            guard route != .page(.search) else { return }
+            guard route != .page(.search), route != .page(.home) else { return }
             while busy && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(25))
             }
@@ -4004,24 +4508,10 @@ struct JumpRailLayout {
     @ViewBuilder private var content: some View {
         switch route {
         case .page(.home):
-            if let first = albums.first {
-                feature(title: first.name, subtitle: first.artist ?? "Unknown artist",
-                        detail: "Recently added", cover: first.coverArt, creditedAlbum: first,
-                        openCover: { library.navigate(.album(first)) }) {
-                    Button { library.navigate(.album(first)) } label: {
-                        Label("Open Album", systemImage: "arrow.right")
-                    }
-                    .buttonStyle(SubtleButton(prominent: true, framed: true))
-                    .modifier(PrefetchAlbumOnHover(server: library.server, albumID: first.id))
-                }
-            } else if library.server == nil {
-                feature(title: "Your music library", subtitle: "Play from your server or add audio files from this Mac.",
-                        detail: nil, cover: nil) {
-                    serverConnectionButton
-                    Button("Add Files", action: addFiles).buttonStyle(SubtleButton(framed: true))
-                }
-            } else if !loadingPage && failure == nil {
-                empty("No new albums", text: "Browse all albums or add local files.", icon: "square.stack")
+            if library.server == nil {
+                disconnectedLibrary
+            } else if albums.isEmpty && !loadingPage && failure == nil {
+                empty("No albums yet", text: nil, icon: "square.stack")
                 Button("Browse Albums") { library.navigate(.page(.albums)) }.buttonStyle(SubtleButton(framed: true))
             }
             if !recentAlbums.isEmpty {
@@ -4031,14 +4521,14 @@ struct JumpRailLayout {
                 } label: {
                     Label("Discovery Mix", systemImage: "sparkles")
                 }
-                .disabled(!library.canStartPlayback)
+                .disabled(!library.canRequestPlayback)
                 albumGrid(recentAlbums)
             }
-            if albums.count > 1 {
+            if !albums.isEmpty {
                 groupHeading("Recently Added", destination: .albums)
-                albumGrid(Array(albums.dropFirst()))
+                albumGrid(albums)
             }
-            if library.server != nil { homeNewReleases }
+            if library.server != nil { newReleases(preview: true) }
             if library.server != nil {
                 groupHeading("Playlists", destination: .playlists)
                 Button(action: buildPlaylist) { Label("Build Playlist…", systemImage: "plus") }
@@ -4054,6 +4544,8 @@ struct JumpRailLayout {
                 groupHeading("Local Files", destination: .files)
                 tracks(Array(library.files.prefix(5)))
             }
+        case .newReleases:
+            newReleases(preview: false)
         case .page(.search):
             pageTitle("Search")
             HStack(spacing: 9) {
@@ -4167,9 +4659,9 @@ struct JumpRailLayout {
             pageTitle(playlist.name)
             HStack {
                 Button("Play Playlist") { library.play(songs) }.buttonStyle(SubtleButton(prominent: true))
-                    .disabled(!library.canStartPlayback)
+                    .disabled(!library.canRequestPlayback)
                 Button("Shuffle") { library.shuffle(songs) }
-                    .disabled(!library.canStartPlayback)
+                    .disabled(!library.canRequestPlayback)
                 Button("Queue Songs") { library.enqueue(songs) }
             }
             .disabled(songs.isEmpty)
@@ -4234,10 +4726,10 @@ struct JumpRailLayout {
                 HStack(spacing: 10) {
                     Button { artistAction = .play } label: { Label("Play Artist", systemImage: "play.fill") }
                         .buttonStyle(SubtleButton(prominent: true, framed: true))
-                        .disabled(albums.isEmpty || artistAction != nil || !library.canStartPlayback)
+                        .disabled(albums.isEmpty || artistAction != nil || !library.canRequestPlayback)
                     Button { artistAction = .shuffle } label: { Label("Shuffle Artist", systemImage: "shuffle") }
                         .buttonStyle(SubtleButton(framed: true))
-                        .disabled(albums.isEmpty || artistAction != nil || !library.canStartPlayback)
+                        .disabled(albums.isEmpty || artistAction != nil || !library.canRequestPlayback)
                     Menu {
                         Button("Start Artist Radio") { artistAction = .radio }
                     } label: {
@@ -4249,7 +4741,7 @@ struct JumpRailLayout {
                     .modifier(ButtonFeedback())
                     .accessibilityLabel("Artist Actions")
                     .help("Artist Actions")
-                    .disabled(albums.isEmpty || artistAction != nil || library.outputBusy)
+                    .disabled(albums.isEmpty || artistAction != nil || !library.canRequestPlayback)
                     if artistAction != nil {
                         ProgressView().controlSize(.small).accessibilityLabel("Loading artist catalog")
                     }
@@ -4267,7 +4759,7 @@ struct JumpRailLayout {
         }
         if loadingPage && route != .page(.search) {
             switch route {
-            case .album: EmptyView()
+            case .album, .newReleases: EmptyView()
             default: ProgressView("Loading…").controlSize(.small)
             }
         }
@@ -4394,7 +4886,7 @@ struct JumpRailLayout {
         do {
             let catalog = try await server.catalogTracks(from: albums)
             try Task.checkCancellation()
-            guard action == .queue || !library.outputBusy else {
+            guard action == .queue || library.canRequestPlayback else {
                 library.notice = "Wait for the current playback change to finish, then try again."
                 return
             }
@@ -4413,11 +4905,16 @@ struct JumpRailLayout {
         }
     }
 
-    private var homeNewReleases: some View {
+    private func newReleases(preview: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("New Releases").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                if preview {
+                    Text("New Releases").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                }
                 Spacer()
+                if preview && !library.homeReleases.isEmpty {
+                    seeAll(.newReleases)
+                }
                 if library.checkingHomeReleases {
                     if let progress = library.homeReleaseProgress, progress.total > 0 {
                         Text("\(progress.checked) of \(progress.total) artists checked")
@@ -4434,12 +4931,7 @@ struct JumpRailLayout {
                     .help("Refresh New Releases")
                 }
             }
-            releaseGrid(Array(library.homeReleases.prefix(homeReleaseLimit)))
-            if library.homeReleases.count > homeReleaseLimit {
-                Button("Show More") { homeReleaseLimit += 12 }
-                    .buttonStyle(SubtleButton())
-                    .accessibilityLabel("Show More New Releases")
-            }
+            releaseGrid(preview ? Array(library.homeReleases.prefix(12)) : library.homeReleases)
             if library.homeReleasesIncomplete {
                 Text("Some releases couldn’t load. Try refreshing.").font(.callout).foregroundStyle(mutedText)
             } else if library.homeReleases.isEmpty {
@@ -4634,16 +5126,16 @@ struct JumpRailLayout {
             HStack(spacing: 10) {
                 Button { library.play(songs) } label: { Label("Play Album", systemImage: "play.fill") }
                     .buttonStyle(SubtleButton(prominent: true, framed: true))
-                    .disabled(!library.canStartPlayback)
+                    .disabled(!library.canRequestPlayback)
                 Button { library.shuffle(songs) } label: { Label("Shuffle", systemImage: "shuffle") }
                     .buttonStyle(SubtleButton(framed: true))
-                    .disabled(!library.canStartPlayback)
+                    .disabled(!library.canRequestPlayback)
                 Menu {
                     Button("Queue Songs") { library.enqueue(songs) }
                     Button("Start Album Radio") {
                         if let seed = songs.randomElement() { library.startRadio(seed) }
                     }
-                    .disabled(!library.canStartPlayback)
+                    .disabled(!library.canRequestPlayback)
                 } label: {
                     Image(systemName: "ellipsis.circle").frame(width: 36, height: 28)
                 }
@@ -4671,10 +5163,14 @@ struct JumpRailLayout {
         HStack {
             Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
             Spacer()
-            Button("See All") { library.navigate(.page(destination)) }
-                .buttonStyle(SubtleButton())
-                .accessibilityLabel("See all \(destination.rawValue)")
+            seeAll(.page(destination))
         }
+    }
+
+    private func seeAll(_ destination: Library.Route) -> some View {
+        Button("See All") { library.navigate(destination) }
+            .buttonStyle(SubtleButton())
+            .accessibilityLabel("See all \(destination.title)")
     }
 
     private func empty(_ title: String, text: String?, icon: String) -> some View {
@@ -4688,45 +5184,30 @@ struct JumpRailLayout {
         .background(surface, in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private func feature<Actions: View>(
-        title: String, subtitle: String, detail: String?, cover: String?, creditedAlbum: Album? = nil,
-        openCover: (() -> Void)? = nil, @ViewBuilder actions: () -> Actions
-    ) -> some View {
+    private var disconnectedLibrary: some View {
         HStack(alignment: .center, spacing: 21) {
-            if let openCover {
-                Button(action: openCover) {
-                    RecordArt(id: cover, server: library.server, pixels: 640, zoomsOnHover: true)
-                        .frame(width: 164, height: 164)
-                }
-                .buttonStyle(SubtleButton())
-                .accessibilityLabel("Open \(title)")
-            } else {
-                RecordArt(id: cover, server: library.server, pixels: 640)
-                    .frame(width: 164, height: 164)
-            }
+            RecordArt(id: nil, server: nil, pixels: 640)
+                .frame(width: 164, height: 164)
             VStack(alignment: .leading, spacing: 9) {
-                if let detail { Text(detail).font(.caption.weight(.semibold)).foregroundStyle(mutedText) }
-                Text(title)
+                Text("Your music library")
                     .foregroundStyle(textColor)
                     .font(.system(size: 32, weight: .bold, design: .rounded))
                     .accessibilityAddTraits(.isHeader)
-                    .lineLimit(3)
-                if let creditedAlbum, creditedAlbum.artist != nil || creditedAlbum.artists?.isEmpty == false {
-                    albumCreditLinks(creditedAlbum).font(.callout)
-                } else {
-                    Text(subtitle).font(.callout).foregroundStyle(mutedText).lineLimit(3)
+                Text("Play from your server or add audio files from this Mac.")
+                    .font(.callout).foregroundStyle(mutedText).lineLimit(3)
+                HStack(spacing: 8) {
+                    serverConnectionButton
+                    Button("Add Files", action: addFiles).buttonStyle(SubtleButton(framed: true))
                 }
-                HStack(spacing: 8) { actions() }.padding(.top, 5)
+                .padding(.top, 5)
             }
             Spacer(minLength: 0)
         }
         .padding(19)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
-            if creditedAlbum == nil {
-                RoundedRectangle(cornerRadius: 15).fill(.regularMaterial)
-                    .overlay { RoundedRectangle(cornerRadius: 15).fill(canvas.opacity(0.28)) }
-            }
+            RoundedRectangle(cornerRadius: 15).fill(.regularMaterial)
+                .overlay { RoundedRectangle(cornerRadius: 15).fill(canvas.opacity(0.28)) }
         }
     }
 
@@ -4817,7 +5298,8 @@ struct JumpRailLayout {
                     Button(action: play) {
                         Group {
                             if current {
-                                PlayingIndicator(playing: library.playing, position: library.position, trace: library.currentAudioLevels)
+                                PlayingIndicator(playing: library.playing, visible: motionVisible,
+                                                 clock: library.playbackPosition, trace: library.currentAudioLevels)
                             } else if numbered {
                                 Text(String(index + 1)).font(.caption.monospacedDigit()).foregroundStyle(mutedText)
                             } else {
@@ -4830,7 +5312,7 @@ struct JumpRailLayout {
                     }
                     .buttonStyle(SubtleButton())
                     .accessibilityHidden(true)
-                    .disabled(!library.canStartPlayback)
+                    .disabled(!library.canRequestPlayback)
 
                     if showsArtwork {
                         RecordArt(id: track.coverArt, server: library.server)
@@ -4845,7 +5327,7 @@ struct JumpRailLayout {
                         }
                         .buttonStyle(TextLinkButton())
                         .help("Play \(track.title)")
-                        .disabled(!library.canStartPlayback)
+                        .disabled(!library.canRequestPlayback)
                         if showsArtwork, let name = track.album {
                             Text(name).font(.caption).foregroundStyle(mutedText).lineLimit(1)
                         } else if !numbered {
@@ -5015,8 +5497,29 @@ struct JumpRailLayout {
     }
 
     private func refresh() async {
-        if route == .page(.search) { submitSearch() }
-        else { await loadPage(more: false) }
+        switch route {
+        case .page(.search): submitSearch()
+        case .page(.home): await refreshRecentlyAdded()
+        default: await loadPage(more: false)
+        }
+    }
+
+    private func refreshRecentlyAdded() async {
+        guard let server = library.server, !busy else { return }
+        busy = true
+        defer {
+            busy = false
+            if !Task.isCancelled { hasLoadedPage = true }
+        }
+        do {
+            let reply = try await server.request("getAlbumList2", ["type": "newest", "size": "9"], timeout: 5)
+            try Task.checkCancellation()
+            let latest = reply.albumList2?.album ?? []
+            if latest != albums { albums = latest }
+            if failure != nil { failure = nil }
+        } catch {
+            if !Task.isCancelled, albums.isEmpty { failure = error.localizedDescription }
+        }
     }
 
     private func readCatalog<Item: Identifiable>(
@@ -5061,9 +5564,6 @@ struct JumpRailLayout {
         }
         do {
             switch route {
-            case .page(.home):
-                let reply = try await server.request("getAlbumList2", ["type": "newest", "size": "9"])
-                albums = reply.albumList2?.album ?? []
             case .page(.albums):
                 try await readCatalog(onPage: { albums = $0 }) { position, count in
                     let reply = try await server.request("getAlbumList2", [
@@ -5146,7 +5646,7 @@ struct JumpRailLayout {
                 }
             case .page(.favorites):
                 songs = try await server.request("getStarred2").starred2?.song ?? []
-            case .page(.files), .page(.settings), .page(.history): break
+            case .page(.home), .page(.files), .page(.settings), .page(.history), .newReleases: break
             }
         } catch {
             if !Task.isCancelled { failure = error.localizedDescription }
@@ -5486,7 +5986,7 @@ private struct AirPlayPicker: NSViewRepresentable {
                 .frame(width: 34, height: 32)
                 .foregroundStyle(canAutoplay ? textColor : mutedText)
                 .accessibilityLabel(canAutoplay ? "Autoplay On" : "Autoplay on when repeat is off")
-                .modifier(QueueHint(label: canAutoplay ? "Autoplay on" : "Autoplay paused by repeat"))
+                .modifier(ControlTooltip(label: canAutoplay ? "Autoplay on" : "Autoplay paused by repeat"))
         }
     }
 
@@ -5502,15 +6002,15 @@ private struct AirPlayPicker: NSViewRepresentable {
         .buttonStyle(SubtleButton(hoverColor: .white))
         .accessibilityLabel(label)
         .accessibilityAddTraits(active ? .isSelected : [])
-        .modifier(QueueHint(label: label))
+        .modifier(ControlTooltip(label: label))
     }
 }
 
 @MainActor private struct NowPlaying<Outputs: View, Queue: View>: View {
     @ObservedObject var library: Library
-    let startsWithLyrics: Bool
     let selectedOutput: MacOutput
     let close: () -> Void
+    let motionVisible: Bool
     @ViewBuilder let outputPicker: (@escaping () -> Void) -> Outputs
     @ViewBuilder let queue: () -> Queue
     let newPlaylist: (Track) -> Void
@@ -5524,7 +6024,7 @@ private struct AirPlayPicker: NSViewRepresentable {
     @AppStorage("expanded-player-queue") private var showsQueueButton = true
     @AppStorage("expanded-player-output") private var showsOutput = true
     @AppStorage("expanded-player-artwork") private var showsArtworkBackdrop = true
-    @State private var panel: Panel = .controls
+    @State private var panel: Panel = .lyrics
     @State private var lyricsResult: LyricsCatalog.Result?
     @State private var loading = false
     @State private var lyricsError = false
@@ -5547,7 +6047,8 @@ private struct AirPlayPicker: NSViewRepresentable {
                 let size = min(360, geometry.size.width * 0.38, max(180, geometry.size.height - 182))
                 HStack(spacing: 32) {
                     VStack(alignment: .leading, spacing: 7) {
-                        MovingCover(id: song.coverArt, server: library.server, playing: library.playing, size: size)
+                        MovingCover(id: song.coverArt, server: library.server,
+                                    playing: library.playing && motionVisible, size: size)
                             .frame(width: size, height: size)
                         Text(song.title).font(.system(size: 29, weight: .bold))
                             .lineLimit(2).padding(.top, 9)
@@ -5561,7 +6062,7 @@ private struct AirPlayPicker: NSViewRepresentable {
                     }
                     .frame(width: size, alignment: .leading)
                     VStack(spacing: 10) {
-                        utilityBar(song)
+                        utilityBar(song).zIndex(1)
                         if panel == .lyrics {
                             lyricPane
                         } else if panel == .queue {
@@ -5610,7 +6111,6 @@ private struct AirPlayPicker: NSViewRepresentable {
         }
         .frame(maxWidth: 1120, maxHeight: 780)
         .onExitCommand(perform: close)
-        .onAppear { if startsWithLyrics { panel = .lyrics } }
         .onChange(of: library.current?.id) {
             movingPlayhead = false
             playlistFeedback = nil
@@ -5663,7 +6163,7 @@ private struct AirPlayPicker: NSViewRepresentable {
                 Menu {
                     Button("Add to Playlist…") { choosingPlaylist = true }.disabled(!canSave)
                     Button("New Playlist…") { newPlaylist(song) }.disabled(!canSave)
-                    Button("Song Radio") { library.startRadio(song) }.disabled(!canSave || !library.canStartPlayback)
+                    Button("Song Radio") { library.startRadio(song) }.disabled(!canSave || !library.canRequestPlayback)
                     Button(panel == .lyrics ? "Hide Lyrics" : "Show Lyrics") { toggle(.lyrics) }
                     if showsQueueButton || panel == .queue {
                         Button(panel == .queue ? "Hide Queue" : "Show Queue") { toggle(.queue) }
@@ -5680,13 +6180,17 @@ private struct AirPlayPicker: NSViewRepresentable {
                         Toggle("Artwork Backdrop", isOn: $showsArtworkBackdrop)
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle").font(.system(size: 17))
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 17))
+                        .frame(width: 30, height: 32)
+                        .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .modifier(ButtonFeedback())
                 .fixedSize()
                 .accessibilityLabel("Player Options")
+                .modifier(ControlTooltip(label: "Player Options"))
                 .popover(isPresented: $choosingPlaylist) {
                     PlaylistChooser(library: library, song: song) { name in
                         playlistFeedback = "Added to \(name)"
@@ -5720,7 +6224,7 @@ private struct AirPlayPicker: NSViewRepresentable {
         }
         .buttonStyle(SubtleButton())
         .accessibilityLabel(label)
-        .help(label)
+        .modifier(ControlTooltip(label: label))
     }
 
     private func toggle(_ selection: Panel) {
@@ -5731,33 +6235,35 @@ private struct AirPlayPicker: NSViewRepresentable {
 
     private func progress(_ song: Track) -> some View {
         let details = library.streamDetails?.text ?? library.sourceDetails?.text
-        return VStack(spacing: 4) {
-            AccentSlider(value: Binding(
-                get: { movingPlayhead ? playhead : library.position },
-                set: { if movingPlayhead { playhead = $0 } else { library.seek($0) } }
-            ), range: 0...max(library.length, 1), label: "Playback Position", step: 1,
-               smoothing: library.playing ? (library.renderer == nil ? 0.20 : 0.88) : 0) { editing in
-                if editing { playhead = library.position }
-                else { library.seek(playhead) }
-                movingPlayhead = editing
-            }
-            .id(song.id)
-            .disabled(library.length <= 0 || library.outputBusy)
-            HStack {
-                Text(clock(movingPlayhead ? playhead : library.position))
-                Spacer(minLength: 8)
-                if library.preparingCast {
-                    Text("Preparing audio…")
-                } else if showsDetails, let details {
-                    Text(library.streamDetails?.text == nil ? "Source \(details)" : details)
-                        .lineLimit(1)
-                        .help(audioDetails(song))
+        return PlaybackPositionReader(clock: library.playbackPosition) { position in
+            VStack(spacing: 4) {
+                AccentSlider(value: Binding(
+                    get: { movingPlayhead ? playhead : position },
+                    set: { if movingPlayhead { playhead = $0 } else { library.seek($0) } }
+                ), range: 0...max(library.length, 1), label: "Playback Position", step: 1,
+                   smoothing: library.playing ? (library.renderer == nil ? 0.20 : 0.88) : 0) { editing in
+                    if editing { playhead = library.position }
+                    else { library.seek(playhead) }
+                    movingPlayhead = editing
                 }
-                Spacer(minLength: 8)
-                Text(clock(library.length > 0 ? library.length : nil))
+                .id(song.id)
+                .disabled(library.length <= 0 || library.outputBusy)
+                HStack {
+                    Text(clock(movingPlayhead ? playhead : position))
+                    Spacer(minLength: 8)
+                    if library.preparingCast {
+                        Text("Preparing audio…")
+                    } else if showsDetails, let details {
+                        Text(library.streamDetails?.text == nil ? "Source \(details)" : details)
+                            .lineLimit(1)
+                            .help(audioDetails(song))
+                    }
+                    Spacer(minLength: 8)
+                    Text(clock(library.length > 0 ? library.length : nil))
+                }
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(mutedText)
             }
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(mutedText)
         }
     }
 
@@ -5772,24 +6278,26 @@ private struct AirPlayPicker: NSViewRepresentable {
     private var lyricPane: some View {
         VStack(alignment: .leading, spacing: 8) {
             if case .lyrics(let lyrics) = lyricsResult {
-                let active = lyrics.activeLine(at: library.position)
-                ScrollViewReader { scroll in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 15) {
-                            ForEach(lyrics.lines.indices, id: \.self) { index in
-                                lyricLine(lyrics.lines[index], synced: lyrics.synced, index: index, active: active)
+                PlaybackPositionReader(clock: library.playbackPosition) { position in
+                    let active = lyrics.activeLine(at: position)
+                    ScrollViewReader { scroll in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 15) {
+                                ForEach(lyrics.lines.indices, id: \.self) { index in
+                                    lyricLine(lyrics.lines[index], synced: lyrics.synced, index: index, active: active)
+                                }
                             }
+                            .padding(.vertical, 10)
+                            .padding(.trailing, 10)
                         }
-                        .padding(.vertical, 10)
-                        .padding(.trailing, 10)
-                    }
-                    .onChange(of: active, initial: true) { previous, index in
-                        guard let index else {
-                            if !lyrics.lines.isEmpty { scroll.scrollTo(0, anchor: .top) }
-                            return
-                        }
-                        withAnimation(reduceMotion || previous == nil ? nil : .easeInOut(duration: 0.25)) {
-                            scroll.scrollTo(index, anchor: UnitPoint(x: 0, y: 0.32))
+                        .onChange(of: active, initial: true) { previous, index in
+                            guard let index else {
+                                if !lyrics.lines.isEmpty { scroll.scrollTo(0, anchor: .top) }
+                                return
+                            }
+                            withAnimation(reduceMotion || previous == nil ? nil : .easeInOut(duration: 0.25)) {
+                                scroll.scrollTo(index, anchor: UnitPoint(x: 0, y: 0.32))
+                            }
                         }
                     }
                 }
@@ -6054,13 +6562,13 @@ private enum ServerConnectionMode {
 
 #if !SOUNDSHELF_TEST
 @main struct SoundShelfApp: App {
-    @StateObject private var library = Library()
+    @StateObject private var library = Library(checkpointDefaults: .standard)
     var body: some Scene {
         Window("SoundShelf", id: "library") { Shelf(library: library) }
             .defaultSize(width: 1120, height: 720)
             .commands {
                 CommandMenu("Playback") {
-                    Button(library.playing || library.preparingCast ? "Pause" : "Play", action: library.toggle)
+                    Button("Play/Pause", action: library.toggle)
                         .keyboardShortcut(.space, modifiers: [])
                         .disabled(library.queue.isEmpty || !library.canStartPlayback)
                     Button("Previous Track", action: library.previous)
@@ -6083,6 +6591,10 @@ private enum ServerConnectionMode {
                     Button("Volume Down") { library.adjustVolume(by: -0.05) }
                         .keyboardShortcut(.downArrow)
                         .disabled(library.renderer != nil && library.receiverVolume == nil)
+                    Divider()
+                    Button("Mark Dropout") { Task { await library.markDropout() } }
+                        .keyboardShortcut("d", modifiers: [.command, .shift])
+                        .disabled(!library.canMarkDropout)
                 }
             }
     }

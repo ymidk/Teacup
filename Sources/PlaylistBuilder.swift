@@ -133,6 +133,7 @@ extension Server {
     @State private var choosingFile = false
     @State private var name = ""
     @State private var draft: PlaylistDraft?
+    @State private var draftServer: Server?
     @State private var busy = false
     @State private var saving = false
     @State private var failure: String?
@@ -201,7 +202,12 @@ extension Server {
                 spotify = try SpotifyPlaylistExport.read(result.get())
                 selectedPlaylist = 0
                 resetPreview()
+            } catch let error as CocoaError where error.code == .userCancelled {
+                return
             } catch {
+                spotify = []
+                selectedPlaylist = 0
+                resetPreview()
                 failure = error.localizedDescription
             }
         }
@@ -242,6 +248,7 @@ extension Server {
 
     private func resetPreview() {
         draft = nil
+        draftServer = nil
         name = ""
         failure = nil
     }
@@ -275,6 +282,7 @@ extension Server {
                 }
                 try Task.checkCancellation()
                 draft = result
+                draftServer = server
                 name = suggestedName
             } catch {
                 if !Task.isCancelled { failure = error.localizedDescription }
@@ -284,7 +292,7 @@ extension Server {
 
     private func save() {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let draft, !draft.songs.isEmpty, !title.isEmpty, let server = library.server else { return }
+        guard let draft, !draft.songs.isEmpty, !title.isEmpty, let server = draftServer else { return }
         saving = true
         failure = nil
         work = Task {

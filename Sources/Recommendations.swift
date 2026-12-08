@@ -4,9 +4,15 @@ struct RelatedTrack: Identifiable, Sendable {
     enum Source: Sendable {
         case sonic, artist, genre, catalog, library
     }
-    let track: Track
+    let entry: PlaybackQueue.Entry
     let source: Source
-    var id: String { track.id }
+    var id: String { entry.track.id }
+    var track: Track { entry.track }
+
+    init(track: Track, source: Source) {
+        entry = PlaybackQueue.Entry(track: track)
+        self.source = source
+    }
 }
 
 enum RecommendationRanking {
@@ -94,7 +100,7 @@ enum RecommendationRanking {
         var albums: Set<String>
 
         init(seed: Track, recent: [Track], queued: [Track]) {
-            let tracks = queued + [seed] + recent.prefix(40)
+            let tracks = queued + [seed] + recent
             ids = Set(tracks.map(\.id))
             songs = Set(tracks.map(songKey))
             albums = Set((queued + recent.prefix(12)).flatMap(albumKeys))
