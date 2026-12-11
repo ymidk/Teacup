@@ -42,11 +42,14 @@ final class PlaybackDiagnostics: @unchecked Sendable {
         let events: [Event]
     }
 
+    private static let validStates: Set<String> = [
+        "STOPPED", "PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK", "NO_MEDIA_PRESENT",
+        "RECORDING", "PAUSED_RECORDING"
+    ]
+
     func record(_ kind: EventKind, stream: String?, sample: DLNAPlaybackSample? = nil,
                 expected: URL? = nil, byteOffset: UInt64? = nil, milliseconds: Int64? = nil) {
-        let states = ["STOPPED", "PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK", "NO_MEDIA_PRESENT",
-                      "RECORDING", "PAUSED_RECORDING"]
-        let status = sample?.state.map { states.contains($0) ? $0 : "UNKNOWN" }
+        let status = sample?.state.map { Self.validStates.contains($0) ? $0 : "UNKNOWN" }
         let event = Event(time: .now, kind: kind, stream: stream, transport: status,
                           expectedStream: expected.flatMap { url in sample.map { $0.belongs(to: url) } },
                           positionSeconds: Self.validPosition(sample?.position),

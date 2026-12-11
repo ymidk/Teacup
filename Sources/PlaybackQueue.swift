@@ -18,9 +18,25 @@ struct PlaybackQueue: Codable, Sendable {
 
     private(set) var entries: [Entry] = []
     private(set) var currentID: UUID?
-    var currentIndex: Int? { currentID.flatMap(index(of:)) }
-    var firstUpcoming: Int { currentIndex.map { $0 + 1 } ?? 0 }
-    var current: Entry? { currentIndex.map { entries[$0] } }
+    private var cachedCurrentIndex: Int?
+    var currentIndex: Int? { cachedCurrentIndex }
+    var firstUpcoming: Int { cachedCurrentIndex.map { $0 + 1 } ?? 0 }
+    var current: Entry? { cachedCurrentIndex.map { entries[$0] } }
+
+    enum CodingKeys: String, CodingKey { case entries, currentID }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        entries = try container.decode([Entry].self, forKey: .entries)
+        currentID = try container.decodeIfPresent(UUID.self, forKey: .currentID)
+        cachedCurrentIndex = currentID.flatMap { id in entries.firstIndex { $0.id == id } }
+    }
+
+    private mutating func refreshCurrentIndex() {
+        cachedCurrentIndex = currentID.flatMap(index(of:))
+    }
 
     func index(of id: UUID) -> Int? { entries.firstIndex { $0.id == id } }
 
@@ -36,6 +52,7 @@ struct PlaybackQueue: Codable, Sendable {
     mutating func replace(with tracks: [Track], startingAt index: Int, shuffle: Bool) {
         entries = tracks.map { Entry(track: $0) }
         currentID = entries[index].id
+        cachedCurrentIndex = index
         if shuffle { shuffleUpcoming() }
     }
 
@@ -45,8 +62,9 @@ struct PlaybackQueue: Codable, Sendable {
 
     @discardableResult
     mutating func select(_ id: UUID) -> Bool {
-        guard index(of: id) != nil else { return false }
+        guard let idx = index(of: id) else { return false }
         currentID = id
+        cachedCurrentIndex = idx
         return true
     }
 
@@ -64,15 +82,38 @@ struct PlaybackQueue: Codable, Sendable {
         return true
     }
 
+    @discardableResult
+    mutating func moveUpcoming(_ id: UUID, before targetID: UUID) -> Bool {
+        let boundary = firstUpcoming
+        guard id != targetID,
+              let source = index(of: id), source >= boundary,
+              let target = index(of: targetID), target >= boundary else { return false }
+        let item = entries.remove(at: source)
+        let destination = source < target ? target - 1 : target
+        entries.insert(item, at: destination)
+        return true
+    }
+
+    @discardableResult
+    mutating func clearUpcoming() -> Bool {
+        let boundary = firstUpcoming
+        guard boundary < entries.count else { return false }
+        entries.removeSubrange(boundary...)
+        return true
+    }
+
     mutating func shuffleUpcoming() {
         let boundary = firstUpcoming
-        entries.replaceSubrange(boundary..., with: entries.dropFirst(boundary).shuffled())
+        if boundary < entries.count {
+            entries[boundary...].shuffle()
+        }
     }
 
     mutating func removeUnavailable(_ available: (Track) -> Bool) {
         var seen = Set<UUID>()
         entries = entries.filter { available($0.track) && seen.insert($0.id).inserted }
-        if currentIndex == nil { currentID = nil }
+        refreshCurrentIndex()
+        if cachedCurrentIndex == nil { currentID = nil }
     }
 }
 

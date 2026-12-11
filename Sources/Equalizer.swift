@@ -59,8 +59,8 @@ final class EqualizerTap {
               format.mSampleRate.isFinite, format.mSampleRate > 0,
               (1...8).contains(format.mChannelsPerFrame) else { return }
         channels = Int(format.mChannelsPerFrame)
-        filters = zip(Self.frequencies, gains).map {
-            Filter(frequency: $0, gain: $1, sampleRate: format.mSampleRate)
+        filters = zip(Self.frequencies, gains).compactMap { frequency, gain in
+            abs(gain) > 1e-6 ? Filter(frequency: frequency, gain: gain, sampleRate: format.mSampleRate) : nil
         }
         x = Array(repeating: 0, count: channels * filters.count)
         y = Array(repeating: 0, count: channels * filters.count)
@@ -69,26 +69,65 @@ final class EqualizerTap {
 
     private func render(_ bufferList: UnsafeMutablePointer<AudioBufferList>, frames: Int) {
         guard channels > 0 else { return }
+        let bandCount = filters.count
+        let gain = headroom
+        if bandCount == 0 && gain == 1 { return }
         var firstChannel = 0
         for buffer in UnsafeMutableAudioBufferListPointer(bufferList) {
             let width = Int(buffer.mNumberChannels)
             guard width > 0, firstChannel + width <= channels,
                   let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { return }
             let count = min(frames, Int(buffer.mDataByteSize) / MemoryLayout<Float>.size / width)
-            for frame in 0..<count {
-                for channel in 0..<width {
-                    let sample = frame * width + channel
-                    var value = data[sample] * headroom
-                    let base = (firstChannel + channel) * filters.count
-                    for band in filters.indices {
-                        let filter = filters[band]
-                        let offset = base + band
-                        let output = filter.b0 * value + x[offset]
-                        x[offset] = filter.b1 * value - filter.a1 * output + y[offset]
-                        y[offset] = filter.b2 * value - filter.a2 * output
-                        value = output
+            guard count > 0 else { firstChannel += width; continue }
+            if bandCount == 0 {
+                for i in 0..<(count * width) {
+                    data[i] = min(1, max(-1, data[i] * gain))
+                }
+            } else {
+                x.withUnsafeMutableBufferPointer { xBuf in
+                    y.withUnsafeMutableBufferPointer { yBuf in
+                        filters.withUnsafeBufferPointer { fBuf in
+                            for channel in 0..<width {
+                                let base = (firstChannel + channel) * bandCount
+                                if gain != 1 {
+                                    var sample = channel
+                                    for _ in 0..<count {
+                                        data[sample] *= gain
+                                        sample += width
+                                    }
+                                }
+                                for band in 0..<bandCount {
+                                    let f = fBuf[band]
+                                    let b0 = f.b0, b1 = f.b1, b2 = f.b2, a1 = f.a1, a2 = f.a2
+                                    let offset = base + band
+                                    var z1 = xBuf[offset]
+                                    var z2 = yBuf[offset]
+                                    var sample = channel
+                                    if band == bandCount - 1 {
+                                        for _ in 0..<count {
+                                            let value = data[sample]
+                                            let output = b0 * value + z1
+                                            z1 = b1 * value - a1 * output + z2
+                                            z2 = b2 * value - a2 * output
+                                            data[sample] = min(1, max(-1, output))
+                                            sample += width
+                                        }
+                                    } else {
+                                        for _ in 0..<count {
+                                            let value = data[sample]
+                                            let output = b0 * value + z1
+                                            z1 = b1 * value - a1 * output + z2
+                                            z2 = b2 * value - a2 * output
+                                            data[sample] = output
+                                            sample += width
+                                        }
+                                    }
+                                    xBuf[offset] = abs(z1) < 1e-20 ? 0 : z1
+                                    yBuf[offset] = abs(z2) < 1e-20 ? 0 : z2
+                                }
+                            }
+                        }
                     }
-                    data[sample] = min(1, max(-1, value))
                 }
             }
             firstChannel += width

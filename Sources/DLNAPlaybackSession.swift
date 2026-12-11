@@ -35,6 +35,7 @@ import OSLog
     private var cleanup: Task<Void, Never>?
     private var wakeTask: Task<ContinuousClock.Instant?, Never>?
     private var wakeStarted: ContinuousClock.Instant?
+    private var lastConfirmedAwake: ContinuousClock.Instant?
     private var pollTask: Task<Void, Never>?
     private(set) var relay: DLNARelay?
     private(set) var upcoming: Upcoming?
@@ -50,6 +51,7 @@ import OSLog
         wakeTask?.cancel()
         wakeTask = nil
         wakeStarted = nil
+        lastConfirmedAwake = nil
     }
 
     @discardableResult
@@ -77,20 +79,8 @@ import OSLog
         let previous = cleanup
         startTask = Task {
             var submitted = false
-            defer { if !Task.isCancelled { startTask = nil } }
-            do {
-                await previous?.value
-                try Task.checkCancellation()
-                cleanup = nil
-                if wakeStarted.map({ $0.duration(to: .now) >= .seconds(25) }) != false {
-                    scheduleWake(device)
-                    if let task = wakeTask {
-                        let started = await task.value
-                        try Task.checkCancellation()
-                        wakeTask = nil
-                        wakeStarted = started
-                    }
-                }
+            // Prepare audio & bind the local relay concurrently with previous cleanup and Denon wake probe.
+            let prepareAudio = Task { () async throws -> (DLNARelay, URL) in
                 let audio: DLNARelay
                 if let prepared, let prefetched = await prepared.task?.value {
                     if prepared.stream != nil {
@@ -103,9 +93,47 @@ import OSLog
                 } else {
                     audio = try await DLNARelay.prepare(resource: resource, peer: device.address)
                 }
+                if Task.isCancelled {
+                    audio.stop()
+                    throw CancellationError()
+                }
+                do {
+                    let stream = try await audio.start()
+                    if Task.isCancelled {
+                        audio.stop()
+                        throw CancellationError()
+                    }
+                    return (audio, stream)
+                } catch {
+                    audio.stop()
+                    throw error
+                }
+            }
+            defer {
+                prepareAudio.cancel()
+                if !Task.isCancelled { startTask = nil }
+            }
+            do {
+                await previous?.value
                 try Task.checkCancellation()
+                cleanup = nil
+                let recentlyAwake = lastConfirmedAwake.map { $0.duration(to: .now) < .seconds(60) } ?? false
+                if !recentlyAwake, wakeStarted.map({ $0.duration(to: .now) >= .seconds(25) }) != false {
+                    scheduleWake(device)
+                    if let task = wakeTask {
+                        let started = await task.value
+                        try Task.checkCancellation()
+                        wakeTask = nil
+                        wakeStarted = started
+                        if started == nil { lastConfirmedAwake = .now }
+                    }
+                }
+                let (audio, stream) = try await prepareAudio.value
+                if Task.isCancelled {
+                    audio.stop()
+                    throw CancellationError()
+                }
                 relay = audio
-                let stream = try await audio.start()
 
                 let result: Started
                 if let wakeStarted, wakeStarted.duration(to: .now) < .seconds(25) {
@@ -125,6 +153,7 @@ import OSLog
                     result = Started(sample: confirmed.sample, resumed: confirmed.resumed, stream: confirmed.stream)
                 }
                 try Task.checkCancellation()
+                lastConfirmedAwake = .now
                 completion(.success(result))
             } catch {
                 if Task.isCancelled {
@@ -166,6 +195,9 @@ import OSLog
 
     func clearUpcoming() {
         upcoming?.task?.cancel()
+        if let currentUpcoming = upcoming, currentUpcoming !== armed {
+            currentUpcoming.relay?.stop()
+        }
         upcoming = nil
     }
 
@@ -199,13 +231,18 @@ import OSLog
                 let stream = try await prepared.start()
                 next.stream = stream
                 try Task.checkCancellation()
-                guard upcoming === next else { return }
+                guard upcoming === next else {
+                    prepared.stop()
+                    return
+                }
                 try await device.setNext(stream, mime: next.resource.mime, title: next.entry.track.title, artist: next.entry.track.artist)
                 try Task.checkCancellation()
                 armed?.relay?.stop()
                 armed = next
                 return
             } catch {
+                prepared.stop()
+                next.stream = nil
                 guard !Task.isCancelled else { return }
             }
         }
@@ -228,6 +265,7 @@ import OSLog
         relay?.stop()
         prepared.setAwaitingHandoff(false)
         relay = prepared
+        lastConfirmedAwake = .now
         return true
     }
 }

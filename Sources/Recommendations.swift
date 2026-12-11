@@ -40,16 +40,26 @@ enum RecommendationRanking {
             .filter { !genreKey($0).isEmpty }
     }
 
+    static func hasGenreTags(for seed: Track) -> Bool {
+        !genreTags(seed).isEmpty
+    }
+
     static func genreQueries(for seed: Track, library: [LibraryGenre]) -> [String] {
         let raw = genreTags(seed)
+        let rawKeyed = raw.map { ($0, genreKey($0)) }
         var seen = Set<String>()
-        let keys = raw.map(genreKey).filter { seen.insert($0).inserted }
+        let keys = rawKeyed.map(\.1).filter { seen.insert($0).inserted }
         let ordered = keys.filter { !broad.contains($0) } + keys.filter { broad.contains($0) }
         let selected = Array(ordered.prefix(3))
+        let selectedSet = Set(selected)
         let aliases = library.sorted { ($0.songCount ?? 0) > ($1.songCount ?? 0) }.map(\.value)
-        var queries = selected.compactMap { key in raw.first { genreKey($0) == key } }
+        var queries = selected.compactMap { key in rawKeyed.first { $0.1 == key }?.0 }
         var spellings = Set(queries.map { $0.lowercased() })
-        for tag in (raw + aliases) where selected.contains(genreKey(tag)) {
+        for (tag, key) in rawKeyed where selectedSet.contains(key) {
+            if spellings.insert(tag.lowercased()).inserted { queries.append(tag) }
+            if queries.count >= 5 { return queries }
+        }
+        for tag in aliases where selectedSet.contains(genreKey(tag)) {
             if spellings.insert(tag.lowercased()).inserted { queries.append(tag) }
             if queries.count >= 5 { break }
         }
@@ -71,9 +81,8 @@ enum RecommendationRanking {
     }
 
     private static func songKey(_ track: Track) -> String {
-        let base = track.title.replacingOccurrences(
-            of: #"(?i)\s*(?:[-–—]|\(|\[)\s*(?:\d{4}\s+)?(?:remaster(?:ed)?|radio edit|live|acoustic|instrumental|remix|alternate take|demo)\b.*$"#,
-            with: "", options: .regularExpression)
+        let suffix = /(?i)\s*(?:[-–—]|\(|\[)\s*(?:\d{4}\s+)?(?:remaster(?:ed)?|radio edit|live|acoustic|instrumental|remix|alternate take|demo)\b.*$/
+        let base = track.title.replacing(suffix, with: "")
         return artistKey(track) + "|" + textKey(base.isEmpty ? track.title : base)
     }
 
@@ -106,14 +115,22 @@ enum RecommendationRanking {
             albums = Set((queued + recent.prefix(12)).flatMap(albumKeys))
         }
 
+        func permits(id: String, song: String, albums albumList: [String]) -> Bool {
+            !ids.contains(id) && !songs.contains(song) && albums.isDisjoint(with: albumList)
+        }
+
         func permits(_ track: Track) -> Bool {
-            !ids.contains(track.id) && !songs.contains(songKey(track)) && albums.isDisjoint(with: albumKeys(track))
+            permits(id: track.id, song: songKey(track), albums: albumKeys(track))
+        }
+
+        mutating func reserve(id: String, song: String, albums albumList: [String]) {
+            ids.insert(id)
+            songs.insert(song)
+            albums.formUnion(albumList)
         }
 
         mutating func reserve(_ track: Track) {
-            ids.insert(track.id)
-            songs.insert(songKey(track))
-            albums.formUnion(albumKeys(track))
+            reserve(id: track.id, song: songKey(track), albums: albumKeys(track))
         }
     }
 
@@ -134,9 +151,12 @@ enum RecommendationRanking {
         for track in queued.suffix(10) { artistCounts[artistKey(track), default: 0] += 1 }
         var previous = (queued.last ?? recent.first).map(artistKey)
         var seenIDs = Set<String>()
-        var candidates = pool.enumerated().compactMap { index, item -> (item: RelatedTrack, artist: String, score: Double)? in
+        var candidates = pool.enumerated().compactMap { index, item -> (item: RelatedTrack, artist: String, song: String, albums: [String], score: Double)? in
             let track = item.track
-            guard track.localURL == nil, track.isVideo != true, cooldown.permits(track),
+            guard track.localURL == nil, track.isVideo != true else { return nil }
+            let song = songKey(track)
+            let albums = albumKeys(track)
+            guard cooldown.permits(id: track.id, song: song, albums: albums),
                   seenIDs.insert(track.id).inserted else { return nil }
             let genre = genreScore(Set(genreTags(track).map(genreKey)), seed: seedTags)
             let score: Double
@@ -147,20 +167,20 @@ enum RecommendationRanking {
             case .catalog: score = genre
             case .library: score = genre - 12
             }
-            return (item, artistKey(track), score + tempoScore(track.bpm, seed: seed.bpm))
+            return (item, artistKey(track), song, albums, score + tempoScore(track.bpm, seed: seed.bpm))
         }
         var picked: [RelatedTrack] = []
         while picked.count < limit, !candidates.isEmpty {
-            func priority(_ candidate: (item: RelatedTrack, artist: String, score: Double)) -> Double {
-                let (_, artist, score) = candidate
-                guard !artist.isEmpty else { return score }
-                return score - Double(artistCounts[artist, default: 0] * 3) - (artist == previous ? 5 : 0)
+            func priority(_ candidate: (item: RelatedTrack, artist: String, song: String, albums: [String], score: Double)) -> Double {
+                let artist = candidate.artist
+                guard !artist.isEmpty else { return candidate.score }
+                return candidate.score - Double(artistCounts[artist, default: 0] * 3) - (artist == previous ? 5 : 0)
             }
             guard let index = candidates.indices.max(by: { priority(candidates[$0]) < priority(candidates[$1]) }) else { break }
             let candidate = candidates.remove(at: index)
             picked.append(candidate.item)
-            cooldown.reserve(candidate.item.track)
-            candidates.removeAll { !cooldown.permits($0.item.track) }
+            cooldown.reserve(id: candidate.item.track.id, song: candidate.song, albums: candidate.albums)
+            candidates.removeAll { !cooldown.permits(id: $0.item.track.id, song: $0.song, albums: $0.albums) }
             artistCounts[candidate.artist, default: 0] += 1
             previous = candidate.artist
         }
@@ -198,7 +218,7 @@ extension Server {
             add(similar?.similarSongs2?.song ?? [], source: .artist)
         }
 
-        if !RecommendationRanking.genreQueries(for: seed, library: []).isEmpty {
+        if RecommendationRanking.hasGenreTags(for: seed) {
             let genres = try await recommendation("getGenres", [:])?.genres?.genre ?? []
             let queries = RecommendationRanking.genreQueries(for: seed, library: genres)
             let groups = try await withThrowingTaskGroup(of: (Int, [Track]).self, returning: [[Track]].self) { group in
