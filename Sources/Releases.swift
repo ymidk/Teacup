@@ -22,17 +22,32 @@ struct ReleaseDate: Decodable, Comparable, Hashable, Sendable {
                   day: values.count > 2 ? values[2] : nil)
     }
 
-    private static var calendar: Calendar { Calendar(identifier: .gregorian) }
+    private static let calendar = Calendar(identifier: .gregorian)
 
-    var isValid: Bool { date != nil }
+    private static func daysInMonth(_ month: Int, year: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: return 31
+        case 4, 6, 9, 11: return 30
+        case 2:
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            return leap ? 29 : 28
+        default: return 0
+        }
+    }
+
+    private var validKey: (Int, Int, Int)? {
+        guard let year, (1...9999).contains(year) else { return nil }
+        let m = month ?? 1
+        let d = day ?? 1
+        guard (1...12).contains(m), (1...Self.daysInMonth(m, year: year)).contains(d) else { return nil }
+        return (year, m, d)
+    }
+
+    var isValid: Bool { validKey != nil }
 
     private var date: Date? {
-        guard let year, year > 0, year <= 9999,
-              let date = Self.calendar.date(from: DateComponents(year: year, month: month ?? 1, day: day ?? 1)),
-              Self.calendar.component(.year, from: date) == year,
-              Self.calendar.component(.month, from: date) == month ?? 1,
-              Self.calendar.component(.day, from: date) == day ?? 1 else { return nil }
-        return date
+        guard let (year, m, d) = validKey else { return nil }
+        return Self.calendar.date(from: DateComponents(year: year, month: m, day: d))
     }
 
     var label: String? {
@@ -48,9 +63,16 @@ struct ReleaseDate: Decodable, Comparable, Hashable, Sendable {
     }
 
     static func < (lhs: Self, rhs: Self) -> Bool {
-        let left = lhs.date ?? .distantPast
-        let right = rhs.date ?? .distantPast
-        if left != right { return left < right }
+        switch (lhs.validKey, rhs.validKey) {
+        case let (l?, r?):
+            if l != r { return l < r }
+        case (nil, _?):
+            return true
+        case (_?, nil):
+            return false
+        case (nil, nil):
+            break
+        }
         return (lhs.year ?? 0, lhs.month ?? 0, lhs.day ?? 0) < (rhs.year ?? 0, rhs.month ?? 0, rhs.day ?? 0)
     }
 }
@@ -91,19 +113,57 @@ struct ArtistRelease: Codable, Identifiable, Sendable {
         return credits.map { ($0.name ?? $0.artist.name) + ($0.joinphrase ?? "") }.joined()
     }
 
+    struct AlbumIndex {
+        struct Entry {
+            let album: Album
+            let normalizedArtist: String?
+        }
+        let byMBID: [UUID: Album]
+        let byTitleYear: [String: [Entry]]
+
+        init(_ albums: [Album]) {
+            var mbid: [UUID: Album] = [:]
+            var titleYear: [String: [Entry]] = [:]
+            for album in albums {
+                if let id = album.musicBrainzId.flatMap(UUID.init(uuidString:)), mbid[id] == nil {
+                    mbid[id] = album
+                }
+                let key = Self.key(title: album.name, year: album.releaseDate.year)
+                titleYear[key, default: []].append(Entry(
+                    album: album,
+                    normalizedArtist: album.artist.map(ReleaseCatalog.normalizedName)
+                ))
+            }
+            byMBID = mbid
+            byTitleYear = titleYear
+        }
+
+        static func key(title: String, year: Int?) -> String {
+            ReleaseCatalog.normalizedName(title) + "|" + (year.map(String.init) ?? "")
+        }
+    }
+
+    func libraryAlbum(in index: AlbumIndex, matchArtist: Bool = false) -> Album? {
+        for edition in releases ?? [] {
+            if let tagged = index.byMBID[edition.id] { return tagged }
+        }
+        let key = AlbumIndex.key(title: title, year: date.year)
+        guard let bucket = index.byTitleYear[key], !bucket.isEmpty else { return nil }
+        let names: Set<String>
+        if matchArtist {
+            names = Set(([artistName].compactMap { $0 } + (credits ?? []).map { $0.artist.name })
+                .map(ReleaseCatalog.normalizedName))
+        } else {
+            names = []
+        }
+        return bucket.first { entry in
+            (!entry.album.hasReleaseType || entry.album.isAlbum == isAlbum) &&
+                (!matchArtist || entry.normalizedArtist.map(names.contains) == true)
+        }?.album
+    }
+
     func libraryAlbum(in albums: [Album], matchArtist: Bool = false) -> Album? {
-        let editionIDs = Set((releases ?? []).map(\.id))
-        if let tagged = albums.first(where: { $0.musicBrainzId.flatMap(UUID.init(uuidString:)).map(editionIDs.contains) == true }) {
-            return tagged
-        }
-        let names = Set(([artistName].compactMap { $0 } + (credits ?? []).map { $0.artist.name })
-            .map(ReleaseCatalog.normalizedName))
-        return albums.first {
-            (!$0.hasReleaseType || $0.isAlbum == isAlbum) &&
-                $0.name.compare(title, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame &&
-                $0.releaseDate.year == date.year &&
-                (!matchArtist || $0.artist.map { names.contains(ReleaseCatalog.normalizedName($0)) } == true)
-        }
+        libraryAlbum(in: AlbumIndex(albums), matchArtist: matchArtist)
     }
 }
 
@@ -137,33 +197,41 @@ struct HomeRelease: Identifiable, Sendable {
 
     static func refreshed(_ catalog: [ArtistRelease], saved: [Self], albums: [Album]) -> [Self] {
         let owned = albums + saved.compactMap(\.album)
+        let index = ArtistRelease.AlbumIndex(owned)
         let releases = catalog.map { release in
-            Self(album: release.libraryAlbum(in: owned), catalog: release)
+            Self(album: release.libraryAlbum(in: index), catalog: release)
         }
         var represented = Set(releases.compactMap { $0.album?.id })
         let localOnly = owned.filter {
             $0.isAlbum && $0.releaseDate.isRecent() && represented.insert($0.id).inserted
         }.map { Self(album: $0, catalog: nil) }
-        return (releases + localOnly).sorted {
-            if $0.date != $1.date { return $0.date > $1.date }
-            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
-        }
+        return (releases + localOnly)
+            .map { ($0, $0.date, $0.title) }
+            .sorted {
+                if $0.1 != $1.1 { return $0.1 > $1.1 }
+                return $0.2.localizedStandardCompare($1.2) == .orderedAscending
+            }
+            .map(\.0)
     }
 
     static func merge(albums: [Album], catalog: [ArtistRelease]) -> [Self] {
+        let index = ArtistRelease.AlbumIndex(albums)
         var matchedAlbums = Set<String>()
         var seenReleases = Set<UUID>()
         var items = catalog.filter { $0.isAlbum && seenReleases.insert($0.id).inserted }.map { release in
-            let album = release.libraryAlbum(in: albums, matchArtist: true)
+            let album = release.libraryAlbum(in: index, matchArtist: true)
             if let album { matchedAlbums.insert(album.id) }
             return Self(album: album, catalog: release)
         }
         items += albums.filter { $0.isAlbum && !matchedAlbums.contains($0.id) }.map { Self(album: $0, catalog: nil) }
-        return items.sorted {
-            if $0.date != $1.date { return $0.date > $1.date }
-            let order = $0.title.localizedStandardCompare($1.title)
-            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
-        }
+        return items
+            .map { ($0, $0.date, $0.title, $0.id) }
+            .sorted {
+                if $0.1 != $1.1 { return $0.1 > $1.1 }
+                let order = $0.2.localizedStandardCompare($1.2)
+                return order == .orderedSame ? $0.3 < $1.3 : order == .orderedAscending
+            }
+            .map(\.0)
     }
 }
 
@@ -195,14 +263,16 @@ actor ReleaseCatalog {
     }
 
     private let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
+    private let decoder = JSONDecoder()
     private let clock = ContinuousClock()
     private var nextRequest = ContinuousClock.now
     private var cache: [String: (result: Result, savedAt: Date)] = [:]
     private var names: [String: ResolvedName] = [:]
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
 
     nonisolated static func normalizedName(_ name: String) -> String {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
-            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: posixLocale)
     }
 
     private func quoted(_ name: String) -> String {
@@ -360,19 +430,26 @@ actor ReleaseCatalog {
         let iso = Date.ISO8601FormatStyle(timeZone: .current).year().month().day().dateSeparator(.dash)
         let query = "\(filter) AND firstreleasedate:[\(cutoff.formatted(iso)) TO \(now.formatted(iso))] AND status:official AND primarytype:album"
         let groups = try await releaseGroups(query)
-        return groups.filter { $0.isAlbum && $0.date.isRecent(asOf: now) }
-            .sorted { $0.date == $1.date ? $0.title < $1.title : $0.date > $1.date }
+        return groups
+            .compactMap { release -> (ArtistRelease, ReleaseDate)? in
+                let d = release.date
+                return release.isAlbum && d.isRecent(asOf: now) ? (release, d) : nil
+            }
+            .sorted { $0.1 == $1.1 ? $0.0.title < $1.0.title : $0.1 > $1.1 }
+            .map(\.0)
     }
 
     private func releaseGroups(_ query: String) async throws -> [ArtistRelease] {
         var groups: [ArtistRelease] = []
         var offset = 0
-        while true {
+        let maxGroups = 2_000
+        while groups.count < maxGroups {
             let response: ReleaseGroups = try await lookup("release-group", query: query, limit: 100, offset: offset)
             groups += response.groups
             offset += response.groups.count
             guard offset < response.count, !response.groups.isEmpty else { return groups }
         }
+        return groups
     }
 
     private func lookup<T: Decodable>(_ entity: String, query: String, limit: Int, offset: Int = 0) async throws -> T {
@@ -401,7 +478,7 @@ actor ReleaseCatalog {
             nextRequest = clock.now.advanced(by: .milliseconds(1100))
             let (data, response) = try await session.data(for: request)
             if let http = response as? HTTPURLResponse {
-                if http.statusCode == 200 { return try JSONDecoder().decode(T.self, from: data) }
+                if http.statusCode == 200 { return try decoder.decode(T.self, from: data) }
                 if [429, 503].contains(http.statusCode), retryDelays.indices.contains(attempt) {
                     let advisedDelay = Int(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 0
                     let delay = min(30, max(retryDelays[attempt], advisedDelay))

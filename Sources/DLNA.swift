@@ -380,13 +380,21 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         try await playbackSample(recordReply: nil)
     }
 
-    private func playbackSample(timeout: TimeInterval = 5, recordReply: ((DLNAReplyTrace) -> Void)?) async throws -> DLNAPlaybackSample {
-        let state = try await request("GetTransportInfo", [], endpoint: control, service: service,
-                                      timeout: timeout, recordReply: recordReply)["CurrentTransportState"]
-        let position = try await request("GetPositionInfo", [], endpoint: control, service: service,
-                                         timeout: timeout, recordReply: recordReply)
-        return DLNAPlaybackSample(state: state, trackURI: position["TrackURI"],
-                                  position: dlnaSeconds(position["RelTime"]), duration: dlnaSeconds(position["TrackDuration"]))
+    private func playbackSample(timeout: TimeInterval = 5, recordReply: (@Sendable (DLNAReplyTrace) -> Void)?) async throws -> DLNAPlaybackSample {
+        async let transport = request("GetTransportInfo", [], endpoint: control, service: service,
+                                      timeout: timeout, recordReply: recordReply)
+        async let position = request("GetPositionInfo", [], endpoint: control, service: service,
+                                     timeout: timeout, recordReply: recordReply)
+        let (transportValues, positionValues) = try await (transport, position)
+        return DLNAPlaybackSample(state: transportValues["CurrentTransportState"], trackURI: positionValues["TrackURI"],
+                                  position: dlnaSeconds(positionValues["RelTime"]), duration: dlnaSeconds(positionValues["TrackDuration"]))
+    }
+
+    private final class ReplyCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [DLNAReplyTrace] = []
+        func append(_ trace: DLNAReplyTrace) { lock.withLock { items.append(trace) } }
+        func snapshot() -> [DLNAReplyTrace] { lock.withLock { items } }
     }
 
     private func waitForPlayback(_ stream: URL, from requestedTime: Double,
@@ -398,12 +406,15 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         var firstReplies: [DLNAReplyTrace] = []
         var lastReplies: [DLNAReplyTrace] = []
         var lastSample: DLNAPlaybackSample?
+        var firstPoll = true
         while ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(200))
+            try await Task.sleep(for: .milliseconds(firstPoll ? 80 : 120))
+            firstPoll = false
             let elapsed = start.duration(to: .now)
-            var replies: [DLNAReplyTrace] = []
-            let sample = try? await playbackSample(timeout: 1.5) { replies.append($0) }
+            let collector = ReplyCollector()
+            let sample = try? await playbackSample(timeout: 1.5) { collector.append($0) }
             try Task.checkCancellation()
+            let replies = collector.snapshot()
             if let sample {
                 lastSample = sample
                 if retryEarly, sample.state == "PLAYING", sample.belongs(to: stream) {
@@ -971,7 +982,8 @@ private final class DLNAAudioFile: @unchecked Sendable {
             }
         }
         guard received > 0 else { throw DLNAError(message: "Couldn’t read the prepared audio file.") }
-        return received == count ? data : Data(data.prefix(received))
+        if received < count { data.count = received }
+        return data
     }
 }
 
@@ -1001,35 +1013,62 @@ private actor RemoteAudioRanges {
         return (start, end, length)
     }
 
+    private func startFetch(for start: UInt64) -> Task<Data, Error> {
+        if let existing = pending[start] { return existing }
+        let end = min(start + blockSize, length) - 1
+        var request = URLRequest(url: url, timeoutInterval: 12)
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+        if let validator { request.setValue(validator, forHTTPHeaderField: "If-Range") }
+        let rangeRequest = request
+        let task = Task { [session, length] in
+            let (bytes, response) = try await session.data(for: rangeRequest)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 206,
+                  let span = Self.span(http), span.start == start, span.end == end, span.length == length,
+                  UInt64(bytes.count) == end - start + 1 else {
+                throw DLNAError(message: "The music server sent an incomplete audio range.")
+            }
+            return bytes
+        }
+        pending[start] = task
+        return task
+    }
+
+    private func prefetchIfNeeded(after start: UInt64) {
+        let next = start + blockSize
+        guard next < length, blocks[next] == nil, pending[next] == nil else { return }
+        let task = startFetch(for: next)
+        Task { [weak self] in
+            if let data = try? await task.value {
+                await self?.storeBlock(data, at: next)
+            }
+            await self?.clearPending(at: next)
+        }
+    }
+
+    private func storeBlock(_ block: Data, at start: UInt64) {
+        if blocks.count >= 6, let oldest = blocks.keys.filter({ $0 != 0 && $0 != start }).min() { blocks[oldest] = nil }
+        blocks[start] = block
+    }
+
+    private func clearPending(at start: UInt64) {
+        pending[start] = nil
+    }
+
     func read(at offset: UInt64, count: Int) async throws -> Data {
         let start = offset / blockSize * blockSize
         let block: Data
-        if let cached = blocks[start] { block = cached }
-        else if let task = pending[start] { block = try await task.value }
-        else {
-            let end = min(start + blockSize, length) - 1
-            var request = URLRequest(url: url, timeoutInterval: 12)
-            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-            request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
-            if let validator { request.setValue(validator, forHTTPHeaderField: "If-Range") }
-            let rangeRequest = request
-            let task = Task { [session, length] in
-                let (bytes, response) = try await session.data(for: rangeRequest)
-                guard let http = response as? HTTPURLResponse, http.statusCode == 206,
-                      let span = Self.span(http), span.start == start, span.end == end, span.length == length,
-                      UInt64(bytes.count) == end - start + 1 else {
-                    throw DLNAError(message: "The music server sent an incomplete audio range.")
-                }
-                return bytes
-            }
-            pending[start] = task
+        if let cached = blocks[start] {
+            block = cached
+        } else {
+            let task = startFetch(for: start)
             defer { pending[start] = nil }
             block = try await task.value
-            if blocks.count >= 6, let oldest = blocks.keys.filter({ $0 != 0 }).min() { blocks[oldest] = nil }
-            blocks[start] = block
+            storeBlock(block, at: start)
         }
+        prefetchIfNeeded(after: start)
         let index = Int(offset - start)
-        return block.subdata(in: index..<min(index + count, block.count))
+        return block[index..<min(index + count, block.count)]
     }
 }
 
@@ -1057,6 +1096,7 @@ final class DLNARelay: @unchecked Sendable {
     private static let receiverProgressWindow = Duration.seconds(10)
     private let lock = NSLock()
     private var connections: [ObjectIdentifier: NWConnection] = [:]
+    private var connectionTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var stopped = false
     private var requestedAudio = false
     private var awaitingHandoff = false
@@ -1145,13 +1185,16 @@ final class DLNARelay: @unchecked Sendable {
     }
 
     func stop() {
-        let active = lock.withLock {
+        let (active, tasks) = lock.withLock {
             stopped = true
             let active = Array(connections.values)
+            let tasks = Array(connectionTasks.values)
             connections = [:]
-            return active
+            connectionTasks = [:]
+            return (active, tasks)
         }
         listener.cancel()
+        tasks.forEach { $0.cancel() }
         active.forEach { $0.cancel() }
     }
 
@@ -1166,16 +1209,26 @@ final class DLNARelay: @unchecked Sendable {
         }
         guard accepted else { connection.cancel(); return }
         connection.start(queue: work)
-        Task {
+        let task = Task {
             defer {
                 connection.cancel()
-                lock.withLock { connections[id] = nil }
+                lock.withLock {
+                    connections[id] = nil
+                    connectionTasks[id] = nil
+                }
             }
             do {
                 try await respond(to: connection)
                 try await finish(connection)
             } catch {
                 // Receivers may close a request early when seeking or starting another request.
+            }
+        }
+        lock.withLock {
+            if stopped {
+                task.cancel()
+            } else {
+                connectionTasks[id] = task
             }
         }
     }
@@ -1217,6 +1270,9 @@ final class DLNARelay: @unchecked Sendable {
         let endOffset = bytes.start + bytes.count
         var lastSlowRead: ContinuousClock.Instant?
         var lastSlowWrite: ContinuousClock.Instant?
+        let writeState = WriteWatchdogState()
+        let writeTimer = writeWatchdog(for: connection, state: writeState)
+        defer { writeTimer.cancel() }
         while offset < endOffset {
             let readStarted = ContinuousClock.now
             let data: Data
@@ -1230,12 +1286,15 @@ final class DLNARelay: @unchecked Sendable {
             }
             let writeStarted = ContinuousClock.now
             logSlowTransfer(.slowSourceRead, "read from source", from: readStarted, to: writeStarted, at: offset, lastLog: &lastSlowRead)
+            writeState.beginWrite(at: writeStarted)
             do {
-                try await send(data, to: connection)
+                try await sendRaw(data, to: connection)
             } catch {
+                writeState.endWrite()
                 logSlowTransfer(.receiverWriteInterrupted, "write interrupted", from: writeStarted, to: .now, at: offset, lastLog: &lastSlowWrite)
                 throw error
             }
+            writeState.endWrite()
             logSlowTransfer(.slowReceiverWrite, "write to receiver", from: writeStarted, to: .now, at: offset, lastLog: &lastSlowWrite)
             if offset == bytes.start { lock.withLock { sentAudio = true } }
             offset += UInt64(data.count)
@@ -1335,9 +1394,53 @@ final class DLNARelay: @unchecked Sendable {
         }
     }
 
-    private func send(_ data: Data?, to connection: NWConnection, final: Bool = false) async throws {
-        let timeout = transferDeadline(Self.writeTimeout, for: connection, writing: true)
-        defer { timeout.cancel() }
+    private final class WriteWatchdogState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var writeStarted: ContinuousClock.Instant?
+
+        func beginWrite(at instant: ContinuousClock.Instant) {
+            lock.withLock { writeStarted = instant }
+        }
+
+        func endWrite() {
+            lock.withLock { writeStarted = nil }
+        }
+
+        func stalled(for limit: Duration) -> Bool {
+            lock.withLock {
+                guard let writeStarted else { return false }
+                return writeStarted.duration(to: .now) >= limit
+            }
+        }
+    }
+
+    private func writeWatchdog(for connection: NWConnection, state: WriteWatchdogState) -> DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(queue: work)
+        timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2))
+        timer.setEventHandler { [weak self, weak connection] in
+            guard let self, state.stalled(for: .seconds(10)) else { return }
+            let (waiting, shouldLog) = lock.withLock {
+                let shouldLog = awaitingHandoff && !loggedPrefetchWait
+                if shouldLog { loggedPrefetchWait = true }
+                let recentlyAdvancing = lastReceiverProgress.map {
+                    $0.duration(to: .now) < Self.receiverProgressWindow
+                } ?? false
+                return (awaitingHandoff || recentlyAdvancing, shouldLog)
+            }
+            if shouldLog {
+                playbackLog.notice("Stream \(self.traceID, privacy: .public) queued receiver paused reading before handoff; retaining the audio connection.")
+            }
+            if !waiting {
+                PlaybackDiagnostics.shared.record(.receiverWriteTimedOut, stream: traceID)
+                playbackLog.notice("Stream \(self.traceID, privacy: .public) receiver write timed out during playback.")
+                connection?.cancel()
+            }
+        }
+        timer.resume()
+        return timer
+    }
+
+    private func sendRaw(_ data: Data?, to connection: NWConnection, final: Bool = false) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             connection.send(content: data, contentContext: final ? .finalMessage : .defaultMessage,
                             isComplete: true, completion: .contentProcessed { error in
@@ -1345,6 +1448,12 @@ final class DLNARelay: @unchecked Sendable {
                 else { continuation.resume() }
             })
         }
+    }
+
+    private func send(_ data: Data?, to connection: NWConnection, final: Bool = false) async throws {
+        let timeout = transferDeadline(Self.writeTimeout, for: connection, writing: true)
+        defer { timeout.cancel() }
+        try await sendRaw(data, to: connection, final: final)
     }
 }
 

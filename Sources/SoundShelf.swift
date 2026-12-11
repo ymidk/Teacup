@@ -47,6 +47,7 @@ struct Track: Codable, Identifiable, Sendable {
     var samplingRate: Int? = nil
     var channelCount: Int? = nil
     var replayGain: ReplayGain? = nil
+    var track: Int? = nil
 
     var localURL: URL? {
         guard id.hasPrefix("file:") else { return nil }
@@ -94,6 +95,22 @@ struct Album: Decodable, Identifiable, Hashable, Sendable {
     let musicBrainzId: String?
     private let releaseTypes: [String]?
     private let releaseDateTag: ReleaseDate?
+
+    init?(stubFrom track: Track) {
+        guard let albumID = track.albumId, let albumName = track.album else { return nil }
+        id = albumID
+        name = albumName
+        artist = track.artist
+        artistId = track.artistId
+        artists = track.artists
+        coverArt = track.coverArt
+        genre = track.genre
+        year = nil
+        originalReleaseDate = nil
+        musicBrainzId = nil
+        releaseTypes = nil
+        releaseDateTag = nil
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, name, artist, artistId, artists, coverArt, genre, year, originalReleaseDate, musicBrainzId, releaseTypes
@@ -256,22 +273,68 @@ struct ServerTransportError: LocalizedError {
     }
 }
 
+private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+private final class DecodedImageBox: @unchecked Sendable {
+    let cgImage: CGImage
+    init(_ cgImage: CGImage) { self.cgImage = cgImage }
+}
+
 private actor CoverCache {
     static let shared = CoverCache()
     private let images = NSCache<NSString, NSData>()
+    private let decoded = NSCache<NSString, DecodedImageBox>()
     private var pending: [String: Task<Data?, Never>] = [:]
+    private var misses: [String: ContinuousClock.Instant] = [:]
 
-    init() { images.totalCostLimit = 48 * 1024 * 1024 }
+    init() {
+        images.totalCostLimit = 48 * 1024 * 1024
+        decoded.totalCostLimit = 64 * 1024 * 1024
+    }
 
     func data(for key: String, load: @escaping @Sendable () async -> Data?) async -> Data? {
         if let cached = images.object(forKey: key as NSString) { return cached as Data }
+        if let missedAt = misses[key], missedAt.duration(to: .now) < .seconds(60) { return nil }
         if let request = pending[key] { return await request.value }
         let request = Task { await load() }
         pending[key] = request
         let result = await request.value
         pending[key] = nil
-        if let result { images.setObject(result as NSData, forKey: key as NSString, cost: result.count) }
+        if let result {
+            misses[key] = nil
+            images.setObject(result as NSData, forKey: key as NSString, cost: result.count)
+        } else {
+            if misses.count >= 512 { misses.removeAll(keepingCapacity: true) }
+            misses[key] = .now
+        }
         return result
+    }
+
+    func cgImage(for key: String, maxPixels: Int, load: @escaping @Sendable () async -> Data?) async -> CGImage? {
+        let decodedKey = "\(key)#\(maxPixels)" as NSString
+        if let cached = decoded.object(forKey: decodedKey) { return cached.cgImage }
+        guard let bytes = await data(for: key, load: load) else { return nil }
+        let cgImage: CGImage? = await Task.detached(priority: .userInitiated) {
+            Self.decodeThumbnail(bytes, maxPixels: maxPixels)
+        }.value
+        guard let cgImage else { return nil }
+        let cost = cgImage.width * cgImage.height * 4
+        decoded.setObject(DecodedImageBox(cgImage), forKey: decodedKey, cost: cost)
+        return cgImage
+    }
+
+    nonisolated private static func decodeThumbnail(_ data: Data, maxPixels: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(32, maxPixels),
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }
 
@@ -302,9 +365,30 @@ struct Server: Codable, Sendable {
     private static let session = URLSession(
         configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil
     )
+    private static let coverSession = URLSession(
+        configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil
+    )
     let root: URL
     let username: String
     let password: String
+    let historyKey: String
+    private let endpointValid: Bool
+
+    enum CodingKeys: String, CodingKey { case root, username, password }
+
+    private static func computeHistoryKey(root: URL, username: String) -> String {
+        let digest = SHA256.hash(data: Data((root.absoluteString + "\n" + username).utf8))
+        return "server-history-" + digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        root = try container.decode(URL.self, forKey: .root)
+        username = try container.decode(String.self, forKey: .username)
+        password = try container.decode(String.self, forKey: .password)
+        historyKey = Self.computeHistoryKey(root: root, username: username)
+        endpointValid = Self.validEndpoint(root)
+    }
 
     init(address: String, username: String, password: String, allowLocalHTTP: Bool = false) throws {
         let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -322,6 +406,8 @@ struct Server: Codable, Sendable {
         self.root = root
         self.username = username
         self.password = password
+        self.historyKey = Self.computeHistoryKey(root: root, username: username)
+        self.endpointValid = true
     }
 
     private static func validEndpoint(_ root: URL) -> Bool {
@@ -342,7 +428,7 @@ struct Server: Codable, Sendable {
     }
 
     func url(_ endpoint: String, _ parameters: [String: String] = [:]) -> URL? {
-        guard Self.validEndpoint(root) else { return nil }
+        guard endpointValid else { return nil }
         let salt = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         let token = Insecure.MD5.hash(data: Data((password + salt).utf8))
             .map { String(format: "%02x", $0) }.joined()
@@ -434,11 +520,6 @@ struct Server: Codable, Sendable {
         _ = try await request("createPlaylist", form: fields)
     }
 
-    var historyKey: String {
-        let digest = SHA256.hash(data: Data((root.absoluteString + "\n" + username).utf8))
-        return "server-history-" + digest.map { String(format: "%02x", $0) }.joined()
-    }
-
     func recentlyPlayedAlbums(from history: [Track]) async -> [Album] {
         var seenAlbums = Set<String>()
         var albums: [Album] = []
@@ -491,7 +572,7 @@ struct Server: Codable, Sendable {
         }
         return await withTaskGroup(of: Album?.self, returning: [Album].self) { group in
             for id in ids.prefix(12) {
-                group.addTask { try? await request("getAlbum", ["id": id], timeout: 5).album?.record }
+                group.addTask { try? await AlbumDetailCache.shared.detail(on: self, id: id)?.record }
             }
             var albums: [Album] = []
             for await result in group {
@@ -527,15 +608,14 @@ struct Server: Codable, Sendable {
     }
 
     func coverData(_ id: String, size: Int?) async -> Data? {
-        var parameters = ["id": id]
-        if let size { parameters["size"] = String(size) }
-        guard let url = url("getCoverArt", parameters) else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 8
-        let coverRequest = request
         let key = historyKey + "|" + id + "|" + (size.map(String.init) ?? "original")
         return await CoverCache.shared.data(for: key) {
-            guard let (bytes, response) = try? await Self.session.data(for: coverRequest),
+            var parameters = ["id": id]
+            if let size { parameters["size"] = String(size) }
+            guard let url = url("getCoverArt", parameters) else { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 8
+            guard let (bytes, response) = try? await Self.coverSession.data(for: request),
                   (response as? HTTPURLResponse)?.statusCode == 200, bytes.count < 24_000_000,
                   CGImageSourceCreateWithData(bytes as CFData, nil) != nil else { return nil }
             return bytes
@@ -543,8 +623,18 @@ struct Server: Codable, Sendable {
     }
 
     func artwork(_ id: String, size: Int) async -> NSImage? {
-        guard let data = await coverData(id, size: size) else { return nil }
-        return NSImage(data: data)
+        let key = historyKey + "|" + id + "|" + String(size)
+        guard let cgImage = await CoverCache.shared.cgImage(for: key, maxPixels: size, load: {
+            let parameters = ["id": id, "size": String(size)]
+            guard let url = url("getCoverArt", parameters) else { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 8
+            guard let (bytes, response) = try? await Self.coverSession.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200, bytes.count < 24_000_000,
+                  CGImageSourceCreateWithData(bytes as CFData, nil) != nil else { return nil }
+            return bytes
+        }) else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 }
 
@@ -719,8 +809,8 @@ enum SavedServer {
     @Published private(set) var homeReleaseProgress: (checked: Int, total: Int)?
     private var homeReleaseScan: UUID?
 
-    private struct ReleaseSnapshot: Codable {
-        struct Progress: Codable {
+    private struct ReleaseSnapshot: Codable, Sendable {
+        struct Progress: Codable, Sendable {
             let remaining: Set<String>
             let matches: [ArtistRelease]
         }
@@ -770,6 +860,18 @@ enum SavedServer {
         }
     }
     @Published var showQueue = false
+    @Published var autoplayEnabled: Bool = UserDefaults.standard.object(forKey: "autoplay-enabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(autoplayEnabled, forKey: "autoplay-enabled")
+            if autoplayEnabled {
+                prepareAutoplay()
+            } else {
+                resetAutoplay()
+            }
+            prepareNextCast()
+            prepareMacUpcoming()
+        }
+    }
     @Published var repeatMode: RepeatMode = .off {
         didSet {
             prepareAutoplay()
@@ -860,6 +962,9 @@ enum SavedServer {
     private var endObserver: NSObjectProtocol?
     private var itemObserver: NSKeyValueObservation?
     @Published private var audioLevels: (request: WaveformRequest, trace: AudioLevelTrace, complete: Bool)?
+    private var waveformCache: [WaveformRequest: AudioLevelTrace] = [:]
+    private var waveformCacheOrder: [WaveformRequest] = []
+    private let persistenceQueue = DispatchQueue(label: "local.soundshelf.persistence", qos: .utility)
     private var playbackObserver: NSKeyValueObservation?
 
     fileprivate struct WaveformRequest: Hashable {
@@ -882,6 +987,10 @@ enum SavedServer {
     fileprivate func prepareAudioLevels(for request: WaveformRequest) async {
         guard waveformRequest == request, let track = current,
               audioLevels?.request != request || audioLevels?.complete != true else { return }
+        if let cached = waveformCache[request] {
+            publishAudioLevels(cached, for: request, complete: true)
+            return
+        }
         let publish: @Sendable (AudioLevelTrace) async -> Void = { [weak self] trace in
             await self?.publishAudioLevels(trace, for: request)
         }
@@ -911,7 +1020,17 @@ enum SavedServer {
                 trace = await AudioLevelTrace.sampleStream(url)
             }
         }
-        if let trace { publishAudioLevels(trace, for: request, complete: true) }
+        if let trace {
+            if waveformCache[request] == nil {
+                waveformCacheOrder.append(request)
+                if waveformCacheOrder.count > 64 {
+                    let evicted = waveformCacheOrder.removeFirst()
+                    waveformCache[evicted] = nil
+                }
+            }
+            waveformCache[request] = trace
+            publishAudioLevels(trace, for: request, complete: true)
+        }
     }
 
     private func publishAudioLevels(_ trace: AudioLevelTrace, for request: WaveformRequest, complete: Bool = false) {
@@ -1015,10 +1134,18 @@ enum SavedServer {
         guard !containsServerTracks || server != nil else { return }
         let snapshot = PlaybackCheckpoint(queue: playbackQueue, serverID: containsServerTracks ? server?.historyKey : nil,
             position: PlaybackDiagnostics.validPosition(position) ?? 0, repeatMode: repeatMode, shuffle: shuffleEnabled)
-        guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        checkpointDefaults.set(data, forKey: PlaybackCheckpoint.key)
         pendingCheckpoint = nil
         lastCheckpointWrite = now
+        if force {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            checkpointDefaults.set(data, forKey: PlaybackCheckpoint.key)
+        } else {
+            let defaultsBox = UncheckedSendableBox(checkpointDefaults)
+            persistenceQueue.async {
+                guard let data = try? JSONEncoder().encode(snapshot) else { return }
+                defaultsBox.value.set(data, forKey: PlaybackCheckpoint.key)
+            }
+        }
     }
 
     private func attachMacObservers() {
@@ -1345,12 +1472,13 @@ enum SavedServer {
 
         let priority = Set(history.prefix(30).compactMap(\.artist).map(ReleaseCatalog.normalizedName))
             .union((local ?? []).compactMap(\.artist).map(ReleaseCatalog.normalizedName))
-        let ordered = artists.sorted {
-            let left = priority.contains(ReleaseCatalog.normalizedName($0.name))
-            let right = priority.contains(ReleaseCatalog.normalizedName($1.name))
-            if left != right { return left }
-            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-        }
+        let ordered = artists
+            .map { ($0, priority.contains(ReleaseCatalog.normalizedName($0.name))) }
+            .sorted {
+                if $0.1 != $1.1 { return $0.1 }
+                return $0.0.name.localizedStandardCompare($1.0.name) == .orderedAscending
+            }
+            .map(\.0)
 
         let scanStarted = Date.now
         let albums = local ?? homeReleases.compactMap(\.album).filter { $0.releaseDate.isRecent() }
@@ -1373,7 +1501,10 @@ enum SavedServer {
             let snapshot = ReleaseSnapshot(artists: artistKeys, savedAt: .now,
                 releases: visible.filter { seen.insert($0.id).inserted },
                 progress: remaining.isEmpty ? nil : .init(remaining: remaining, matches: releases))
-            if let data = try? JSONEncoder().encode(snapshot) { defaults.set(data, forKey: cacheKey) }
+            let defaultsBox = UncheckedSendableBox(defaults)
+            persistenceQueue.async {
+                if let data = try? JSONEncoder().encode(snapshot) { defaultsBox.value.set(data, forKey: cacheKey) }
+            }
         }
 
         func collect(_ batches: [[Artist]]) async -> [[Artist]] {
@@ -1559,6 +1690,28 @@ enum SavedServer {
         prepareAutoplay()
         prepareNextCast()
         prepareMacUpcoming()
+    }
+
+    func moveUpcoming(_ id: UUID, before targetID: UUID) {
+        guard playbackQueue.moveUpcoming(id, before: targetID) else { return }
+        savePlaybackCheckpoint()
+        resetAutoplay()
+        prepareAutoplay()
+        prepareNextCast()
+        prepareMacUpcoming()
+    }
+
+    func clearUpcomingQueue() {
+        guard playbackQueue.clearUpcoming() else { return }
+        savePlaybackCheckpoint()
+        resetAutoplay()
+        prepareAutoplay()
+        prepareNextCast()
+        prepareMacUpcoming()
+    }
+
+    func toggleAutoplay() {
+        autoplayEnabled.toggle()
     }
 
     func cycleRepeat() {
@@ -1969,7 +2122,7 @@ enum SavedServer {
     }
 
     private func prepareAutoplay() {
-        guard repeatMode == .off, let track = current, track.localURL == nil, let server else { return }
+        guard autoplayEnabled, repeatMode == .off, let track = current, track.localURL == nil, let server else { return }
         let seed = autoplaySeed ?? track
         autoplaySeed = seed
         let recent = autoplayHistory(startingWith: track)
@@ -2040,11 +2193,12 @@ enum SavedServer {
                 self.savePlaybackCheckpoint()
             }
         } else {
-            clearMacUpcoming()
+            let midCrossfade = fadeBeginning != nil
+            if midCrossfade { clearMacUpcoming() }
             position = target
             player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
-            savePlaybackCheckpoint()
-            prepareMacUpcoming()
+            savePlaybackCheckpoint(force: true)
+            if midCrossfade { prepareMacUpcoming() }
         }
     }
     func restoreOutput() async {
@@ -2206,13 +2360,14 @@ enum SavedServer {
                 receiverVolume = range.fraction(for: first)
             }
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(3)) }
+                do { try await Task.sleep(for: .seconds(playing ? 3 : 8)) }
                 catch { return }
                 let lastConfirmed = confirmedReceiverVolume
                 if volumeWriter == nil, let value = try? await device.volume(),
                    !Task.isCancelled, volumeWriter == nil, confirmedReceiverVolume == lastConfirmed {
                     confirmedReceiverVolume = value
-                    receiverVolume = range.fraction(for: value)
+                    let nextFraction = range.fraction(for: value)
+                    if receiverVolume != nextFraction { receiverVolume = nextFraction }
                 }
             }
         }
@@ -2397,7 +2552,7 @@ enum SavedServer {
             while !Task.isCancelled {
                 guard let self else { return }
                 do {
-                    try await Task.sleep(for: .seconds(missed >= 3 ? 3 : 1))
+                    try await Task.sleep(for: .seconds(missed >= 3 ? 3 : (playing || dlna.armed != nil ? 1 : 3)))
                     guard !outputBusy else { continue }
                     if playing, let relay = dlna.relay,
                        let fault = PlaybackDiagnostics.shared.recentTransferFault(stream: relay.traceID,
@@ -2567,16 +2722,36 @@ private extension View {
             shape.fill(.regularMaterial)
                 .overlay { shape.fill(shade) }
         }
+        .overlay {
+            shape.stroke(
+                LinearGradient(colors: [.white.opacity(0.14), .white.opacity(0.05)],
+                               startPoint: .top, endPoint: .bottom),
+                lineWidth: 0.75
+            )
+            .allowsHitTesting(false)
+        }
+    }
+
+    func verticalEdgeFade(_ edge: CGFloat = 18) -> some View {
+        mask {
+            VStack(spacing: 0) {
+                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                    .frame(height: edge)
+                Rectangle().fill(.black)
+                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                    .frame(height: edge)
+            }
+        }
     }
 }
 
 private enum CatalogCover {
     private static let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
 
-    static func artwork(_ id: UUID) async -> NSImage? {
+    static func artwork(_ id: UUID, maxPixels: Int = 250) async -> NSImage? {
         let key = "cover-art-archive|\(id.uuidString)"
-        guard let data = await CoverCache.shared.data(for: key, load: { await download(id) }) else { return nil }
-        return NSImage(data: data)
+        guard let cgImage = await CoverCache.shared.cgImage(for: key, maxPixels: maxPixels, load: { await download(id) }) else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 
     private static func download(_ id: UUID, thumbnail: Bool = true) async -> Data? {
@@ -2609,6 +2784,23 @@ private enum CatalogCover {
     }
 }
 
+private struct HoverZoomModifier: ViewModifier {
+    let enabled: Bool
+    let reduceMotion: Bool
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .scaleEffect(hovering && !reduceMotion ? 1.035 : 1)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: hovering)
+                .onHover { hovering = $0 }
+        } else {
+            content
+        }
+    }
+}
+
 struct RecordArt: View {
     let id: String?
     let server: Server?
@@ -2617,7 +2809,6 @@ struct RecordArt: View {
     var zoomsOnHover = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var artwork: NSImage?
-    @State private var hovering = false
 
     private var artworkKey: String? {
         let local = server.flatMap { server in id.map { server.root.absoluteString + "|" + server.username + "|" + $0 + "|\(pixels)" } }
@@ -2626,43 +2817,47 @@ struct RecordArt: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            let size = min(geometry.size.width, geometry.size.height)
-            ZStack {
-                LinearGradient(colors: [chrome, surface],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
+        LinearGradient(colors: [chrome, surface],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+            .overlay {
                 if let artwork {
                     Image(nsImage: artwork)
                         .resizable()
                         .scaledToFill()
-                        .frame(width: geometry.size.width, height: geometry.size.height)
-                        .scaleEffect(hovering && !reduceMotion ? 1.035 : 1)
-                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: hovering)
+                        .modifier(HoverZoomModifier(enabled: zoomsOnHover, reduceMotion: reduceMotion))
                 } else {
-                    ForEach(0..<6) { ring in
-                        Circle()
-                            .stroke(selection.opacity(ring == 0 ? 0.4 : 0.15), lineWidth: 1)
-                            .frame(width: size * (0.22 + Double(ring) * 0.13))
+                    GeometryReader { geometry in
+                        let size = min(geometry.size.width, geometry.size.height)
+                        ZStack {
+                            ForEach(0..<6) { ring in
+                                Circle()
+                                    .stroke(selection.opacity(ring == 0 ? 0.4 : 0.15), lineWidth: 1)
+                                    .frame(width: size * (0.22 + Double(ring) * 0.13))
+                            }
+                            Circle().fill(selection).frame(width: size * 0.085)
+                        }
+                        .frame(width: geometry.size.width, height: geometry.size.height)
                     }
-                    Circle().fill(selection).frame(width: size * 0.085)
                 }
             }
-            .frame(width: geometry.size.width, height: geometry.size.height)
             .clipped()
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 9))
-        .onHover { hovering = zoomsOnHover && $0 }
-        .accessibilityHidden(true)
-        .task(id: artworkKey) {
-            artwork = nil
-            if let id, let server, let local = await server.artwork(id, size: pixels), !Task.isCancelled {
-                artwork = local
-                return
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(.white.opacity(0.09), lineWidth: 0.5)
+                    .allowsHitTesting(false)
             }
-            guard !Task.isCancelled, let catalog = release?.catalog,
-                  let archived = await CatalogCover.artwork(catalog.id), !Task.isCancelled else { return }
-            artwork = archived
-        }
+            .accessibilityHidden(true)
+            .task(id: artworkKey) {
+                artwork = nil
+                if let id, let server, let local = await server.artwork(id, size: pixels), !Task.isCancelled {
+                    artwork = local
+                    return
+                }
+                guard !Task.isCancelled, let catalog = release?.catalog,
+                      let archived = await CatalogCover.artwork(catalog.id, maxPixels: pixels), !Task.isCancelled else { return }
+                artwork = archived
+            }
     }
 }
 
@@ -2935,6 +3130,7 @@ private struct SubtleRow: ViewModifier {
     var pressed = false
     var showsKeyboardFocus = false
     var hoverColor = Color.white
+    var cornerRadius: CGFloat = 10
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.isFocused) private var focused
@@ -2949,11 +3145,11 @@ private struct SubtleRow: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background {
-                RoundedRectangle(cornerRadius: 6).fill(fill)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(fill)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: fill)
             }
             .background {
-                RoundedRectangle(cornerRadius: 6)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(hoverColor.opacity(highlight * 0.45))
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: highlight)
             }
@@ -3026,30 +3222,33 @@ private struct ButtonFeedback: ViewModifier {
         let active = isEnabled && (hovered || focused)
         content
             .underline(underlined && active)
-            .opacity(isEnabled ? (pressed ? 0.62 : active ? 0.80 : 1) : 0.38)
-            .shadow(color: !underlined && active ? hoverColor.opacity(0.55) : .clear, radius: 3)
+            .opacity(isEnabled ? (pressed ? 0.72 : 1) : 0.38)
             .background {
                 if let container {
                     RoundedRectangle(cornerRadius: 8)
                         .fill(pressed ? textColor.opacity(0.24) : active ? textColor.opacity(0.14) : container)
+                } else if !underlined {
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(pressed ? Color.white.opacity(0.18) : active ? Color.white.opacity(0.10) : .clear)
                 }
             }
             .scaleEffect(pressed && !reduceMotion && isEnabled ? 0.96 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: active)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: pressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: active)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: pressed)
             .onHover { hovered = $0 }
     }
 }
 
 private struct ControlTooltip: ViewModifier {
     let label: String
+    var alignment: Alignment = .bottom
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered = false
     @State private var visible = false
 
     func body(content: Content) -> some View {
         content
-            .overlay(alignment: .bottom) {
+            .overlay(alignment: alignment) {
                 if visible {
                     Text(label)
                         .font(.caption.weight(.medium))
@@ -3193,23 +3392,6 @@ private struct MacOutput: Equatable {
                 }
             }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.19), value: library.route.key)
-            .overlay(alignment: .top) {
-                if let notice = library.notice {
-                    let shape = RoundedRectangle(cornerRadius: 14)
-                    HStack(spacing: 12) {
-                        Label(notice, systemImage: "exclamationmark.circle")
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                        Button("Dismiss") { library.notice = nil }
-                            .buttonStyle(SubtleButton())
-                    }
-                    .padding(12)
-                    .background(selection.opacity(0.12), in: shape)
-                    .background(surface, in: shape)
-                    .padding(.horizontal, 14)
-                    .padding(.top, navigationHeight)
-                }
-            }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .top) { header }
             .padding(.leading, railWidth + railInset * 2)
@@ -3220,6 +3402,35 @@ private struct MacOutput: Equatable {
             }
             .clipped()
         }
+        .overlay(alignment: .bottomTrailing) {
+            if let notice = library.notice {
+                let shape = RoundedRectangle(cornerRadius: 14)
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(notice)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button { library.notice = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(SubtleButton())
+                    .accessibilityLabel("Dismiss notice")
+                    .help("Dismiss")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: 420, alignment: .leading)
+                .frostedSurface(in: shape, shade: chrome.opacity(0.68))
+                .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+                .padding(.trailing, library.showQueue ? queueWidth + 28 : 18)
+                .padding(.bottom, playerClearance + 10)
+                .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+            }
+        }
         .overlay(alignment: .bottom) {
             transport.padding(.bottom, 14)
         }
@@ -3229,14 +3440,6 @@ private struct MacOutput: Equatable {
                     let shape = RoundedRectangle(cornerRadius: 22)
                     queuePanel(expanded: false) { library.showQueue = false }
                         .frostedSurface(in: shape, shade: chrome.opacity(0.55))
-                        .background {
-                            if !showingNowPlaying && connectionMode == nil {
-                                QueueOutsideClickRegion {
-                                    library.showQueue = false
-                                }
-                                .accessibilityHidden(true)
-                            }
-                        }
                         .shadow(color: .black.opacity(0.24), radius: 13, y: 5)
                         .padding(.trailing, 14)
                         .padding(.top, 12)
@@ -3263,6 +3466,12 @@ private struct MacOutput: Equatable {
         }
         .sheet(isPresented: $showingPlaylistBuilder) {
             PlaylistBuilder(library: library).tint(selection).preferredColorScheme(.dark)
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            let audioURLs = urls.filter { $0.isFileURL }
+            guard !audioURLs.isEmpty else { return false }
+            Task { await library.importFiles(audioURLs) }
+            return true
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
             switch result {
@@ -3372,7 +3581,7 @@ private struct MacOutput: Equatable {
                     link(.files)
                 }
             }
-            .scrollIndicators(.hidden)
+            .scrollIndicators(.automatic)
             link(.settings).keyboardShortcut(",")
             serverStatusButton
         }
@@ -3383,6 +3592,14 @@ private struct MacOutput: Equatable {
         .background {
             RoundedRectangle(cornerRadius: 19, style: .continuous)
                 .fill(chrome)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 19, style: .continuous)
+                        .stroke(
+                            LinearGradient(colors: [.white.opacity(0.12), .white.opacity(0.04)],
+                                           startPoint: .top, endPoint: .bottom),
+                            lineWidth: 0.75
+                        )
+                }
                 .shadow(color: .black.opacity(0.35), radius: 13, y: 5)
         }
         .contentShape(.rect(cornerRadius: 19))
@@ -3423,21 +3640,27 @@ private struct MacOutput: Equatable {
                 if let address = library.server?.root.absoluteString {
                     Text(address).font(.callout).foregroundStyle(mutedText).textSelection(.enabled)
                 }
-                Button("Add User") {
+                Button {
                     showingServer = false
                     connectionMode = .newUser
+                } label: {
+                    Text("Add User").frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 6)
                 }
-                .buttonStyle(SubtleButton())
-                Button("Add Server") {
+                .buttonStyle(SubtleButton(row: true))
+                Button {
                     showingServer = false
                     connectionMode = .newServer
+                } label: {
+                    Text("Add Server").frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 6)
                 }
-                .buttonStyle(SubtleButton())
-                Button("Server Settings") {
+                .buttonStyle(SubtleButton(row: true))
+                Button {
                     showingServer = false
                     library.navigate(.page(.settings))
+                } label: {
+                    Text("Server Settings").frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 6)
                 }
-                .buttonStyle(SubtleButton())
+                .buttonStyle(SubtleButton(row: true))
             }
             .padding(15)
             .frame(minWidth: 215, maxWidth: 300, alignment: .leading)
@@ -3453,7 +3676,16 @@ private struct MacOutput: Equatable {
             HStack(spacing: 5) {
                 Image(systemName: page.icon)
                     .font(.system(size: 16, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? selection : textColor)
                     .frame(width: 40, height: 28)
+                    .overlay(alignment: .leading) {
+                        if selected {
+                            Capsule()
+                                .fill(selection)
+                                .frame(width: 3, height: 15)
+                                .padding(.leading, 2)
+                        }
+                    }
                 Text(page.rawValue)
                     .font(.system(size: 13, weight: selected ? .semibold : .medium))
                     .fixedSize()
@@ -3461,7 +3693,7 @@ private struct MacOutput: Equatable {
             }
             .frame(width: railHovered ? expandedRailWidth - 16 : 40, alignment: .leading)
             .foregroundStyle(textColor)
-            .background(selected ? selection.opacity(0.24) : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .background(selected ? selection.opacity(0.18) : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(SubtleButton(row: true))
@@ -3507,13 +3739,15 @@ private struct MacOutput: Equatable {
             .frostedSurface(in: Capsule())
             .keyboardShortcut("k")
             .accessibilityLabel("Show Queue")
-            .modifier(ControlTooltip(label: "Show Queue"))
+            .modifier(ControlTooltip(label: "Show Queue", alignment: .bottomTrailing))
             .opacity(library.showQueue ? 0 : 1)
             .allowsHitTesting(!library.showQueue)
             .accessibilityHidden(library.showQueue)
         }
         .buttonStyle(SubtleButton())
         .padding(.horizontal, 24)
+        .padding(.leading, railHovered ? expandedRailWidth - railWidth : 0)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: railHovered)
         .frame(height: navigationHeight)
     }
 
@@ -3529,7 +3763,7 @@ private struct MacOutput: Equatable {
         .help(label)
     }
 
-    private let queueWidth: CGFloat = 282
+    private let queueWidth: CGFloat = 298
 
     private func queuePanel(expanded: Bool, close: @escaping () -> Void) -> some View {
         let queuedIDs = Set(library.queue.map { $0.track.id })
@@ -3545,10 +3779,29 @@ private struct MacOutput: Equatable {
             }
         }
 
+        let firstUpcoming = library.firstUpcoming
+        let currentIndex = library.playbackQueue.currentIndex
+        let hasUpcoming = firstUpcoming < library.queue.count
+        let firstQueuedPlayedIndex = currentIndex.map { $0 > 0 ? 0 : nil } ?? nil
+        let firstAutoplayID = library.autoplayPreview.first?.entry.id
+        let firstUpcomingID = hasUpcoming ? library.queue[firstUpcoming].id : nil
+        let firstHistoryID = recent.last?.id
+
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 6) {
                 if !expanded { QueueModeControls(library: library) }
                 Spacer(minLength: 0)
+                if hasUpcoming {
+                    Button { library.clearUpcomingQueue() } label: {
+                        Text("Clear").font(.caption.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .frame(height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(SubtleButton())
+                    .accessibilityLabel("Clear Up Next")
+                    .help("Clear Up Next")
+                }
                 if !library.savableQueue.isEmpty {
                     Button {
                         playlistDraft = library.savableQueue
@@ -3560,24 +3813,39 @@ private struct MacOutput: Equatable {
                     }
                     .buttonStyle(SubtleButton())
                     .accessibilityLabel("Save Queue as Playlist")
-                    .modifier(ControlTooltip(label: "Save Queue as Playlist"))
+                    .modifier(ControlTooltip(label: "Save Queue as Playlist", alignment: .bottomTrailing))
                 }
                 if !expanded && library.showQueue { closeQueueButton(close) }
             }
             .zIndex(1)
             ScrollViewReader { scroll in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 13) {
+                    LazyVStack(alignment: .leading, spacing: 11) {
                         ForEach(rows, id: \.self) { row in
                             let focus = QueueFocus(row: row, expanded: expanded)
                             switch row {
                             case .history(let id):
+                                if id == firstHistoryID {
+                                    queueSectionLabel("Played")
+                                }
                                 if let track = recent.first(where: { $0.id == id }) {
                                     queueTrackRow(track, focus: focus, played: true) { library.requestPlayback(.history(track)) }
                                 }
                             case .queued(let id):
-                                if let row = library.playbackQueue.index(of: id) { queueItem(at: row, focus: focus) }
+                                if let idx = library.playbackQueue.index(of: id) {
+                                    if recent.isEmpty && idx == firstQueuedPlayedIndex {
+                                        queueSectionLabel("Played")
+                                    } else if idx == currentIndex {
+                                        queueSectionLabel("Now Playing")
+                                    } else if id == firstUpcomingID {
+                                        queueSectionLabel("Up Next")
+                                    }
+                                    queueItem(at: idx, focus: focus)
+                                }
                             case .autoplay(let id):
+                                if id == firstAutoplayID {
+                                    queueSectionLabel("Autoplay")
+                                }
                                 if let pick = library.autoplayPreview.first(where: { $0.entry.id == id }) {
                                     queueTrackRow(pick.track, focus: focus) {
                                         library.requestPlayback(.autoplay(pick.entry))
@@ -3585,15 +3853,22 @@ private struct MacOutput: Equatable {
                                 }
                             }
                         }
-                        if library.autoplayLoading && library.repeatMode == .off {
-                            ProgressView().controlSize(.small).accessibilityLabel("Finding related songs")
+                        if library.autoplayLoading && library.autoplayEnabled && library.repeatMode == .off {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Finding related songs…").font(.caption).foregroundStyle(mutedText)
+                            }
+                            .padding(.top, 4)
                         } else if library.queue.isEmpty && recent.isEmpty {
-                            Image(systemName: "music.note")
-                                .font(.title2)
-                                .foregroundStyle(mutedText)
-                                .accessibilityLabel("Queue is empty")
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 34)
+                            VStack(spacing: 8) {
+                                Image(systemName: "music.note")
+                                    .font(.title2)
+                                Text("Queue is empty")
+                                    .font(.callout)
+                            }
+                            .foregroundStyle(mutedText)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 34)
                         }
                     }
                 }
@@ -3632,17 +3907,32 @@ private struct MacOutput: Equatable {
         .frame(maxHeight: .infinity, alignment: .topLeading)
     }
 
+    private func queueSectionLabel(_ title: String) -> some View {
+        Text(title)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(mutedText)
+            .textCase(.uppercase)
+            .padding(.top, 4)
+    }
+
     private func queueItem(at row: Int, focus: QueueFocus) -> some View {
         let entry = library.queue[row]
         let current = entry.id == library.playbackQueue.currentID
         let upcoming = row >= library.firstUpcoming
         let track = entry.track
-        return queueTrackRow(track, focus: focus, current: current, played: !current && !upcoming) {
+        return queueTrackRow(track, focus: focus, current: current, played: !current && !upcoming,
+                             onRemove: upcoming ? { library.changeUpcoming(entry.id, by: nil) } : nil) {
             if current {
                 library.requestPlayback(.current(entry.id, pause: library.playing || library.preparingCast))
             } else {
                 library.requestPlayback(.queued(entry.id))
             }
+        }
+        .draggable(upcoming ? entry.id.uuidString : "")
+        .dropDestination(for: String.self) { items, _ in
+            guard upcoming, let raw = items.first, let draggedID = UUID(uuidString: raw) else { return false }
+            library.moveUpcoming(draggedID, before: entry.id)
+            return true
         }
         .contextMenu {
             if upcoming {
@@ -3650,6 +3940,7 @@ private struct MacOutput: Equatable {
                     .disabled(row == library.firstUpcoming)
                 Button("Move Down") { library.changeUpcoming(entry.id, by: 1) }
                     .disabled(row + 1 == library.queue.count)
+                Divider()
                 Button("Remove from Queue") { library.changeUpcoming(entry.id, by: nil) }
             }
         }
@@ -3661,16 +3952,16 @@ private struct MacOutput: Equatable {
         }
         .buttonStyle(SubtleButton())
         .accessibilityLabel("Close Queue")
-        .modifier(ControlTooltip(label: "Close Queue"))
+        .modifier(ControlTooltip(label: "Close Queue", alignment: .bottomTrailing))
     }
 
     private func queueTrackRow(_ track: Track, focus: QueueFocus, current: Bool = false, played: Bool = false,
-                               play: @escaping () -> Void) -> some View {
+                               onRemove: (() -> Void)? = nil, play: @escaping () -> Void) -> some View {
         let action = current && library.playing ? "Pause" : "Play"
         let artSize: CGFloat = current ? 60 : 49
-        return HStack(spacing: 11) {
+        return QueueRowHoverContainer(trackTitle: track.title, onRemove: onRemove) {
             Button(action: play) {
-                RecordArt(id: track.coverArt, server: library.server, zoomsOnHover: true)
+                RecordArt(id: track.coverArt, server: library.server, pixels: 120, zoomsOnHover: true)
                     .frame(width: artSize, height: artSize)
                     .overlay {
                         if current {
@@ -3720,8 +4011,13 @@ private struct MacOutput: Equatable {
                 }
             }
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
         .opacity(played ? 0.55 : 1)
-        .modifier(SubtleRow(hoverColor: current ? .clear : .white))
+        .modifier(SubtleRow(hoverColor: .white, cornerRadius: 12))
+        .onTapGesture {
+            if library.canRequestPlayback { play() }
+        }
     }
 
     private func outputPicker(close: @escaping () -> Void) -> some View {
@@ -3782,14 +4078,19 @@ private struct MacOutput: Equatable {
                 Spacer()
                 if selected { Image(systemName: "checkmark").foregroundStyle(selection) }
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
             .contentShape(Rectangle())
         }
-        .buttonStyle(SubtleButton())
+        .buttonStyle(SubtleButton(row: true))
         .disabled(!library.canSelectOutput)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func openPlayer() {
+    private func openPlayer(openingLyrics: Bool = false) {
+        if openingLyrics {
+            UserDefaults.standard.set("lyrics", forKey: "expanded-player-panel")
+        }
         showingNowPlaying = true
     }
 
@@ -3798,11 +4099,13 @@ private struct MacOutput: Equatable {
     }
 
     private var transport: some View {
-        let sideWidth: CGFloat = 178
+        let busyLabel: String? = library.preparingCast
+            ? "Preparing audio…"
+            : (library.restoringOutput ? "Connecting output…" : (library.outputBusy ? "Sending to \(selectedOutput.name)…" : nil))
         return HStack(spacing: 16) {
             HStack(spacing: 10) {
                 Button { openPlayer() } label: {
-                    RecordArt(id: library.current?.coverArt, server: library.server, zoomsOnHover: true)
+                    RecordArt(id: library.current?.coverArt, server: library.server, pixels: 120, zoomsOnHover: true)
                         .frame(width: 44, height: 44)
                 }
                 .buttonStyle(SubtleButton())
@@ -3815,15 +4118,19 @@ private struct MacOutput: Equatable {
                     }
                     .buttonStyle(SubtleButton())
                     .disabled(library.current == nil)
-                    if library.preparingCast {
-                        Text("Preparing audio…").font(.caption).foregroundStyle(mutedText)
+                    .help(library.current?.title ?? "")
+                    if let busyLabel {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini)
+                            Text(busyLabel).font(.caption).foregroundStyle(mutedText).lineLimit(1)
+                        }
                     } else if let track = library.current, let artist = track.artist {
                         ArtistCredit(library: library, name: artist, id: track.artistId).font(.caption)
                     }
                 }
                 Spacer(minLength: 0)
             }
-            .frame(width: sideWidth, alignment: .leading)
+            .frame(minWidth: 178, maxWidth: 260, alignment: .leading)
             VStack(spacing: 5) {
                 PlayerTransport(library: library, expanded: false)
                 PlaybackPositionReader(clock: library.playbackPosition) { position in
@@ -3852,14 +4159,17 @@ private struct MacOutput: Equatable {
                 .foregroundStyle(mutedText)
                 if let details = library.streamDetails?.text ?? library.sourceDetails?.text {
                     Text(library.streamDetails?.text == nil ? "Source \(details)" : details)
-                        .font(.system(size: 9, weight: .medium))
+                        .font(.system(size: 9.5, weight: .medium))
                         .foregroundStyle(mutedText)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(.white.opacity(0.07), in: Capsule())
                         .lineLimit(1)
                 }
             }
             .frame(maxWidth: .infinity)
             HStack(spacing: 14) {
-                Button { openPlayer() } label: {
+                Button { openPlayer(openingLyrics: true) } label: {
                     Image(systemName: "quote.bubble")
                         .font(.system(size: 15, weight: .medium))
                         .frame(width: 36, height: 36)
@@ -3887,13 +4197,49 @@ private struct MacOutput: Equatable {
                 }
                 .frame(width: 106)
             }
-            .frame(width: sideWidth, alignment: .trailing)
+            .frame(width: 178, alignment: .trailing)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 9)
-        .frame(width: 650)
+        .frame(minWidth: 650, maxWidth: 820)
+        .padding(.horizontal, 20)
         .frostedSurface(in: RoundedRectangle(cornerRadius: 23), shade: chrome.opacity(0.22))
         .contentShape(RoundedRectangle(cornerRadius: 23))
+    }
+}
+
+private struct QueueRowHoverContainer<Content: View>: View {
+    let trackTitle: String
+    let onRemove: (() -> Void)?
+    @ViewBuilder let content: () -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var rowHovered = false
+    @State private var removeHovered = false
+
+    var body: some View {
+        HStack(spacing: 11) {
+            content()
+            if let onRemove {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(removeHovered ? textColor : mutedText)
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(removeHovered ? Color.white.opacity(0.18) : Color.white.opacity(0.08)))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .scaleEffect(removeHovered && !reduceMotion ? 1.08 : 1)
+                .opacity(rowHovered ? 1 : 0)
+                .allowsHitTesting(rowHovered)
+                .onHover { removeHovered = $0 }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: rowHovered)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: removeHovered)
+                .accessibilityLabel("Remove \(trackTitle) from Queue")
+                .help("Remove from Queue")
+            }
+        }
+        .onHover { rowHovered = $0 }
     }
 }
 
@@ -3947,6 +4293,7 @@ private final class QueueOutsideClickView: NSView {
 private struct JumpRailTrackingRegion: NSViewRepresentable {
     let rowHeight: CGFloat
     let rowCount: Int
+    let active: Bool
     let onHover: (Int?) -> Void
 
     func makeNSView(context: Context) -> JumpRailTrackingView { JumpRailTrackingView() }
@@ -3955,6 +4302,11 @@ private struct JumpRailTrackingRegion: NSViewRepresentable {
         view.rowHeight = rowHeight
         view.rowCount = rowCount
         view.onHover = onHover
+        view.setActive(active)
+    }
+
+    static func dismantleNSView(_ view: JumpRailTrackingView, coordinator: ()) {
+        view.stopMonitoring()
     }
 }
 
@@ -3964,27 +4316,51 @@ final class JumpRailTrackingView: NSView {
     var onHover: ((Int?) -> Void)?
     private var pointerArea: NSTrackingArea?
     private var moveMonitor: Any?
+    private var isActive = false
+    private var lastHover: Int?
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        super.viewWillMove(toWindow: newWindow)
+    func setActive(_ active: Bool) {
+        guard isActive != active else { return }
+        isActive = active
+        if active {
+            startMonitoringIfNeeded()
+        } else {
+            stopMonitoring()
+            if lastHover != nil {
+                lastHover = nil
+                onHover?(nil)
+            }
+        }
+    }
+
+    func stopMonitoring() {
         if let moveMonitor {
             NSEvent.removeMonitor(moveMonitor)
             self.moveMonitor = nil
         }
     }
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        guard let window else { return }
+    private func startMonitoringIfNeeded() {
+        guard isActive, moveMonitor == nil, let window else { return }
         window.acceptsMouseMovedEvents = true
         // Observe the window’s moves even when a SwiftUI button owns the hit region.
         moveMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
-            if let self, self.window === event.window { self.updateHover(with: event) }
+            if let self, self.isActive, self.window === event.window { self.updateHover(with: event) }
             return event
         }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        stopMonitoring()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        startMonitoringIfNeeded()
     }
 
     override func updateTrackingAreas() {
@@ -3997,17 +4373,27 @@ final class JumpRailTrackingView: NSView {
         pointerArea = area
     }
 
-    override func mouseEntered(with event: NSEvent) { updateHover(with: event) }
-    override func mouseExited(with event: NSEvent) { onHover?(nil) }
+    override func mouseEntered(with event: NSEvent) { if isActive { updateHover(with: event) } }
+    override func mouseExited(with event: NSEvent) {
+        if lastHover != nil {
+            lastHover = nil
+            onHover?(nil)
+        }
+    }
 
     private func updateHover(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        guard rowHeight > 0, bounds.contains(point) else {
-            onHover?(nil)
-            return
+        let next: Int?
+        if rowHeight > 0, bounds.contains(point) {
+            let index = Int((point.y - bounds.minY) / rowHeight)
+            next = (0..<rowCount).contains(index) ? index : nil
+        } else {
+            next = nil
         }
-        let index = Int((point.y - bounds.minY) / rowHeight)
-        onHover?((0..<rowCount).contains(index) ? index : nil)
+        if lastHover != next {
+            lastHover = next
+            onHover?(next)
+        }
     }
 
 }
@@ -4052,21 +4438,42 @@ struct JumpRailLayout {
     }
 }
 
-@MainActor private struct AlphabeticalBrowser<Item: Identifiable, Rows: View>: View {
-    let title: String
-    let items: [Item]
-    let name: KeyPath<Item, String>
-    let detail: (Item) -> String
-    let loading: Bool
-    let failure: String?
-    let retry: () -> Void
-    @ViewBuilder let rows: ([Item], [Item], Int) -> Rows
-
-    private struct IndexedItem {
+private enum AlphabeticalIndex {
+    struct Entry<Item: Identifiable & Sendable>: Sendable {
         let item: Item
         let letter: String
         let searchable: String
     }
+
+    static let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ#").map(String.init)
+    static let alphabetSet = Set(alphabet)
+
+    static func folded(_ value: String) -> String {
+        value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    }
+
+    static func build<Item: Identifiable & Sendable>(_ snapshot: [(Item, String, String)]) -> [Entry<Item>] {
+        snapshot.sorted {
+            $0.1.localizedStandardCompare($1.1) == .orderedAscending
+        }.map { item, title, extra in
+            let normalized = folded(title)
+            let first = normalized.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1).uppercased()
+            let letter = alphabetSet.contains(first) ? first : "#"
+            return Entry(item: item, letter: letter, searchable: normalized + " " + folded(extra))
+        }
+    }
+}
+
+@MainActor private struct AlphabeticalBrowser<Item: Identifiable & Sendable, Rows: View>: View {
+    let title: String
+    let items: [Item]
+    let name: KeyPath<Item, String>
+    let detail: (Item) -> String
+    let active: Bool
+    let loading: Bool
+    let failure: String?
+    let retry: () -> Void
+    @ViewBuilder let rows: ([Item], [Item], Int) -> Rows
 
     private struct Section: Identifiable {
         let id: String
@@ -4077,11 +4484,11 @@ struct JumpRailLayout {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoveringLetter: Int?
     @State private var query = ""
-    @State private var index: [IndexedItem] = []
+    @State private var index: [AlphabeticalIndex.Entry<Item>] = []
     @State private var sections: [Section] = []
     @State private var ordered: [Item] = []
     @State private var letters = Set<String>()
-    private let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ#").map(String.init)
+    @State private var filterRevision = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -4125,19 +4532,22 @@ struct JumpRailLayout {
         .padding(.bottom, 12)
         .frame(maxWidth: 1200, maxHeight: .infinity, alignment: .topLeading)
         .frame(maxWidth: .infinity)
-        .onChange(of: items.count, initial: true) {
-            index = items.sorted {
-                $0[keyPath: name].localizedStandardCompare($1[keyPath: name]) == .orderedAscending
-            }.map { item in
-                let title = item[keyPath: name]
-                let normalized = folded(title)
-                let first = normalized.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1).uppercased()
-                let letter = alphabet.contains(first) ? first : "#"
-                return IndexedItem(item: item, letter: letter, searchable: normalized + " " + folded(detail(item)))
-            }
+        .task(id: items.count) {
+            let snapshot = items.map { ($0, $0[keyPath: name], detail($0)) }
+            let built = await Task.detached(priority: .userInitiated) {
+                AlphabeticalIndex.build(snapshot)
+            }.value
+            guard !Task.isCancelled else { return }
+            index = built
             filter()
         }
-        .onChange(of: query) { filter() }
+        .task(id: query) {
+            if !query.isEmpty {
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            filter()
+        }
     }
 
     private var results: some View {
@@ -4158,15 +4568,18 @@ struct JumpRailLayout {
                     }
                 }
                 .contentMargins(.bottom, playerClearance, for: .scrollContent)
-                .onChange(of: query) {
-                    if let first = sections.first { proxy.scrollTo(first.id, anchor: .top) }
+                .onChange(of: filterRevision) {
+                    if !query.isEmpty, let first = sections.first { proxy.scrollTo(first.id, anchor: .top) }
                 }
                 GeometryReader { geometry in
-                    let height = min(17, geometry.size.height / CGFloat(alphabet.count))
-                    let layout = JumpRailLayout(rowHeight: height, count: alphabet.count, hovered: hoveringLetter)
+                    let height = min(17, geometry.size.height / CGFloat(AlphabeticalIndex.alphabet.count))
+                    let effectiveHover = hoveringLetter.flatMap {
+                        AlphabeticalIndex.alphabet.indices.contains($0) && letters.contains(AlphabeticalIndex.alphabet[$0]) ? $0 : nil
+                    }
+                    let layout = JumpRailLayout(rowHeight: height, count: AlphabeticalIndex.alphabet.count, hovered: effectiveHover)
                     VStack(spacing: 0) {
-                        ForEach(alphabet.indices, id: \.self) { index in
-                            let letter = alphabet[index]
+                        ForEach(AlphabeticalIndex.alphabet.indices, id: \.self) { index in
+                            let letter = AlphabeticalIndex.alphabet[index]
                             let available = letters.contains(letter)
                             Button {
                                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.30)) {
@@ -4185,11 +4598,24 @@ struct JumpRailLayout {
                         }
                     }
                     .background {
-                        JumpRailTrackingRegion(rowHeight: height, rowCount: alphabet.count) { target in
+                        JumpRailTrackingRegion(rowHeight: height, rowCount: AlphabeticalIndex.alphabet.count, active: active) { target in
                             if hoveringLetter != target { hoveringLetter = target }
                         }
                     }
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveringLetter)
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { drag in
+                                guard height > 0 else { return }
+                                let idx = max(0, min(AlphabeticalIndex.alphabet.count - 1, Int(drag.location.y / height)))
+                                if hoveringLetter != idx { hoveringLetter = idx }
+                                let letter = AlphabeticalIndex.alphabet[idx]
+                                if letters.contains(letter) {
+                                    proxy.scrollTo(letter, anchor: .top)
+                                }
+                            }
+                            .onEnded { _ in hoveringLetter = nil }
+                    )
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: effectiveHover)
                 }
                 .frame(width: 40)
                 .padding(.bottom, playerClearance)
@@ -4206,11 +4632,11 @@ struct JumpRailLayout {
     }
 
     private func filter() {
-        let needle = folded(query.trimmingCharacters(in: .whitespacesAndNewlines))
+        let needle = AlphabeticalIndex.folded(query.trimmingCharacters(in: .whitespacesAndNewlines))
         let found = index.filter { needle.isEmpty || $0.searchable.contains(needle) }
         let groups = Dictionary(grouping: found, by: \.letter)
         var offset = 0
-        sections = alphabet.compactMap { letter in
+        sections = AlphabeticalIndex.alphabet.compactMap { letter in
             guard let group = groups[letter] else { return nil }
             let entries = group.map(\.item)
             let section = Section(id: letter, items: entries, offset: offset)
@@ -4219,10 +4645,53 @@ struct JumpRailLayout {
         }
         ordered = sections.flatMap(\.items)
         letters = Set(groups.keys)
+        filterRevision += 1
     }
+}
 
-    private func folded(_ value: String) -> String {
-        value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+@MainActor private struct AlbumCard: View {
+    let album: Album
+    let server: Server?
+    let canPlay: Bool
+    let onOpen: () -> Void
+    let onPlay: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .bottomTrailing) {
+                Button(action: onOpen) {
+                    RecordArt(id: album.coverArt, server: server, zoomsOnHover: true)
+                        .aspectRatio(1, contentMode: .fit)
+                }
+                .buttonStyle(.plain)
+                .help(album.name)
+                if hovered && canPlay {
+                    Button(action: onPlay) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(selection, in: Circle())
+                            .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                    }
+                    .buttonStyle(SubtleButton())
+                    .padding(8)
+                    .accessibilityLabel("Play \(album.name)")
+                    .help("Play \(album.name)")
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                }
+            }
+            .onHover { hovered = $0 }
+            Button(action: onOpen) {
+                Text(album.name).font(.callout.weight(.semibold)).foregroundStyle(textColor).lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(TextLinkButton())
+            .help(album.name)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 
@@ -4240,6 +4709,7 @@ struct JumpRailLayout {
     @State private var detailArtwork: NSImage?
     @State private var detailCoverID: String?
     @State private var genreShowsSongs = false
+    @State private var playlistTargetTrack: Track?
 
     private var backdropCoverID: String? {
         switch route {
@@ -4335,6 +4805,25 @@ struct JumpRailLayout {
         .task(id: route == .page(.search) ? SearchRequest(query: searchQuery, submission: searchSubmission) : nil) {
             if route == .page(.search) { await runSearch(searchQuery) }
         }
+        .sheet(item: $playlistTargetTrack) { song in
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Add “\(song.title)” to Playlist").font(.headline).lineLimit(1)
+                    Spacer()
+                    Button("Done") { playlistTargetTrack = nil }
+                        .buttonStyle(SubtleButton())
+                        .keyboardShortcut(.cancelAction)
+                }
+                PlaylistChooser(library: library, song: song) { name in
+                    library.notice = "Added “\(song.title)” to \(name)."
+                    playlistTargetTrack = nil
+                }
+            }
+            .padding(16)
+            .frame(minWidth: 300)
+            .tint(selection)
+            .preferredColorScheme(.dark)
+        }
     }
 
     private var pageScroll: some View {
@@ -4356,7 +4845,7 @@ struct JumpRailLayout {
                         ForEach(section) { album in
                             HStack(spacing: 12) {
                                 Button { library.navigate(.album(album)) } label: {
-                                    RecordArt(id: album.coverArt, server: library.server, zoomsOnHover: true)
+                                    RecordArt(id: album.coverArt, server: library.server, pixels: 120, zoomsOnHover: true)
                                         .frame(width: 42, height: 42)
                                 }
                                 .buttonStyle(SubtleButton())
@@ -4379,9 +4868,12 @@ struct JumpRailLayout {
                                 .buttonStyle(SubtleButton())
                                 .accessibilityHidden(true)
                             }
-                            .padding(7)
-                            .modifier(SubtleRow())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .modifier(SubtleRow(cornerRadius: 11))
                             .modifier(PrefetchAlbumOnHover(server: library.server, albumID: album.id))
+                            .onTapGesture { library.navigate(.album(album)) }
+                            .contextMenu { albumContextMenu(album) }
                         }
                     }
                 case .page(.songs):
@@ -4446,17 +4938,17 @@ struct JumpRailLayout {
         }
     }
 
-    private func indexed<Item: Identifiable, Rows: View>(
+    private func indexed<Item: Identifiable & Sendable, Rows: View>(
         _ items: [Item], name: KeyPath<Item, String>, detail: @escaping (Item) -> String = { _ in "" },
         @ViewBuilder rows: @escaping ([Item], [Item], Int) -> Rows
     ) -> some View {
-        AlphabeticalBrowser(title: route.title, items: items, name: name, detail: detail,
+        AlphabeticalBrowser(title: route.title, items: items, name: name, detail: detail, active: active,
                             loading: loadingPage, failure: failure, retry: { Task { await refresh() } }, rows: rows)
     }
 
     private func indexRow(title: String, subtitle: String?, cover: String?) -> some View {
         HStack(spacing: 12) {
-            RecordArt(id: cover, server: library.server, zoomsOnHover: true)
+            RecordArt(id: cover, server: library.server, pixels: 120, zoomsOnHover: true)
                 .frame(width: 42, height: 42)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.callout.weight(.semibold)).lineLimit(1)
@@ -4515,24 +5007,40 @@ struct JumpRailLayout {
                 Button("Browse Albums") { library.navigate(.page(.albums)) }.buttonStyle(SubtleButton(framed: true))
             }
             if !recentAlbums.isEmpty {
-                groupHeading("Recently Played", destination: .history)
-                Button {
-                    if let seed = library.history.prefix(6).randomElement() { library.startRadio(seed) }
-                } label: {
-                    Label("Discovery Mix", systemImage: "sparkles")
+                HStack(alignment: .center) {
+                    groupHeading("Recently Played", destination: .history)
+                    Spacer()
+                    let remoteSeeds = library.history.prefix(6).filter { $0.localURL == nil }
+                    if !remoteSeeds.isEmpty {
+                        Button {
+                            if let seed = remoteSeeds.randomElement() { library.startRadio(seed) }
+                        } label: {
+                            Label("Discovery Mix", systemImage: "sparkles")
+                                .font(.callout)
+                        }
+                        .buttonStyle(SubtleButton(framed: true))
+                        .disabled(!library.canRequestPlayback)
+                    }
                 }
-                .disabled(!library.canRequestPlayback)
                 albumGrid(recentAlbums)
             }
             if !albums.isEmpty {
                 groupHeading("Recently Added", destination: .albums)
                 albumGrid(albums)
+            } else if loadingPage && library.server != nil {
+                ProgressView("Loading library…").controlSize(.small)
             }
             if library.server != nil { newReleases(preview: true) }
             if library.server != nil {
-                groupHeading("Playlists", destination: .playlists)
-                Button(action: buildPlaylist) { Label("Build Playlist…", systemImage: "plus") }
+                HStack(alignment: .center) {
+                    groupHeading("Playlists", destination: .playlists)
+                    Spacer()
+                    Button(action: buildPlaylist) {
+                        Label("Build Playlist…", systemImage: "plus")
+                            .font(.callout)
+                    }
                     .buttonStyle(SubtleButton(framed: true))
+                }
                 if homePlaylistError {
                     Button("Retry Playlists") { homePlaylistRetry += 1 }.buttonStyle(SubtleButton())
                 }
@@ -4560,6 +5068,9 @@ struct JumpRailLayout {
                         searchFocused = true
                     }
                     .onSubmit { submitSearch() }
+                if library.server != nil && !searchQuery.isEmpty && resultsQuery != searchQuery && failure == nil {
+                    ProgressView().controlSize(.small).accessibilityLabel("Searching")
+                }
                 if !library.searchText.isEmpty {
                     Button {
                         library.searchText = ""
@@ -4583,14 +5094,12 @@ struct JumpRailLayout {
                     [$0.title, $0.artist ?? "", $0.album ?? ""].contains { $0.localizedCaseInsensitiveContains(searchQuery) }
                 }
                 if !matches.isEmpty { Text("Local Files").font(.title3.bold()); tracks(matches) }
-                if resultsQuery == searchQuery {
-                    if !artists.isEmpty { Text("Artists").font(.title3.bold()); artistList }
-                    if !albums.isEmpty { Text("Albums").font(.title3.bold()); albumGrid(albums) }
-                    if !songs.isEmpty { Text("Server Tracks").font(.title3.bold()); tracks(songs) }
-                    if matches.isEmpty && songs.isEmpty && artists.isEmpty && albums.isEmpty && failure == nil {
-                        empty("No matches", text: "Try another song, artist, or album.", icon: "magnifyingglass")
-                    }
-                } else if library.server != nil && failure == nil {
+                if !artists.isEmpty { Text("Artists").font(.title3.bold()); artistList }
+                if !albums.isEmpty { Text("Albums").font(.title3.bold()); albumGrid(albums) }
+                if !songs.isEmpty { Text("Server Tracks").font(.title3.bold()); tracks(songs) }
+                if resultsQuery == searchQuery && matches.isEmpty && songs.isEmpty && artists.isEmpty && albums.isEmpty && failure == nil {
+                    empty("No matches", text: "Try another song, artist, or album.", icon: "magnifyingglass")
+                } else if resultsQuery != searchQuery && matches.isEmpty && songs.isEmpty && artists.isEmpty && albums.isEmpty && library.server != nil && failure == nil {
                     ProgressView("Searching…").controlSize(.small)
                 }
             }
@@ -4602,10 +5111,15 @@ struct JumpRailLayout {
             LazyVStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(stride(from: currentYear - currentYear % 10, through: 1900, by: -10)), id: \.self) { year in
                     Button { library.navigate(.decade(year)) } label: {
-                        Label("\(year)s", systemImage: "calendar").frame(maxWidth: .infinity, alignment: .leading)
+                        HStack {
+                            Label("\(year)s", systemImage: "calendar")
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(mutedText)
+                        }
+                        .padding(9)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(SubtleButton())
-                    .padding(.vertical, 5)
+                    .buttonStyle(SubtleButton(row: true))
                 }
             }
         case .decade:
@@ -4651,10 +5165,25 @@ struct JumpRailLayout {
             }
             loadMore
         case .page(.playlists):
+            pageTitle("Playlists")
             Button(action: buildPlaylist) { Label("Build Playlist…", systemImage: "plus") }
                 .buttonStyle(SubtleButton(prominent: true))
             if playlists.isEmpty && !loadingPage && failure == nil { empty("No playlists", text: "Save a queue to create one.", icon: "music.note.list") }
-            collectionLinks(playlists, title: \.name, icon: "music.note.list") { library.navigate(.playlist($0)) }
+            LazyVStack(alignment: .leading, spacing: 4) {
+                ForEach(playlists) { playlist in
+                    Button { library.navigate(.playlist(playlist)) } label: {
+                        HStack {
+                            Label(playlist.name, systemImage: "music.note.list")
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(mutedText)
+                        }
+                        .padding(9)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(SubtleButton(row: true))
+                    .contextMenu { playlistContextMenu(playlist) }
+                }
+            }
         case .playlist(let playlist):
             pageTitle(playlist.name)
             HStack {
@@ -4759,7 +5288,7 @@ struct JumpRailLayout {
         }
         if loadingPage && route != .page(.search) {
             switch route {
-            case .album, .newReleases: EmptyView()
+            case .album, .newReleases, .page(.home): EmptyView()
             default: ProgressView("Loading…").controlSize(.small)
             }
         }
@@ -4985,9 +5514,20 @@ struct JumpRailLayout {
                         .help(item.title)
                     albumCreditLinks(album).font(.caption)
                 } else if let release = item.catalog {
-                    Link(destination: release.url) { releaseTile(item) }
+                    Link(destination: release.url) {
+                        releaseTile(item)
+                            .overlay(alignment: .topTrailing) {
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(5)
+                                    .background(.black.opacity(0.65), in: Circle())
+                                    .padding(7)
+                                    .accessibilityHidden(true)
+                            }
+                    }
                         .buttonStyle(SubtleButton())
-                        .help("View \(item.title) on MusicBrainz")
+                        .help("View \(item.title) on MusicBrainz (opens in browser)")
                     HStack(spacing: 5) {
                         ForEach(release.credits ?? [], id: \.artist.id) { credit in
                             ArtistCredit(library: library, name: credit.name ?? credit.artist.name,
@@ -5250,16 +5790,55 @@ struct JumpRailLayout {
     private func albumGrid(_ items: [Album]) -> some View {
         coverGrid(items) { album in
             VStack(alignment: .leading, spacing: 6) {
-                Button { library.navigate(.album(album)) } label: {
-                    albumTile(title: album.name, cover: album.coverArt)
-                }
-                .buttonStyle(TextLinkButton())
-                .modifier(PrefetchAlbumOnHover(server: library.server, albumID: album.id))
-                .help(album.name)
+                AlbumCard(album: album, server: library.server, canPlay: library.canRequestPlayback,
+                          onOpen: { library.navigate(.album(album)) },
+                          onPlay: { Task { await playAlbum(album, shuffle: false) } })
+                    .modifier(PrefetchAlbumOnHover(server: library.server, albumID: album.id))
+                    .contextMenu { albumContextMenu(album) }
                 albumCreditLinks(album).font(.caption)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private func playAlbum(_ album: Album, shuffle: Bool, queueOnly: Bool = false) async {
+        guard let server = library.server else { return }
+        guard let songs = try? await AlbumDetailCache.shared.detail(on: server, id: album.id)?.song?.filter({ $0.isVideo != true }),
+              !songs.isEmpty else { return }
+        if queueOnly { library.enqueue(songs) }
+        else if shuffle { library.shuffle(songs) }
+        else { library.play(songs) }
+    }
+
+    private func playPlaylist(_ playlist: MusicPlaylist, shuffle: Bool, queueOnly: Bool = false) async {
+        guard let server = library.server else { return }
+        guard let songs = try? await server.request("getPlaylist", ["id": playlist.id]).playlist?.entry?.filter({ $0.isVideo != true }),
+              !songs.isEmpty else { return }
+        if queueOnly { library.enqueue(songs) }
+        else if shuffle { library.shuffle(songs) }
+        else { library.play(songs) }
+    }
+
+    @ViewBuilder private func albumContextMenu(_ album: Album) -> some View {
+        Button("Play Album") { Task { await playAlbum(album, shuffle: false) } }
+            .disabled(!library.canRequestPlayback)
+        Button("Shuffle Album") { Task { await playAlbum(album, shuffle: true) } }
+            .disabled(!library.canRequestPlayback)
+        Button("Add to Queue") { Task { await playAlbum(album, shuffle: false, queueOnly: true) } }
+        if let artist = album.artist {
+            Divider()
+            Button("Go to Artist") {
+                library.navigate(.artist(Artist(id: album.artistId ?? artist, name: artist, coverArt: nil, albumCount: nil, musicBrainzId: nil)))
+            }
+        }
+    }
+
+    @ViewBuilder private func playlistContextMenu(_ playlist: MusicPlaylist) -> some View {
+        Button("Play Playlist") { Task { await playPlaylist(playlist, shuffle: false) } }
+            .disabled(!library.canRequestPlayback)
+        Button("Shuffle Playlist") { Task { await playPlaylist(playlist, shuffle: true) } }
+            .disabled(!library.canRequestPlayback)
+        Button("Add to Queue") { Task { await playPlaylist(playlist, shuffle: false, queueOnly: true) } }
     }
 
     private var artistList: some View {
@@ -5289,11 +5868,18 @@ struct JumpRailLayout {
 
     private func tracks(_ items: [Track], numbered: Bool = false, showsArtwork: Bool = false, allTracks: [Track]? = nil,
                         sectionOffset: Int = 0) -> some View {
-        LazyVStack(spacing: 1) {
-            ForEach(items.indices, id: \.self) { index in
+        let isAlbumPage: Bool
+        if case .album = route { isAlbumPage = true } else { isAlbumPage = false }
+        return LazyVStack(spacing: 1) {
+            ForEach(0..<items.count, id: \.self) { index in
                 let track = items[index]
                 let current = library.current?.id == track.id
-                let play = { library.play(allTracks ?? items, at: sectionOffset + index) }
+                let play = {
+                    if current { library.toggle() }
+                    else { library.play(allTracks ?? items, at: sectionOffset + index) }
+                }
+                let trackNumber = isAlbumPage ? (track.track ?? (index + 1)) : (index + 1)
+                let playVerb = current && library.playing ? "Pause" : "Play"
                 HStack(alignment: .center, spacing: 13) {
                     Button(action: play) {
                         Group {
@@ -5301,7 +5887,7 @@ struct JumpRailLayout {
                                 PlayingIndicator(playing: library.playing, visible: motionVisible,
                                                  clock: library.playbackPosition, trace: library.currentAudioLevels)
                             } else if numbered {
-                                Text(String(index + 1)).font(.caption.monospacedDigit()).foregroundStyle(mutedText)
+                                Text(String(trackNumber)).font(.caption.monospacedDigit()).foregroundStyle(mutedText)
                             } else {
                                 Image(systemName: "play.circle")
                                     .font(.body).foregroundStyle(mutedText)
@@ -5315,7 +5901,7 @@ struct JumpRailLayout {
                     .disabled(!library.canRequestPlayback)
 
                     if showsArtwork {
-                        RecordArt(id: track.coverArt, server: library.server)
+                        RecordArt(id: track.coverArt, server: library.server, pixels: 120)
                             .frame(width: 36, height: 36)
                     }
 
@@ -5326,7 +5912,8 @@ struct JumpRailLayout {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(TextLinkButton())
-                        .help("Play \(track.title)")
+                        .accessibilityLabel("\(playVerb) \(track.title)\(track.artist.map { " by \($0)" } ?? "")")
+                        .help("\(playVerb) \(track.title)")
                         .disabled(!library.canRequestPlayback)
                         if showsArtwork, let name = track.album {
                             Text(name).font(.caption).foregroundStyle(mutedText).lineLimit(1)
@@ -5338,26 +5925,37 @@ struct JumpRailLayout {
                             }
                         }
                     }
-                    Text(clock(track.duration)).font(.caption.monospacedDigit()).foregroundStyle(mutedText)
+                    let durationText = clock(track.duration)
+                    Text(durationText).font(.caption.monospacedDigit()).foregroundStyle(mutedText)
                         .frame(width: 52)
-                        .accessibilityLabel("Duration \(clock(track.duration))")
+                        .accessibilityLabel("Duration \(durationText)")
                     Button { library.addNext(track) } label: {
-                        Image(systemName: "text.insert")
+                        Image(systemName: "text.line.first.and.arrowtriangle.forward")
+                            .font(.system(size: 13, weight: .medium))
                             .frame(width: 28, height: 28)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(SubtleButton())
                     .accessibilityLabel("Play \(track.title) Next")
+                    .help("Play Next")
                 }
-                .padding(.horizontal, 9)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .modifier(SubtleRow(fill: current ? selection.opacity(0.12) : (index.isMultiple(of: 2) ? .white.opacity(0.035) : .clear)))
+                .modifier(SubtleRow(fill: current ? selection.opacity(0.12) : (index.isMultiple(of: 2) ? .white.opacity(0.035) : .clear), cornerRadius: 10))
+                .onTapGesture {
+                    if library.canRequestPlayback { play() }
+                }
                 .contextMenu {
+                    Button("Play Next") { library.addNext(track) }
                     Button("Add to Queue") { library.enqueue([track]) }
                     if track.localURL != nil {
+                        Divider()
                         Button("Remove from Library") { library.removeLocal(track) }
                     } else {
+                        Button("Add to Playlist…") { playlistTargetTrack = track }
+                            .disabled(library.server == nil)
                         Button("Start Song Radio") { library.startRadio(track) }
+                            .disabled(!library.canRequestPlayback)
                         let favorite = library.favoriteOverrides[track.id] ?? (track.starred != nil || route == .page(.favorites))
                         Button(favorite ? "Remove Favorite" : "Favorite Song") {
                             Task { await library.setFavorite(track, to: !favorite) }
@@ -5373,6 +5971,20 @@ struct JumpRailLayout {
                                 }
                             }
                             Button("Clear Rating") { Task { await library.setRating(track, to: 0) } }
+                        }
+                        if track.albumId != nil || track.artistId != nil {
+                            Divider()
+                            if let stubAlbum = Album(stubFrom: track) {
+                                Button("Go to Album") {
+                                    library.navigate(.album(stubAlbum))
+                                }
+                            }
+                            if let artistID = track.artistId, let artistName = track.artist {
+                                Button("Go to Artist") {
+                                    library.navigate(.artist(Artist(id: artistID, name: artistName, coverArt: nil,
+                                                                    albumCount: nil, musicBrainzId: nil)))
+                                }
+                            }
                         }
                     }
                 }
@@ -5473,11 +6085,10 @@ struct JumpRailLayout {
         let submitNow = immediateSearch
         immediateSearch = false
         failure = nil
-        resultsQuery = nil
-        artists = []
-        albums = []
-        songs = []
         guard !query.isEmpty, let server = library.server else {
+            artists = []
+            albums = []
+            songs = []
             resultsQuery = query
             return
         }
@@ -5677,27 +6288,31 @@ private struct MovingCover: View {
         .accessibilityHidden(true)
         .task(id: playing && !reduceMotion ? id.map { "\(server?.historyKey ?? "")|\($0)" } : nil) {
             frame = nil
-            guard playing, !reduceMotion, let id, let server, let data = await server.coverData(id, size: nil),
-                  let source = CGImageSourceCreateWithData(data as CFData, nil) else { return }
-            let count = CGImageSourceGetCount(source)
-            guard count > 1, count <= 180 else { return }
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceThumbnailMaxPixelSize: 350,
-                kCGImageSourceCreateThumbnailWithTransform: true
-            ]
-            var frames: [(CGImage, Double)] = []
-            for index in 0..<count {
-                guard !Task.isCancelled,
-                      let image = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else { return }
-                let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [String: Any]
-                let delay = ["{GIF}", "{WebP}", "{PNG}"].lazy.compactMap { key -> Double? in
-                    guard let values = props?[key] as? [String: Any] else { return nil }
-                    return values["UnclampedDelayTime"] as? Double ?? values["DelayTime"] as? Double
-                }.first ?? 0.10
-                frames.append((image, delay.isFinite ? min(5, max(0.05, delay)) : 0.10))
-                if index % 8 == 7 { await Task.yield() }
-            }
+            guard playing, !reduceMotion, let id, let server, let data = await server.coverData(id, size: nil) else { return }
+            let frames: [(CGImage, Double)] = await Task.detached(priority: .utility) {
+                guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return [] }
+                let count = CGImageSourceGetCount(source)
+                guard count > 1, count <= 180 else { return [] }
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 350,
+                    kCGImageSourceCreateThumbnailWithTransform: true
+                ]
+                var decoded: [(CGImage, Double)] = []
+                decoded.reserveCapacity(count)
+                for index in 0..<count {
+                    guard !Task.isCancelled,
+                          let image = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else { return [] }
+                    let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [String: Any]
+                    let delay = ["{GIF}", "{WebP}", "{PNG}"].lazy.compactMap { key -> Double? in
+                        guard let values = props?[key] as? [String: Any] else { return nil }
+                        return values["UnclampedDelayTime"] as? Double ?? values["DelayTime"] as? Double
+                    }.first ?? 0.10
+                    decoded.append((image, delay.isFinite ? min(5, max(0.05, delay)) : 0.10))
+                }
+                return decoded
+            }.value
+            guard !frames.isEmpty, !Task.isCancelled else { return }
             while !Task.isCancelled {
                 for (image, delay) in frames {
                     guard !Task.isCancelled else { return }
@@ -5721,7 +6336,7 @@ private struct AirPlayPicker: NSViewRepresentable {
     }
 
     func updateNSView(_ view: AVRoutePickerView, context: Context) {
-        view.player = player
+        if view.player !== player { view.player = player }
     }
 }
 
@@ -5732,6 +6347,7 @@ private struct AirPlayPicker: NSViewRepresentable {
 
     var body: some View {
         let selected = EqualizerPreset.allCases.first { $0.gains == library.equalizerGains }
+        let usingDLNA = library.renderer != nil
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Toggle("Equalizer", isOn: $library.equalizerEnabled)
@@ -5756,6 +6372,7 @@ private struct AirPlayPicker: NSViewRepresentable {
                 .accessibilityLabel("Equalizer Preset")
                 .accessibilityValue(selected?.rawValue ?? "Custom")
             }
+            .disabled(usingDLNA)
             HStack(alignment: .top, spacing: 12) {
                 VStack(spacing: 5) {
                     Text("dB").frame(height: 15)
@@ -5784,7 +6401,11 @@ private struct AirPlayPicker: NSViewRepresentable {
                     }
                 }
             }
-            Text("Applies to Mac playback and AirPlay.")
+            .disabled(usingDLNA)
+            .opacity(usingDLNA ? 0.45 : 1)
+            Text(usingDLNA
+                 ? "Equalizer is unavailable while playing on \(library.renderer?.name ?? "DLNA"). Switch output to This Mac or AirPlay to use it."
+                 : "Applies to Mac playback and AirPlay. Double-click a band to reset to 0 dB.")
                 .font(.caption).foregroundStyle(mutedText)
         }
         .frame(maxWidth: 450, alignment: .leading)
@@ -5813,6 +6434,11 @@ private struct AirPlayPicker: NSViewRepresentable {
             .rotationEffect(.degrees(-90))
             .frame(width: 30, height: travel)
             .disabled(!library.equalizerEnabled)
+            .onTapGesture(count: 2) {
+                guard library.equalizerEnabled else { return }
+                library.setEqualizerBand(band, gain: 0)
+                library.applyEqualizer()
+            }
             Text(label).font(.caption).foregroundStyle(mutedText)
                 .accessibilityHidden(true)
         }
@@ -5854,6 +6480,11 @@ private struct AirPlayPicker: NSViewRepresentable {
                     .frame(width: width * abs(fraction - base), height: 3)
                     .offset(x: inset + width * min(fraction, base))
                 Circle().fill(selection.opacity(active ? 0.25 : 0))
+                    .overlay {
+                        if focused {
+                            Circle().stroke(selection, lineWidth: 2)
+                        }
+                    }
                     .frame(width: 18, height: 18)
                     .offset(x: inset + width * fraction - 9)
                 Circle().fill(selection)
@@ -5926,6 +6557,7 @@ private struct AirPlayPicker: NSViewRepresentable {
                 Image(systemName: "exclamationmark.circle")
                     .foregroundStyle(mutedText)
                     .accessibilityLabel("Receiver volume not yet available")
+                    .help("Volume control isn’t available for \(device.name)")
             }
         } else {
             AccentSlider(value: $library.volume, range: 0...1, label: "Volume")
@@ -5980,13 +6612,12 @@ private struct AirPlayPicker: NSViewRepresentable {
                        active: library.shuffleEnabled, action: library.toggleShuffle)
             modeButton(library.repeatMode == .one ? "repeat.1" : "repeat", library.repeatMode.rawValue,
                        active: library.repeatMode != .off, action: library.cycleRepeat)
-            let canAutoplay = library.repeatMode == .off
-            Image(systemName: "infinity")
-                .font(.system(size: 15, weight: .medium))
-                .frame(width: 34, height: 32)
-                .foregroundStyle(canAutoplay ? textColor : mutedText)
-                .accessibilityLabel(canAutoplay ? "Autoplay On" : "Autoplay on when repeat is off")
-                .modifier(ControlTooltip(label: canAutoplay ? "Autoplay on" : "Autoplay paused by repeat"))
+            let repeatOff = library.repeatMode == .off
+            let autoplayActive = repeatOff && library.autoplayEnabled
+            modeButton("infinity",
+                       repeatOff ? (library.autoplayEnabled ? "Autoplay On" : "Autoplay Off") : "Autoplay paused by repeat",
+                       active: autoplayActive, action: library.toggleAutoplay)
+                .disabled(!repeatOff)
         }
     }
 
@@ -6024,7 +6655,8 @@ private struct AirPlayPicker: NSViewRepresentable {
     @AppStorage("expanded-player-queue") private var showsQueueButton = true
     @AppStorage("expanded-player-output") private var showsOutput = true
     @AppStorage("expanded-player-artwork") private var showsArtworkBackdrop = true
-    @State private var panel: Panel = .lyrics
+    @AppStorage("expanded-player-panel") private var panelRaw = Panel.lyrics.rawValue
+    private var panel: Panel { Panel(rawValue: panelRaw) ?? .lyrics }
     @State private var lyricsResult: LyricsCatalog.Result?
     @State private var loading = false
     @State private var lyricsError = false
@@ -6035,7 +6667,7 @@ private struct AirPlayPicker: NSViewRepresentable {
     @State private var choosingPlaylist = false
     @State private var playlistFeedback: String?
 
-    private enum Panel { case controls, lyrics, queue, equalizer }
+    private enum Panel: String { case controls, lyrics, queue, equalizer }
     private struct LyricsRequest: Equatable {
         let songID: String?
         let retry: Int
@@ -6050,6 +6682,7 @@ private struct AirPlayPicker: NSViewRepresentable {
                         MovingCover(id: song.coverArt, server: library.server,
                                     playing: library.playing && motionVisible, size: size)
                             .frame(width: size, height: size)
+                            .shadow(color: .black.opacity(0.38), radius: 18, y: 8)
                         Text(song.title).font(.system(size: 29, weight: .bold))
                             .lineLimit(2).padding(.top, 9)
                         if let artist = song.artist {
@@ -6057,7 +6690,18 @@ private struct AirPlayPicker: NSViewRepresentable {
                                 .font(.title3.weight(.medium))
                         }
                         if let album = song.album {
-                            Text(album).foregroundStyle(mutedText).lineLimit(1)
+                            if let stubAlbum = Album(stubFrom: song) {
+                                Button {
+                                    close()
+                                    library.navigate(.album(stubAlbum))
+                                } label: {
+                                    Text(album).foregroundStyle(mutedText).lineLimit(1)
+                                }
+                                .buttonStyle(TextLinkButton())
+                                .help("Open album \(album)")
+                            } else {
+                                Text(album).foregroundStyle(mutedText).lineLimit(1)
+                            }
                         }
                     }
                     .frame(width: size, alignment: .leading)
@@ -6067,6 +6711,7 @@ private struct AirPlayPicker: NSViewRepresentable {
                             lyricPane
                         } else if panel == .queue {
                             queue()
+                                .verticalEdgeFade(14)
                         } else if panel == .equalizer {
                             EqualizerPanel(library: library)
                                 .frame(maxHeight: .infinity)
@@ -6093,20 +6738,34 @@ private struct AirPlayPicker: NSViewRepresentable {
                     ZStack {
                         surface
                         if showsArtworkBackdrop {
-                            RecordArt(id: song.coverArt, server: library.server)
+                            RecordArt(id: song.coverArt, server: library.server, pixels: 120)
                                 .scaleEffect(1.18)
                                 .blur(radius: 52)
                                 .opacity(0.28)
+                                .drawingGroup()
                         }
                         LinearGradient(colors: [canvas.opacity(0.18), canvas.opacity(0.85)],
                                        startPoint: .topLeading, endPoint: .bottomTrailing)
                     }
                     .accessibilityHidden(true)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 26))
+                .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 26, style: .continuous)
+                        .stroke(
+                            LinearGradient(colors: [.white.opacity(0.16), .white.opacity(0.05)],
+                                           startPoint: .top, endPoint: .bottom),
+                            lineWidth: 0.75
+                        )
+                        .allowsHitTesting(false)
+                }
+                .background {
+                    RoundedRectangle(cornerRadius: 26, style: .continuous)
+                        .fill(surface)
+                        .shadow(color: .black.opacity(0.28), radius: 28, y: 12)
+                }
                 .contentShape(RoundedRectangle(cornerRadius: 26))
                 .onTapGesture {}
-                .shadow(color: .black.opacity(0.28), radius: 28, y: 12)
             }
         }
         .frame(maxWidth: 1120, maxHeight: 780)
@@ -6204,11 +6863,19 @@ private struct AirPlayPicker: NSViewRepresentable {
                 Text(playlistFeedback).font(.caption).foregroundStyle(mutedText)
             }
             if let notice = library.notice {
-                HStack {
-                    Text(notice).font(.caption).foregroundStyle(mutedText).lineLimit(2)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .padding(.top, 2)
+                    Text(notice).font(.caption).foregroundStyle(textColor)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     icon("xmark", "Dismiss Message") { library.notice = nil }
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(surface.opacity(0.9), in: RoundedRectangle(cornerRadius: 10))
             }
         }
     }
@@ -6229,12 +6896,13 @@ private struct AirPlayPicker: NSViewRepresentable {
 
     private func toggle(_ selection: Panel) {
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
-            panel = panel == selection ? .controls : selection
+            panelRaw = (panel == selection ? Panel.controls : selection).rawValue
         }
     }
 
     private func progress(_ song: Track) -> some View {
         let details = library.streamDetails?.text ?? library.sourceDetails?.text
+        let helpText = showsDetails && details != nil ? audioDetails(song) : ""
         return PlaybackPositionReader(clock: library.playbackPosition) { position in
             VStack(spacing: 4) {
                 AccentSlider(value: Binding(
@@ -6255,8 +6923,12 @@ private struct AirPlayPicker: NSViewRepresentable {
                         Text("Preparing audio…")
                     } else if showsDetails, let details {
                         Text(library.streamDetails?.text == nil ? "Source \(details)" : details)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(.white.opacity(0.08), in: Capsule())
                             .lineLimit(1)
-                            .help(audioDetails(song))
+                            .help(helpText)
                     }
                     Spacer(minLength: 8)
                     Text(clock(library.length > 0 ? library.length : nil))
@@ -6287,9 +6959,10 @@ private struct AirPlayPicker: NSViewRepresentable {
                                     lyricLine(lyrics.lines[index], synced: lyrics.synced, index: index, active: active)
                                 }
                             }
-                            .padding(.vertical, 10)
+                            .padding(.vertical, 16)
                             .padding(.trailing, 10)
                         }
+                        .verticalEdgeFade(20)
                         .onChange(of: active, initial: true) { previous, index in
                             guard let index else {
                                 if !lyrics.lines.isEmpty { scroll.scrollTo(0, anchor: .top) }
@@ -6357,7 +7030,7 @@ private struct AirPlayPicker: NSViewRepresentable {
             }
             if !playlists.isEmpty {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 3) {
+                    LazyVStack(alignment: .leading, spacing: 3) {
                         ForEach(playlists) { playlist in
                             Button {
                                 working = true
@@ -6373,7 +7046,8 @@ private struct AirPlayPicker: NSViewRepresentable {
                                 }
                             } label: {
                                 Label(playlist.name, systemImage: "music.note.list")
-                                    .padding(6)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             .buttonStyle(SubtleButton(row: true))
@@ -6462,6 +7136,7 @@ private enum ServerConnectionMode {
                                     .textFieldStyle(.plain)
                                     .accessibilityLabel("Server Address")
                                     .focused($focused, equals: .address)
+                                    .onSubmit { focused = .username }
                             }
                         }
                         .disabled(mode == .newUser)
@@ -6473,6 +7148,7 @@ private enum ServerConnectionMode {
                                 .textFieldStyle(.plain)
                                 .accessibilityLabel("Username")
                                 .focused($focused, equals: .username)
+                                .onSubmit { focused = .password }
                         }
                     }
                     GridRow {
@@ -6482,6 +7158,10 @@ private enum ServerConnectionMode {
                                 .textFieldStyle(.plain)
                                 .accessibilityLabel("Password")
                                 .focused($focused, equals: .password)
+                                .onSubmit {
+                                    guard !working, !address.isEmpty, !username.isEmpty, !password.isEmpty else { return }
+                                    Task { await connect() }
+                                }
                         }
                     }
                     GridRow {
@@ -6567,6 +7247,19 @@ private enum ServerConnectionMode {
         Window("SoundShelf", id: "library") { Shelf(library: library) }
             .defaultSize(width: 1120, height: 720)
             .commands {
+                CommandGroup(replacing: .newItem) {
+                    Button("Add Files…") {
+                        library.navigate(.page(.files))
+                        let panel = NSOpenPanel()
+                        panel.allowedContentTypes = [.audio]
+                        panel.allowsMultipleSelection = true
+                        panel.canChooseDirectories = false
+                        if panel.runModal() == .OK, !panel.urls.isEmpty {
+                            Task { await library.importFiles(panel.urls) }
+                        }
+                    }
+                    .keyboardShortcut("o")
+                }
                 CommandMenu("Playback") {
                     Button("Play/Pause", action: library.toggle)
                         .keyboardShortcut(.space, modifiers: [])

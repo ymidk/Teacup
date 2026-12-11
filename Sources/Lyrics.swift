@@ -9,10 +9,21 @@ struct SongLyrics: Sendable {
     let lines: [Line]
 
     func activeLine(at seconds: Double) -> Int? {
-        guard synced else { return nil }
-        return lines.indices.last { index in
-            lines[index].start.map { $0 <= seconds * 1000 } ?? false
+        guard synced, !lines.isEmpty else { return nil }
+        let ms = seconds * 1000
+        var low = 0
+        var high = lines.count - 1
+        var result: Int?
+        while low <= high {
+            let mid = low + (high - low) / 2
+            if let start = lines[mid].start, start <= ms {
+                result = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
         }
+        return result
     }
 }
 
@@ -58,7 +69,8 @@ enum LyricsCatalog {
 
         let catalog: [Entry] = try await request("search", query: signature) ?? []
         let candidates = catalog.filter(matches)
-        let sameAlbum = candidates.filter { normalized($0.albumName ?? "") == normalized(album ?? "") }
+        let keyAlbum = normalized(album ?? "")
+        let sameAlbum = candidates.filter { normalized($0.albumName ?? "") == keyAlbum }
         let eligible = sameAlbum.isEmpty ? candidates : sameAlbum
         if eligible.count == 1, let entry = eligible.first { return result(entry) }
         if duration != nil, !sameAlbum.isEmpty,
