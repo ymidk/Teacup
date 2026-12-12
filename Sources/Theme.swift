@@ -53,7 +53,7 @@ extension View {
 enum CatalogCover {
     private static let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
 
-    static func artwork(_ id: UUID, maxPixels: Int = 250) async -> NSImage? {
+    @MainActor static func artwork(_ id: UUID, maxPixels: Int = 250) async -> NSImage? {
         let key = "cover-art-archive|\(id.uuidString)"
         guard let cgImage = await CoverCache.shared.cgImage(for: key, maxPixels: maxPixels, load: { await download(id) }) else { return nil }
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))

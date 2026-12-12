@@ -61,7 +61,7 @@ struct SpotifyPlaylistExport: Decodable, Sendable {
     }
 }
 
-struct PlaylistDraft {
+struct PlaylistDraft: Sendable {
     var songs: [Track]
     var unmatched: [SpotifyPlaylistExport.Song] = []
 }

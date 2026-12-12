@@ -56,7 +56,7 @@ struct Track: Codable, Identifiable, Sendable {
     }
 }
 
-struct AudioStreamDetails {
+struct AudioStreamDetails: Sendable {
     let format: String?
     let kilobitsPerSecond: Int?
 
@@ -624,9 +624,9 @@ struct Server: Codable, Sendable {
         }
     }
 
-    func artwork(_ id: String, size: Int) async -> NSImage? {
+    func artworkCGImage(_ id: String, size: Int) async -> CGImage? {
         let key = historyKey + "|" + id + "|" + String(size)
-        guard let cgImage = await CoverCache.shared.cgImage(for: key, maxPixels: size, load: {
+        return await CoverCache.shared.cgImage(for: key, maxPixels: size, load: {
             let parameters = ["id": id, "size": String(size)]
             guard let url = url("getCoverArt", parameters) else { return nil }
             var request = URLRequest(url: url)
@@ -635,7 +635,11 @@ struct Server: Codable, Sendable {
                   (response as? HTTPURLResponse)?.statusCode == 200, bytes.count < 24_000_000,
                   CGImageSourceCreateWithData(bytes as CFData, nil) != nil else { return nil }
             return bytes
-        }) else { return nil }
+        })
+    }
+
+    @MainActor func artwork(_ id: String, size: Int) async -> NSImage? {
+        guard let cgImage = await artworkCGImage(id, size: size) else { return nil }
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 }

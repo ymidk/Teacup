@@ -90,16 +90,17 @@ import MediaPlayer
         artworkTrack = track.id
         guard let cover = track.coverArt, let server = library.server else { return }
         artworkTask = Task { [weak self] in
-            guard let image = await server.artwork(cover, size: 600), !Task.isCancelled,
+            guard let cgImage = await server.artworkCGImage(cover, size: 600), !Task.isCancelled,
                   let self, library.current?.id == track.id else { return }
-            artwork = (track.id, Self.mediaArtwork(image))
+            artwork = (track.id, Self.mediaArtwork(cgImage))
             shown = nil
             refresh()
         }
     }
 
-    // The system asks for the image off the main thread, so the handler must not inherit this actor.
-    private nonisolated static func mediaArtwork(_ image: NSImage) -> MPMediaItemArtwork {
-        MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+    // The system asks for the image off the main thread, so build NSImage from a Sendable CGImage on demand.
+    private nonisolated static func mediaArtwork(_ cgImage: CGImage) -> MPMediaItemArtwork {
+        let size = NSSize(width: cgImage.width, height: cgImage.height)
+        return MPMediaItemArtwork(boundsSize: size) { _ in NSImage(cgImage: cgImage, size: size) }
     }
 }

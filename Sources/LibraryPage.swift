@@ -1460,7 +1460,7 @@ import UniformTypeIdentifiers
         }
     }
 
-    private func readCatalog<Item: Identifiable>(
+    private func readCatalog<Item: Identifiable & Sendable>(
         onPage: ([Item]) -> Void,
         _ page: (Int, Int) async throws -> [Item]
     ) async throws {

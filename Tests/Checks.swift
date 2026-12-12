@@ -378,7 +378,7 @@ func require(_ condition: Bool, _ message: String) throws {
         return device
     }
 
-    struct Counts: Decodable {
+    struct Counts: Decodable, Sendable {
         let loads: Int
         let plays: Int
         let stops: Int
