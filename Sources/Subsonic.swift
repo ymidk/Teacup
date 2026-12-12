@@ -678,9 +678,12 @@ enum SavedServer {
 
     private static func read<Value: Codable>(_ type: Value.Type, account: String) throws -> Value? {
         if let current = try readFromService(type, account: account, service: nil) { return current }
-        if let legacyID = legacyBundleID,
-           let migrated = try? readFromService(type, account: account, service: legacyID + ".server") {
+        let migratedKey = "teacup-migrated-keychain:\(account)"
+        guard !UserDefaults.standard.bool(forKey: migratedKey),
+              let legacyID = legacyBundleID else { return nil }
+        if let migrated = try? readFromService(type, account: account, service: legacyID + ".server") {
             try? write(migrated, account: account)
+            UserDefaults.standard.set(true, forKey: migratedKey)
             return migrated
         }
         return nil
@@ -731,6 +734,7 @@ enum SavedServer {
             try write(remaining, account: "other-servers")
         }
         if try read()?.historyKey == server.historyKey {
+            UserDefaults.standard.set(true, forKey: "teacup-migrated-keychain:selected-server")
             let status = SecItemDelete(identity("selected-server") as CFDictionary)
             if status != errSecItemNotFound { try check(status) }
         }
