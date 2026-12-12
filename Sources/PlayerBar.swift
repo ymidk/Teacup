@@ -358,6 +358,7 @@ struct AirPlayPicker: NSViewRepresentable {
 
 @MainActor struct QueueModeControls: View {
     @ObservedObject var library: Library
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 4) {
@@ -379,8 +380,11 @@ struct AirPlayPicker: NSViewRepresentable {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 15, weight: .medium))
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: symbol)
                 .frame(width: 34, height: 32)
                 .foregroundStyle(active ? textColor : mutedText)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: active)
                 .contentShape(Rectangle())
         }
         .buttonStyle(SubtleButton(hoverColor: .white))
@@ -639,8 +643,11 @@ struct AirPlayPicker: NSViewRepresentable {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 15, weight: .medium))
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: symbol)
                 .frame(width: 30, height: 32)
                 .foregroundStyle(active ? selection : textColor)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: active)
                 .contentShape(Rectangle())
         }
         .buttonStyle(SubtleButton())
@@ -669,7 +676,7 @@ struct AirPlayPicker: NSViewRepresentable {
                     movingPlayhead = editing
                 }
                 .id(song.id)
-                .disabled(library.length <= 0 || library.outputBusy)
+                .disabled(library.length <= 0 || (library.outputBusy && !library.outputCommandQuiet))
                 HStack {
                     Text(clock(movingPlayhead ? playhead : position))
                     Spacer(minLength: 8)

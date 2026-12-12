@@ -232,6 +232,7 @@ import UniformTypeIdentifiers
     @Published var outputBusy = false
     @Published var outputCommandQuiet = false
     var expectedTransportState: (playing: Bool, until: ContinuousClock.Instant)?
+    var expectedSeekPosition: (target: Double, until: ContinuousClock.Instant)?
     var deferringPlaybackRequests = false
     var pendingPlaybackRequest: PlaybackRequest?
 
@@ -249,6 +250,7 @@ import UniformTypeIdentifiers
     var receiverVolumeRange: DLNAVolumeRange?
     var confirmedReceiverVolume: Int?
     var pendingReceiverVolume: Int?
+    var receiverVolumeSettlingUntil: ContinuousClock.Instant?
     var volumeMonitor: Task<Void, Never>?
     var volumeWriter: Task<Void, Never>?
     var player = AVQueuePlayer()
@@ -914,28 +916,39 @@ import UniformTypeIdentifiers
     }
 
     func setFavorite(_ track: Track, to value: Bool) async {
-        await annotate(track, endpoint: value ? "star" : "unstar", parameters: ["id": track.id]) {
+        let previous = favoriteOverrides[track.id]
+        await annotate(track, endpoint: value ? "star" : "unstar", parameters: ["id": track.id], optimistic: {
             favoriteOverrides[track.id] = value
+        }, update: {
             favoriteRevision += 1
-        }
+        }, revert: {
+            favoriteOverrides[track.id] = previous
+        })
     }
 
     func setRating(_ track: Track, to value: Int) async {
-        await annotate(track, endpoint: "setRating", parameters: ["id": track.id, "rating": String(value)]) {
+        let previous = ratingOverrides[track.id]
+        await annotate(track, endpoint: "setRating", parameters: ["id": track.id, "rating": String(value)], optimistic: {
             ratingOverrides[track.id] = value
-        }
+        }, update: {}, revert: {
+            ratingOverrides[track.id] = previous
+        })
     }
 
     private func annotate(_ track: Track, endpoint: String, parameters: [String: String],
-                          update: @MainActor () -> Void) async {
+                          optimistic: @MainActor () -> Void,
+                          update: @MainActor () -> Void,
+                          revert: @MainActor () -> Void) async {
         guard let server, track.localURL == nil else { return }
         let key = server.historyKey + track.id
         guard songMutations.insert(key).inserted else { return }
         defer { songMutations.remove(key) }
+        optimistic()
         do {
             _ = try await server.request(endpoint, parameters)
             if self.server?.historyKey == server.historyKey { update() }
         } catch {
+            if self.server?.historyKey == server.historyKey { revert() }
             notice = "Couldn’t update the song. \(error.localizedDescription)"
         }
     }
@@ -1537,11 +1550,19 @@ import UniformTypeIdentifiers
                 savePlaybackCheckpoint()
                 return
             }
-            sendOutput("Seek", fields: [("Unit", "REL_TIME"), ("Target", dlnaClock(target))]) {
-                self.position = target
-                if self.dlna.interruptedPosition != nil { self.dlna.interruptedPosition = target }
+            let priorPosition = position
+            let priorInterrupted = dlna.interruptedPosition
+            position = target
+            if dlna.interruptedPosition != nil { dlna.interruptedPosition = target }
+            expectedSeekPosition = (target, .now.advanced(by: .seconds(3)))
+            sendOutput("Seek", fields: [("Unit", "REL_TIME"), ("Target", dlnaClock(target))], quiet: true, update: {
+                self.expectedSeekPosition = (target, .now.advanced(by: .seconds(3)))
                 self.savePlaybackCheckpoint()
-            }
+            }, revert: {
+                self.expectedSeekPosition = nil
+                self.position = priorPosition
+                self.dlna.interruptedPosition = priorInterrupted
+            })
         } else {
             let midCrossfade = fadeBeginning != nil
             if midCrossfade { clearMacUpcoming() }

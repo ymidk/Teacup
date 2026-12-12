@@ -189,6 +189,7 @@ extension Library {
         outputBusy = true
         outputCommandQuiet = false
         expectedTransportState = nil
+        expectedSeekPosition = nil
         clearMacUpcoming()
         player.pause()
         playing = false
@@ -233,6 +234,7 @@ extension Library {
         receiverVolume = nil
         confirmedReceiverVolume = nil
         pendingReceiverVolume = nil
+        receiverVolumeSettlingUntil = nil
         guard let device, device.supportsVolume else { return }
         volumeMonitor = Task {
             async let firstVolume = try? device.volume()
@@ -246,8 +248,11 @@ extension Library {
                 do { try await Task.sleep(for: .seconds(playing ? 3 : 8)) }
                 catch { return }
                 let lastConfirmed = confirmedReceiverVolume
-                if volumeWriter == nil, let value = try? await device.volume(),
-                   !Task.isCancelled, volumeWriter == nil, confirmedReceiverVolume == lastConfirmed {
+                if volumeWriter == nil,
+                   receiverVolumeSettlingUntil.map({ ContinuousClock.now >= $0 }) ?? true,
+                   let value = try? await device.volume(),
+                   !Task.isCancelled, volumeWriter == nil, confirmedReceiverVolume == lastConfirmed,
+                   receiverVolumeSettlingUntil.map({ ContinuousClock.now >= $0 }) ?? true {
                     confirmedReceiverVolume = value
                     let nextFraction = range.fraction(for: value)
                     if receiverVolume != nextFraction { receiverVolume = nextFraction }
@@ -263,6 +268,7 @@ extension Library {
         guard receiverVolume != range.fraction(for: value) else { return }
         receiverVolume = range.fraction(for: value)
         pendingReceiverVolume = value
+        receiverVolumeSettlingUntil = .now.advanced(by: .seconds(2))
         guard volumeWriter == nil else { return }
 
         volumeWriter = Task {
@@ -276,6 +282,7 @@ extension Library {
                     try await device.setVolume(next)
                     guard !Task.isCancelled else { return }
                     confirmedReceiverVolume = next
+                    receiverVolumeSettlingUntil = .now.advanced(by: .seconds(2))
                 } catch {
                     guard !Task.isCancelled else { return }
                     if pendingReceiverVolume == nil {
@@ -339,6 +346,7 @@ extension Library {
         savePlaybackCheckpoint()
         playing = sample.state == "PLAYING"
         expectedTransportState = nil
+        expectedSeekPosition = nil
         dlna.interruptedPosition = nil
         recordedCurrentTrack = false
         listenTracker = ListenTracker()
@@ -357,6 +365,7 @@ extension Library {
         preparingCast = true
         playing = false
         expectedTransportState = nil
+        expectedSeekPosition = nil
         notice = nil
         dlna.start(entry, resource: resource, on: device, at: resumeAt) { [weak self] result in
             guard let self else { return }
@@ -384,6 +393,7 @@ extension Library {
 
     func stopRelay() {
         expectedTransportState = nil
+        expectedSeekPosition = nil
         dlna.stopTransport()
     }
 
@@ -458,7 +468,7 @@ extension Library {
                         lastObservedTransferFault = fault.time
                         captureDropout(fault.trigger, at: fault.time, covering: fault.span)
                     }
-                    if cruising, playing, cruiseTicks < 2 {
+                    if cruising, playing, cruiseTicks < 2, expectedSeekPosition == nil {
                         cruiseTicks += 1
                         let sampled = cruisedFrom ?? position
                         cruisedFrom = sampled
@@ -578,8 +588,18 @@ extension Library {
                                         recordedAdvance = true
                                     }
                                 }
-                                position = seconds
-                                lastPositionSample = .now
+                                var settlingSeek = false
+                                if let expectedSeek = expectedSeekPosition {
+                                    if abs(seconds - expectedSeek.target) <= 3 || ContinuousClock.now >= expectedSeek.until {
+                                        expectedSeekPosition = nil
+                                    } else {
+                                        settlingSeek = true
+                                    }
+                                }
+                                if !settlingSeek {
+                                    position = seconds
+                                    lastPositionSample = .now
+                                }
                             }
                         }
                         if let duration = sample.duration, duration > 0, duration != length { length = duration }

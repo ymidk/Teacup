@@ -857,7 +857,7 @@ import UniformTypeIdentifiers
                             movingPlayhead = editing
                         }
                         .id(library.current?.id)
-                        .disabled(library.length <= 0 || library.outputBusy)
+                        .disabled(library.length <= 0 || (library.outputBusy && !library.outputCommandQuiet))
                         Text(clock(library.length > 0 ? library.length : nil))
                             .frame(width: 44, alignment: .leading)
                     }
@@ -884,8 +884,11 @@ import UniformTypeIdentifiers
                     } label: {
                         Image(systemName: selectedOutput.symbol)
                             .font(.system(size: 15, weight: .medium))
+                            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                            .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: selectedOutput.symbol)
                             .frame(width: 36, height: 36)
                             .foregroundStyle(library.renderer == nil ? textColor : selection)
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: library.renderer != nil)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(SubtleButton())
