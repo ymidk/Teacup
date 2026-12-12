@@ -1,8 +1,51 @@
 import Foundation
 import OSLog
 
+/// Keeps the Mac awake while it serves audio to a receiver. Local playback holds the system awake
+/// through Core Audio; a cast plays nothing locally, so an idle Mac would sleep and cut the stream.
+@MainActor final class CastWakeLock {
+    private let grace: Duration
+    private var activity: NSObjectProtocol?
+    private var release: Task<Void, Never>?
+    var isHeld: Bool { activity != nil }
+
+    init(grace: Duration = .seconds(30)) {
+        self.grace = grace
+    }
+
+    func update(casting: Bool) {
+        if casting {
+            release?.cancel()
+            release = nil
+            if activity == nil {
+                activity = ProcessInfo.processInfo.beginActivity(
+                    options: .userInitiated, reason: "Casting audio to a network receiver")
+            }
+        } else if activity != nil, release == nil {
+            // Playback state drops briefly between tracks; an idle Mac may sleep the moment the hold ends.
+            release = Task { [weak self, grace] in
+                try? await Task.sleep(for: grace)
+                guard !Task.isCancelled, let self else { return }
+                release = nil
+                if let activity { ProcessInfo.processInfo.endActivity(activity) }
+                activity = nil
+            }
+        }
+    }
+
+    /// Ends the hold at once: the system is going to sleep and nothing should keep a later wake alive.
+    func releaseNow() {
+        release?.cancel()
+        release = nil
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = nil
+    }
+}
+
 /// Owns the receiver transport and the relays it is allowed to play.
 @MainActor final class DLNAPlaybackSession {
+    let wakeLock = CastWakeLock()
+
     struct Started {
         let sample: DLNAPlaybackSample
         let resumed: Bool

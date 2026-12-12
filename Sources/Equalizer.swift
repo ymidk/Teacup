@@ -155,10 +155,30 @@ final class EqualizerTap {
                     .takeUnretainedValue().render(buffer, frames: Int(outCount.pointee))
             }
         )
-        var tap: MTAudioProcessingTap?
-        let status = MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks,
-                                                 kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
+        let (status, tap) = Self.createAudioTap(&callbacks, using: MTAudioProcessingTapCreate)
         if status != noErr { reference.release() }
         return tap
+    }
+
+    // macOS 15 SDK imports MTAudioProcessingTapCreate's out-parameter as Unmanaged<MTAudioProcessingTap>?,
+    // while macOS 26+ audits it as MTAudioProcessingTap?. Overloading on the creator signature handles both.
+    private static func createAudioTap(
+        _ callbacks: inout MTAudioProcessingTapCallbacks,
+        using creator: (CFAllocator?, UnsafePointer<MTAudioProcessingTapCallbacks>,
+                        MTAudioProcessingTapCreationFlags, UnsafeMutablePointer<MTAudioProcessingTap?>) -> OSStatus
+    ) -> (OSStatus, MTAudioProcessingTap?) {
+        var tap: MTAudioProcessingTap?
+        let status = creator(kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
+        return (status, tap)
+    }
+
+    private static func createAudioTap(
+        _ callbacks: inout MTAudioProcessingTapCallbacks,
+        using creator: (CFAllocator?, UnsafePointer<MTAudioProcessingTapCallbacks>,
+                        MTAudioProcessingTapCreationFlags, UnsafeMutablePointer<Unmanaged<MTAudioProcessingTap>?>) -> OSStatus
+    ) -> (OSStatus, MTAudioProcessingTap?) {
+        var tap: Unmanaged<MTAudioProcessingTap>?
+        let status = creator(kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
+        return (status, tap?.takeRetainedValue())
     }
 }

@@ -1,0 +1,243 @@
+import AppKit
+import AVFoundation
+import AVKit
+import CoreAudio
+import CryptoKit
+import Darwin
+import ImageIO
+import OSLog
+import Security
+import SwiftUI
+import UniformTypeIdentifiers
+
+@MainActor struct PlaylistChooser: View {
+    @ObservedObject var library: Library
+    let song: Track
+    let added: (String) -> Void
+    @State private var playlists: [MusicPlaylist] = []
+    @State private var working = true
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if working { ProgressView().controlSize(.small) }
+            if let failure {
+                Text(failure).font(.callout).foregroundStyle(mutedText)
+            } else if !working && playlists.isEmpty {
+                Text("No editable playlists.").foregroundStyle(mutedText)
+            }
+            if !playlists.isEmpty {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        ForEach(playlists) { playlist in
+                            Button {
+                                working = true
+                                failure = nil
+                                Task {
+                                    defer { working = false }
+                                    do {
+                                        try await library.addToPlaylist(song, playlist: playlist)
+                                        added(playlist.name)
+                                    } catch {
+                                        failure = error.localizedDescription
+                                    }
+                                }
+                            } label: {
+                                Label(playlist.name, systemImage: "music.note.list")
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(SubtleButton(row: true))
+                            .disabled(working)
+                        }
+                    }
+                }
+                .frame(height: min(240, CGFloat(playlists.count) * 34))
+            }
+        }
+        .padding(15)
+        .frame(width: 255)
+        .task {
+            defer { working = false }
+            guard let server = library.server else { return }
+            do {
+                let result = try await server.request("getPlaylists").playlists?.playlist ?? []
+                try Task.checkCancellation()
+                playlists = result.filter { $0.owner == nil || $0.owner == server.username }
+            } catch {
+                if !Task.isCancelled { failure = error.localizedDescription }
+            }
+        }
+    }
+}
+
+enum ServerConnectionMode {
+    case existing, newServer, newUser
+}
+
+@MainActor struct ConnectionSheet: View {
+    @ObservedObject var library: Library
+    let mode: ServerConnectionMode
+    let close: () -> Void
+
+    private enum ProtocolChoice: String, CaseIterable, Identifiable {
+        case https, http
+        var id: Self { self }
+    }
+    private enum Field: Hashable { case address, username, password }
+    @FocusState private var focused: Field?
+    @State private var scheme = ProtocolChoice.https
+    @State private var address = ""
+    @State private var username = ""
+    @State private var password = ""
+    @State private var remember = false
+    @State private var error: String?
+    @State private var working = false
+
+    var body: some View {
+        ZStack {
+            Button(action: close) { Color.black.opacity(0.54) }
+                .buttonStyle(.plain)
+                .accessibilityHidden(true)
+                .disabled(working)
+            VStack(alignment: .leading, spacing: 18) {
+                Text(mode == .newUser ? "Add User" : mode == .newServer ? "Add Server" : "Connect to a Music Server")
+                    .font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Grid(alignment: .leading, horizontalSpacing: 13, verticalSpacing: 9) {
+                    GridRow {
+                        fieldLabel("Server")
+                        field {
+                            HStack(spacing: 4) {
+                                let protocolShape = RoundedRectangle(cornerRadius: 4)
+                                Menu {
+                                    ForEach(ProtocolChoice.allCases) { choice in
+                                        Button(choice.rawValue + "://") { scheme = choice }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(scheme.rawValue + "://")
+                                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+                                    }
+                                    .font(.callout)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(.white.opacity(0.055), in: protocolShape)
+                                }
+                                .menuStyle(.button)
+                                .buttonStyle(.plain)
+                                .menuIndicator(.hidden)
+                                .modifier(ButtonFeedback(highlight: AnyShape(protocolShape)))
+                                .accessibilityLabel("Protocol")
+                                .accessibilityValue(scheme.rawValue + "://")
+                                .fixedSize()
+                                TextField("", text: $address, prompt: Text("music.example.com"))
+                                    .textFieldStyle(.plain)
+                                    .accessibilityLabel("Server Address")
+                                    .focused($focused, equals: .address)
+                                    .onSubmit { focused = .username }
+                            }
+                        }
+                        .disabled(mode == .newUser)
+                    }
+                    GridRow {
+                        fieldLabel("Username")
+                        field {
+                            TextField("", text: $username)
+                                .textFieldStyle(.plain)
+                                .accessibilityLabel("Username")
+                                .focused($focused, equals: .username)
+                                .onSubmit { focused = .password }
+                        }
+                    }
+                    GridRow {
+                        fieldLabel("Password")
+                        field {
+                            SecureField("", text: $password)
+                                .textFieldStyle(.plain)
+                                .accessibilityLabel("Password")
+                                .focused($focused, equals: .password)
+                                .onSubmit {
+                                    guard !working, !address.isEmpty, !username.isEmpty, !password.isEmpty else { return }
+                                    Task { await connect() }
+                                }
+                        }
+                    }
+                    GridRow {
+                        Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
+                        Toggle("Remember Password in Keychain", isOn: $remember)
+                            .toggleStyle(.checkbox)
+                    }
+                }
+                .disabled(working)
+                if let error { Text(error).foregroundStyle(.red).font(.callout) }
+                HStack {
+                    if working { ProgressView().controlSize(.small) }
+                    Spacer()
+                    Button(action: close) {
+                        Text("Cancel").padding(.horizontal, 6).padding(.vertical, 5)
+                    }
+                        .buttonStyle(SubtleButton())
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(working)
+                    Button(mode == .newUser ? "Add User" : "Connect") { Task { await connect() } }
+                        .buttonStyle(SubtleButton(prominent: true, framed: true))
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(working || address.isEmpty || username.isEmpty || password.isEmpty)
+                }
+            }
+            .padding(24)
+            .frame(width: 465)
+            .foregroundStyle(textColor)
+            .background(surface, in: RoundedRectangle(cornerRadius: 18))
+            .shadow(color: .black.opacity(0.25), radius: 18, y: 8)
+            .accessibilityAddTraits(.isModal)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: address) { usePastedProtocol(address) }
+        .onAppear {
+            if mode != .newServer, let server = library.server ?? library.profile {
+                usePastedProtocol(server.root.absoluteString)
+                if mode == .existing { username = server.username }
+            }
+            remember = mode == .newUser || (mode == .existing && library.profile != nil)
+            focused = mode == .newUser ? .username : .address
+        }
+    }
+
+    private func fieldLabel(_ title: String) -> some View {
+        Text(title).font(.callout).foregroundStyle(mutedText).gridColumnAlignment(.trailing)
+    }
+
+    private func field<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 9)
+            .frame(height: 32)
+            .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func usePastedProtocol(_ input: String) {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let separator = trimmed.range(of: "://"),
+              let explicit = ProtocolChoice(rawValue: trimmed[..<separator.lowerBound].lowercased()) else { return }
+        scheme = explicit
+        address = String(trimmed[separator.upperBound...])
+    }
+
+    private func connect() async {
+        working = true
+        error = nil
+        defer { working = false }
+        do {
+            let endpoint = address.trimmingCharacters(in: .whitespacesAndNewlines)
+            let url = endpoint.contains("://") ? endpoint : scheme.rawValue + "://" + endpoint
+            let connection = try Server(address: url, username: username, password: password, allowLocalHTTP: scheme == .http)
+            try await library.connect(connection, remember: remember)
+            close()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}

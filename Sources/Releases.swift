@@ -470,7 +470,7 @@ actor ReleaseCatalog {
         guard let url = endpoint.url else { throw URLError(.badURL) }
         var request = URLRequest(url: url, timeoutInterval: 9)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.10"
-        request.setValue("SoundShelf/\(version)", forHTTPHeaderField: "User-Agent")
+        request.setValue("Teacup/\(version)", forHTTPHeaderField: "User-Agent")
         let retryDelays = [2, 5, 10]
         for attempt in 0...retryDelays.count {
             while clock.now < nextRequest { try await clock.sleep(until: nextRequest) }

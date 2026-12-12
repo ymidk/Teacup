@@ -1,0 +1,682 @@
+import AppKit
+import AVFoundation
+import AVKit
+import CoreAudio
+import CryptoKit
+import Darwin
+import ImageIO
+import OSLog
+import Security
+import SwiftUI
+import UniformTypeIdentifiers
+
+// Teacup dark palette.
+let canvas = Color(red: 0x29 / 255.0, green: 0x25 / 255.0, blue: 0x24 / 255.0)
+let surface = Color(red: 0x40 / 255.0, green: 0x3B / 255.0, blue: 0x36 / 255.0)
+let chrome = Color(red: 0x38 / 255.0, green: 0x2B / 255.0, blue: 0x24 / 255.0)
+let textColor = Color(red: 0xFD / 255.0, green: 0xF1 / 255.0, blue: 0xE1 / 255.0)
+let mutedText = Color(red: 0xD4 / 255.0, green: 0xBA / 255.0, blue: 0xA7 / 255.0)
+let selection = Color(red: 0xBB / 255.0, green: 0x84 / 255.0, blue: 0xFD / 255.0)
+
+let navigationHeight: CGFloat = 49
+let playerClearance: CGFloat = 96
+
+extension View {
+    func frostedSurface<S: Shape>(in shape: S, shade: Color = canvas.opacity(0.28)) -> some View {
+        background {
+            shape.fill(.regularMaterial)
+                .overlay { shape.fill(shade) }
+        }
+        .overlay {
+            shape.stroke(
+                LinearGradient(colors: [.white.opacity(0.14), .white.opacity(0.05)],
+                               startPoint: .top, endPoint: .bottom),
+                lineWidth: 0.75
+            )
+            .allowsHitTesting(false)
+        }
+    }
+
+    func verticalEdgeFade(_ edge: CGFloat = 18) -> some View {
+        mask {
+            VStack(spacing: 0) {
+                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                    .frame(height: edge)
+                Rectangle().fill(.black)
+                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                    .frame(height: edge)
+            }
+        }
+    }
+}
+
+enum CatalogCover {
+    private static let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
+
+    @MainActor static func artwork(_ id: UUID, maxPixels: Int = 250) async -> NSImage? {
+        let key = "cover-art-archive|\(id.uuidString)"
+        guard let cgImage = await CoverCache.shared.cgImage(for: key, maxPixels: maxPixels, load: { await download(id) }) else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+
+    private static func download(_ id: UUID, thumbnail: Bool = true) async -> Data? {
+        let file = thumbnail ? "front-250" : "front"
+        guard var url = URL(string: "https://coverartarchive.org/release-group/\(id.uuidString.lowercased())/\(file)") else { return nil }
+        for _ in 0..<5 {
+            let request = URLRequest(url: url, timeoutInterval: 6)
+            guard let (bytes, response) = try? await session.data(for: request),
+                  let http = response as? HTTPURLResponse else { return nil }
+            if http.statusCode == 200 {
+                guard bytes.count <= 8_000_000, CGImageSourceCreateWithData(bytes as CFData, nil) != nil else { return nil }
+                return bytes
+            }
+            if http.statusCode == 404, thumbnail, url.host != "coverartarchive.org" {
+                return await download(id, thumbnail: false)
+            }
+            guard [301, 302, 303, 307, 308].contains(http.statusCode),
+                  let location = http.value(forHTTPHeaderField: "Location"),
+                  let target = URL(string: location, relativeTo: url)?.absoluteURL,
+                  var parts = URLComponents(url: target, resolvingAgainstBaseURL: false),
+                  let host = parts.host?.lowercased(),
+                  host == "coverartarchive.org" || host == "archive.org" || host.hasSuffix(".archive.org"),
+                  parts.user == nil, parts.password == nil, parts.port == nil,
+                  parts.scheme == "https" || parts.scheme == "http" else { return nil }
+            parts.scheme = "https"
+            guard let destination = parts.url else { return nil }
+            url = destination
+        }
+        return nil
+    }
+}
+
+struct HoverZoomModifier: ViewModifier {
+    let enabled: Bool
+    let reduceMotion: Bool
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .scaleEffect(hovering && !reduceMotion ? 1.035 : 1)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: hovering)
+                .onHover { hovering = $0 }
+        } else {
+            content
+        }
+    }
+}
+
+struct RecordArt: View {
+    let id: String?
+    let server: Server?
+    var pixels = 360
+    var release: HomeRelease? = nil
+    var zoomsOnHover = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var artwork: NSImage?
+
+    private var artworkKey: String? {
+        let local = server.flatMap { server in id.map { server.root.absoluteString + "|" + server.username + "|" + $0 + "|\(pixels)" } }
+        let parts = [local, release?.id].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: "|")
+    }
+
+    var body: some View {
+        LinearGradient(colors: [chrome, surface],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+            .overlay {
+                if let artwork {
+                    Image(nsImage: artwork)
+                        .resizable()
+                        .scaledToFill()
+                        .modifier(HoverZoomModifier(enabled: zoomsOnHover, reduceMotion: reduceMotion))
+                } else {
+                    GeometryReader { geometry in
+                        let size = min(geometry.size.width, geometry.size.height)
+                        ZStack {
+                            ForEach(0..<6) { ring in
+                                Circle()
+                                    .stroke(selection.opacity(ring == 0 ? 0.4 : 0.15), lineWidth: 1)
+                                    .frame(width: size * (0.22 + Double(ring) * 0.13))
+                            }
+                            Circle().fill(selection).frame(width: size * 0.085)
+                        }
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                    }
+                }
+            }
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(.white.opacity(0.09), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .accessibilityHidden(true)
+            .task(id: artworkKey) {
+                artwork = nil
+                if let id, let server, let local = await server.artwork(id, size: pixels), !Task.isCancelled {
+                    artwork = local
+                    return
+                }
+                guard !Task.isCancelled, let catalog = release?.catalog,
+                      let archived = await CatalogCover.artwork(catalog.id, maxPixels: pixels), !Task.isCancelled else { return }
+                artwork = archived
+            }
+    }
+}
+
+@MainActor struct ArtistCredit: View {
+    let library: Library
+    let name: String
+    var id: String? = nil
+    var catalogID: UUID? = nil
+    var color = mutedText
+    var beforeOpening: () -> Void = {}
+
+    var body: some View {
+        Button {
+            beforeOpening()
+            Task { await library.openArtist(name, id: id, catalogID: catalogID) }
+        } label: {
+            Text(name).lineLimit(1)
+        }
+        .buttonStyle(TextLinkButton())
+        .foregroundStyle(color)
+        .accessibilityLabel("Open artist \(name)")
+        .help("Open artist \(name)")
+    }
+}
+
+struct AudioLevelTrace: Sendable {
+    static let samplesPerSecond = 40.0
+    static let maximumDuration = 1_200.0
+    static let maximumBytes = 96 * 1_024 * 1_024
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForResource = 30
+        return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+    }()
+    private static let previewBytes = 1024 * 1024
+    struct Window: Sendable {
+        let bands: SIMD4<Float>
+        let overall: Float
+    }
+
+    private let levels: [Window]
+    private let windowsPerSecond: Double
+
+    static func sample(_ url: URL) async -> Self? {
+        let task = Task.detached(priority: .utility) {
+            read(url, preview: false, cancelled: { Task.isCancelled })
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    static func sampleStream(_ source: URL, publishPreview: (@Sendable (Self) async -> Void)? = nil) async -> Self? {
+        if let publishPreview, let initial = await download(source, preview: true) {
+            if initial.complete { return initial.trace }
+            await publishPreview(initial.trace)
+        }
+        guard !Task.isCancelled else { return nil }
+        return await download(source, preview: false)?.trace
+    }
+
+    private static func download(_ source: URL, preview: Bool) async -> (trace: Self, complete: Bool)? {
+        let download = AudioDownload()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                var request = URLRequest(url: source, timeoutInterval: 10)
+                if preview {
+                    request.setValue("bytes=0-\(previewBytes - 1)", forHTTPHeaderField: "Range")
+                    request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                }
+                let task = session.downloadTask(with: request) { url, response, error in
+                    guard error == nil, let url, let response = response as? HTTPURLResponse,
+                          let mime = response.mimeType, mime.hasPrefix("audio/") || mime == "application/octet-stream",
+                          let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                          size > 0, size <= maximumBytes, !download.isCancelled else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let range = response.value(forHTTPHeaderField: "Content-Range") ?? ""
+                    let isPrefix = preview && response.statusCode == 206 && range.hasPrefix("bytes 0-") && size <= previewBytes
+                    let complete = response.statusCode == 200 || (isPrefix && range == "bytes 0-\(size - 1)/\(size)")
+                    guard complete || isPrefix,
+                          let trace = read(url, preview: !complete, cancelled: { download.isCancelled }) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    continuation.resume(returning: (trace, complete))
+                }
+                task.priority = URLSessionTask.lowPriority
+                download.start(task)
+            }
+        } onCancel: {
+            download.cancel()
+        }
+    }
+
+    static func read(_ url: URL, preview: Bool, sampleLimit: Int? = nil, cancelled: () -> Bool) -> Self? {
+        guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+        else { return nil }
+        let format = file.processingFormat
+        let rate = format.sampleRate
+        guard (8_000...384_000).contains(rate), file.length > 0,
+              Double(file.length) / rate <= maximumDuration else { return nil }
+        let framesPerSample = max(1, Int((rate / samplesPerSecond).rounded()))
+        let capacity = AVAudioFrameCount(framesPerSample * (preview || sampleLimit != nil ? 8 : 24))
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+
+        let step = max(1, Int(rate / 32_000))
+        let cutoffs: SIMD4<Float> = [130, 550, 2_200, 0]
+        let scale = Float(2 * Double.pi * Double(step) / rate)
+        let smoothing = SIMD4<Float>(1 - exp(-cutoffs[0] * scale), 1 - exp(-cutoffs[1] * scale),
+                                     1 - exp(-cutoffs[2] * scale), 0)
+        let channelCount = Int(format.channelCount)
+        var filters = Array(repeating: SIMD4<Float>.zero, count: channelCount)
+        var levels: [Window] = []
+        do {
+            while file.framePosition < file.length, sampleLimit.map({ levels.count < $0 }) ?? true {
+                if cancelled() { return nil }
+                try file.read(into: buffer, frameCount: capacity)
+                let count = Int(buffer.frameLength)
+                guard count > 0, let channels = buffer.floatChannelData else { break }
+                for first in stride(from: 0, to: count, by: framesPerSample) {
+                    let end = min(count, first + framesPerSample)
+                    var energy = SIMD4<Float>.zero
+                    var totalEnergy: Float = 0
+                    var samples = 0
+                    for channel in 0..<channelCount {
+                        var filter = filters[channel]
+                        for frame in stride(from: first, to: end, by: step) {
+                            let amplitude = channels[channel][frame]
+                            filter += (SIMD4(repeating: amplitude) - filter) * smoothing
+                            let bands = SIMD4(filter[0], filter[1] - filter[0],
+                                              filter[2] - filter[1], amplitude - filter[2])
+                            energy += bands * bands
+                            totalEnergy += amplitude * amplitude
+                            samples += 1
+                        }
+                        filters[channel] = filter
+                    }
+                    let divisor = Float(max(1, samples))
+                    let average = energy / divisor
+                    let bands = SIMD4(visibleLevel(average[0]), visibleLevel(average[1]),
+                                      visibleLevel(average[2]), visibleLevel(average[3]))
+                    let decibels = 10 * log10(max(1e-8, totalEnergy / divisor))
+                    let overall = min(1, max(0, (decibels + 36) / 31))
+                    levels.append(Window(bands: bands, overall: overall * overall))
+                }
+            }
+        } catch {
+            guard preview else { return nil }
+        }
+        return levels.isEmpty ? nil : Self(levels: levels, windowsPerSecond: rate / Double(framesPerSample))
+    }
+
+    private static func visibleLevel(_ energy: Float) -> Float {
+        let decibels = 10 * log10(max(1e-8, energy))
+        return min(1, max(0, (decibels + 46) / 43))
+    }
+
+    func window(at seconds: Double) -> Window? {
+        guard seconds.isFinite, seconds >= 0, seconds < Self.maximumDuration else { return nil }
+        let sample = seconds * windowsPerSecond
+        let index = Int(sample)
+        guard levels.indices.contains(index) else { return nil }
+        let current = levels[index]
+        let next = levels[min(index + 1, levels.count - 1)]
+        let fraction = Float(sample - Double(index))
+        return Window(bands: current.bands + (next.bands - current.bands) * fraction,
+                      overall: current.overall + (next.overall - current.overall) * fraction)
+    }
+}
+
+struct PlayingIndicatorClock {
+    private var sampledAt = ContinuousClock.now
+    private var sample = 0.0
+    private var correction = 0.0
+
+    mutating func sync(to position: Double, at now: ContinuousClock.Instant, easing: Bool) {
+        let difference = self.position(at: now) - position
+        correction = easing && abs(difference) <= 0.5 ? difference : 0
+        sample = position
+        sampledAt = now
+    }
+
+    func position(at now: ContinuousClock.Instant) -> Double {
+        let elapsed = sampledAt.duration(to: now).components
+        let seconds = max(0, Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18)
+        return max(0, sample + min(seconds, 1.5) + correction * max(0, 1 - seconds / 0.65))
+    }
+}
+
+enum PlayingIndicatorLevels {
+    static func bars(trace: AudioLevelTrace?, position: Double, animationTime: Double) -> [Float] {
+        if let trace, let current = trace.window(at: position) {
+            // Smooth over roughly one sample on each side of the interpolated playhead.
+            let early = trace.window(at: position - 0.025) ?? current
+            let late = trace.window(at: position + 0.025) ?? current
+            let bands = (early.bands + current.bands * 2 + late.bands) / 4
+            let center = (early.overall + current.overall * 2 + late.overall) / 4
+            return [center * (0.25 + 0.25 * bands[0]),
+                    center * (0.48 + 0.29 * bands[1]),
+                    center,
+                    center * (0.48 + 0.29 * bands[2]),
+                    center * (0.25 + 0.25 * bands[3])]
+        }
+        // A subdued pulse indicates playback while decoded samples are unavailable.
+        func pulse(_ phase: Double) -> Float {
+            Float(0.18 + 0.09 * sin(animationTime * 4.3 + phase))
+        }
+        return [pulse(0) * 0.5, pulse(0.9) * 0.7, pulse(1.35) * 1.25, pulse(1.8) * 0.7, pulse(2.7) * 0.5]
+    }
+}
+
+@MainActor struct PlaybackPositionReader<Content: View>: View {
+    @ObservedObject var clock: PlaybackPosition
+    @ViewBuilder let content: (Double) -> Content
+
+    var body: some View { content(clock.seconds) }
+}
+
+struct PlayingIndicator: View {
+    let playing: Bool
+    let visible: Bool
+    let clock: PlaybackPosition
+    let trace: AudioLevelTrace?
+    var tint = selection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var playhead = PlayingIndicatorClock()
+
+    private var animating: Bool { playing && visible && !reduceMotion }
+
+    var body: some View {
+        Group {
+            if animating {
+                PlaybackPositionReader(clock: clock) { position in
+                    TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+                        let bars = PlayingIndicatorLevels.bars(trace: trace, position: playhead.position(at: .now),
+                            animationTime: timeline.date.timeIntervalSinceReferenceDate)
+                        Canvas { context, size in
+                            let width = 1.8
+                            let gap = 1.6
+                            let totalWidth = Double(bars.count) * width + Double(bars.count - 1) * gap
+                            var x = (size.width - totalWidth) / 2
+                            for bar in bars {
+                                let height = 2 + 16 * Double(bar)
+                                let rect = CGRect(x: x, y: (size.height - height) / 2, width: width, height: height)
+                                context.fill(Path(roundedRect: rect, cornerRadius: width / 2), with: .foreground)
+                                x += width + gap
+                            }
+                        }
+                    }
+                    .onChange(of: position, initial: true) { old, new in
+                        playhead.sync(to: new, at: .now, easing: old != new)
+                    }
+                }
+            } else {
+                Image(systemName: "waveform").font(.system(size: 14, weight: .medium))
+            }
+        }
+        .foregroundStyle(tint.opacity(playing ? 1 : 0.70))
+        .frame(width: 19, height: 19)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Tells a row whether the pointer is over it, for controls that only appear on hover.
+struct HoverReader<Content: View>: View {
+    @ViewBuilder let content: (Bool) -> Content
+    @State private var hovered = false
+
+    var body: some View {
+        content(hovered).onHover { hovered = $0 }
+    }
+}
+
+struct SubtleRow: ViewModifier {
+    var fill: Color = .clear
+    var pressed = false
+    var showsKeyboardFocus = false
+    var hoverColor = Color.white
+    var cornerRadius: CGFloat = 10
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var focused
+    @State private var hovered = false
+
+    private var highlight: Double {
+        guard isEnabled else { return 0 }
+        if pressed { return 0.56 }
+        return hovered || showsKeyboardFocus && focused ? 0.34 : 0
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(fill)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: fill)
+            }
+            .background {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(hoverColor.opacity(highlight * 0.45))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: highlight)
+            }
+            .contentShape(Rectangle())
+            .onHover { hovered = $0 }
+    }
+}
+
+struct SubtleButton: ButtonStyle {
+    var row = false
+    var prominent = false
+    var framed = false
+    var hoverColor = selection
+    /// The hover highlight's outline, for a button that sits inside a container that is not a plain rounded rectangle.
+    var highlight: AnyShape? = nil
+    @Environment(\.isEnabled) private var isEnabled
+
+    @ViewBuilder func makeBody(configuration: Configuration) -> some View {
+        if row {
+            configuration.label
+                .modifier(SubtleRow(pressed: configuration.isPressed, showsKeyboardFocus: true, hoverColor: .white))
+                .opacity(isEnabled ? 1 : 0.36)
+        } else {
+            configuration.label
+                .padding(.horizontal, prominent || framed ? 12 : 0)
+                .padding(.vertical, prominent || framed ? 5 : 0)
+                .fontWeight(prominent ? .semibold : nil)
+                .contentShape(Rectangle())
+                .modifier(ButtonFeedback(pressed: configuration.isPressed,
+                                         hoverColor: prominent ? .white : hoverColor,
+                                         container: framed ? surface : nil,
+                                         highlight: highlight))
+        }
+    }
+}
+
+struct PrefetchAlbumOnHover: ViewModifier {
+    let server: Server?
+    let albumID: String
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { hovering = $0 }
+            .task(id: hovering) {
+                guard hovering, let server else { return }
+                do {
+                    try await Task.sleep(for: .milliseconds(150))
+                    _ = try await AlbumDetailCache.shared.detail(on: server, id: albumID)
+                } catch {}
+            }
+    }
+}
+
+struct TextLinkButton: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .modifier(ButtonFeedback(pressed: configuration.isPressed, underlined: true))
+    }
+}
+
+struct ButtonFeedback: ViewModifier {
+    var pressed = false
+    var underlined = false
+    var hoverColor = selection
+    var container: Color? = nil
+    var highlight: AnyShape? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var focused
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        let active = isEnabled && (hovered || focused)
+        content
+            .underline(underlined && active)
+            .opacity(isEnabled ? (pressed ? 0.72 : 1) : 0.38)
+            .background {
+                if let container {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(pressed ? textColor.opacity(0.24) : active ? textColor.opacity(0.14) : container)
+                } else if !underlined {
+                    let fill = pressed ? Color.white.opacity(0.18) : active ? Color.white.opacity(0.10) : .clear
+                    if let highlight {
+                        highlight.fill(fill)
+                    } else {
+                        GeometryReader { geometry in
+                            // A bare word or glyph gets room around it; a control with its own frame is already big enough.
+                            let bare = geometry.size.height < 20
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(fill)
+                                .padding(.horizontal, bare ? -6 : 0)
+                                .padding(.vertical, bare ? -3 : 0)
+                        }
+                    }
+                }
+            }
+            .scaleEffect(pressed && !reduceMotion && isEnabled ? 0.96 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: active)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: pressed)
+            .onHover { hovered = $0 }
+    }
+}
+
+/// A quick label for an icon-only control. The label is drawn by `controlTooltipLayer()` at the top of the window,
+/// below the control, so it never covers the control and nothing beside or below the control covers it.
+struct ControlTooltip: ViewModifier {
+    let label: String
+    var alignment: Alignment = .bottom
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
+    @State private var visible = false
+
+    func body(content: Content) -> some View {
+        content
+            .anchorPreference(key: ControlTooltipKey.self, value: .bounds) { bounds in
+                visible ? [ControlTooltipKey.Item(label: label, trailing: alignment.horizontal == .trailing, bounds: bounds)] : []
+            }
+            .onHover { value in
+                hovered = value
+                if !value {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.09)) { visible = false }
+                }
+            }
+            .task(id: hovered) {
+                guard hovered else { return }
+                do {
+                    try await Task.sleep(for: .milliseconds(450))
+                    if hovered && !Task.isCancelled {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { visible = true }
+                    }
+                } catch {}
+            }
+    }
+}
+
+struct ControlTooltipKey: PreferenceKey {
+    struct Item {
+        let label: String
+        let trailing: Bool
+        let bounds: Anchor<CGRect>
+    }
+
+    static let defaultValue: [Item] = []
+    static func reduce(value: inout [Item], nextValue: () -> [Item]) { value += nextValue() }
+}
+
+extension View {
+    /// Draws the labels of every `ControlTooltip` inside this view, above everything else in it.
+    func controlTooltipLayer() -> some View {
+        overlayPreferenceValue(ControlTooltipKey.self) { items in
+            GeometryReader { geometry in
+                ForEach(items, id: \.label) { item in
+                    let control = geometry[item.bounds]
+                    Text(item.label)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(textColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(surface, in: RoundedRectangle(cornerRadius: 5))
+                        .shadow(color: .black.opacity(0.25), radius: 4, y: 2)
+                        .fixedSize()
+                        // A zero-height strip along the control's bottom edge: the label hangs below it.
+                        .frame(width: control.width, height: 0, alignment: item.trailing ? .topTrailing : .top)
+                        .offset(x: control.minX, y: control.maxY + 4)
+                        .transition(.opacity)
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+struct MacOutput: Equatable {
+    let name: String
+    let symbol: String
+
+    static func current() -> Self {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        guard let device = number(kAudioHardwarePropertyDefaultOutputDevice, on: system), device != kAudioObjectUnknown else {
+            return Self(name: "This Mac", symbol: "laptopcomputer")
+        }
+        var property = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName,
+                                                 mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var result: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout.size(ofValue: result))
+        let status = AudioObjectGetPropertyData(device, &property, 0, nil, &size, &result)
+        let name = status == noErr ? (result?.takeRetainedValue() as String? ?? "This Mac") : "This Mac"
+        let transport = number(kAudioDevicePropertyTransportType, on: device)
+        let words = name.lowercased()
+        if words.contains("airpods") {
+            return Self(name: name, symbol: words.contains("max") ? "airpods.max" : "airpods")
+        }
+        if ["headphone", "headset", "earphone", "earbud", "buds"].contains(where: words.contains) ||
+            number(kAudioDevicePropertyJackIsConnected, on: device, scope: kAudioDevicePropertyScopeOutput) == 1 {
+            return Self(name: name, symbol: "headphones")
+        }
+        if transport == kAudioDeviceTransportTypeAirPlay { return Self(name: name, symbol: "airplay.audio") }
+        if transport == kAudioDeviceTransportTypeBuiltIn {
+            return Self(name: name, symbol: words.contains("macbook") ? "laptopcomputer" : "desktopcomputer")
+        }
+        return Self(name: name, symbol: "hifispeaker")
+    }
+
+    private static func number(_ selector: AudioObjectPropertySelector, on object: AudioObjectID,
+                               scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> UInt32? {
+        var property = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout.size(ofValue: value))
+        guard AudioObjectHasProperty(object, &property),
+              AudioObjectGetPropertyData(object, &property, 0, nil, &size, &value) == noErr else { return nil }
+        return value
+    }
+}

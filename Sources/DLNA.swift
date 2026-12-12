@@ -4,7 +4,7 @@ import Network
 import OSLog
 import UniformTypeIdentifiers
 
-let playbackLog = Logger(subsystem: "local.soundshelf.player", category: "DLNA")
+let playbackLog = Logger(subsystem: "local.teacup.player", category: "DLNA")
 
 private struct DLNAReplyTrace {
     let action: String
@@ -226,7 +226,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         guard sent > 0 else {
             let failure = errno
             if [EPERM, EACCES, EHOSTUNREACH, ENETUNREACH].contains(failure) {
-                throw DLNAError(message: "DLNA discovery is blocked. Check your network connection and allow SoundShelf in System Settings → Privacy & Security → Local Network.")
+                throw DLNAError(message: "DLNA discovery is blocked. Check your network connection and allow Teacup in System Settings → Privacy & Security → Local Network.")
             }
             let detail = String(cString: strerror(failure))
             throw DLNAError(message: "Couldn’t send DLNA discovery: \(detail).")
@@ -417,8 +417,9 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             let replies = collector.snapshot()
             if let sample {
                 lastSample = sample
-                if retryEarly, sample.state == "PLAYING", sample.belongs(to: stream) {
-                    // Denon can deliver audio before its position starts advancing.
+                if retryEarly, sample.state == "PLAYING" || sample.state == "TRANSITIONING", sample.belongs(to: stream) {
+                    // Denon can deliver audio before its position starts advancing, and can spend
+                    // several seconds buffering a stream that replaces one already playing.
                     deadline = start.advanced(by: .seconds(10))
                 }
                 if sample.confirmsStart(of: stream, at: requestedTime, elapsed: start.duration(to: .now)) {
@@ -594,7 +595,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
     private func metadata(_ url: URL, mime: String, title: String, artist: String?) -> String {
         """
         <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
-        <item id="sound-shelf" parentID="0" restricted="1"><dc:title>\(xml(title))</dc:title><upnp:artist>\(xml(artist ?? ""))</upnp:artist><upnp:class>object.item.audioItem.musicTrack</upnp:class><res protocolInfo="http-get:*:\(xml(mime)):*">\(xml(url.absoluteString))</res></item></DIDL-Lite>
+        <item id="teacup" parentID="0" restricted="1"><dc:title>\(xml(title))</dc:title><upnp:artist>\(xml(artist ?? ""))</upnp:artist><upnp:class>object.item.audioItem.musicTrack</upnp:class><res protocolInfo="http-get:*:\(xml(mime)):*">\(xml(url.absoluteString))</res></item></DIDL-Lite>
         """
     }
 }
@@ -1090,22 +1091,31 @@ final class DLNARelay: @unchecked Sendable {
     private let suffix: String
     let traceID = UUID().uuidString
     private let path: String
-    private let work = DispatchQueue(label: "local.soundshelf.dlna-relay")
+    private let work = DispatchQueue(label: "local.teacup.dlna-relay")
     private static let headerTimeout = DispatchTimeInterval.seconds(5)
     private static let writeTimeout = DispatchTimeInterval.seconds(10)
-    private static let receiverProgressWindow = Duration.seconds(10)
+    // How long the receiver may leave a write waiting, with no sign of playback, before the connection is dropped.
+    private let stallLimit: Duration
     private let lock = NSLock()
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var connectionTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var stopped = false
     private var requestedAudio = false
     private var awaitingHandoff = false
-    private var lastReceiverProgress: ContinuousClock.Instant?
+    private var paused = false
+    // Counts the holds (handoff waits and pauses) begun so far, so a write can tell one interrupted it.
+    private var holds = 0
+    private var audioConnections = 0
+    private var droppedWhilePaused = false
+    // The watchdog timers stop while the Mac sleeps, so receiver progress is timed on the same clock.
+    private var lastReceiverProgress: SuspendingClock.Instant?
     private var loggedPrefetchWait = false
+    private var loggedPauseWait = false
     private var sentAudio = false
     var audioTransferStarted: Bool { lock.withLock { sentAudio } }
 
-    static func prepare(resource: DLNAResource, peer: String, fullyBuffered: Bool = false) async throws -> DLNARelay {
+    static func prepare(resource: DLNAResource, peer: String, fullyBuffered: Bool = false,
+                        stallLimit: Duration = .seconds(10)) async throws -> DLNARelay {
         let audio: DLNAAudioFile
         if fullyBuffered || resource.source.isFileURL {
             audio = try await DLNAAudioFile.prepare(resource.source, using: http, fullyBuffered: fullyBuffered)
@@ -1121,14 +1131,35 @@ final class DLNARelay: @unchecked Sendable {
                 return prepared
             }
         }
-        return try DLNARelay(audio: audio, mime: resource.mime, suffix: resource.suffix, peer: peer)
+        return try DLNARelay(audio: audio, mime: resource.mime, suffix: resource.suffix, peer: peer, stallLimit: stallLimit)
     }
 
     func setAwaitingHandoff(_ waiting: Bool) {
         lock.withLock {
             awaitingHandoff = waiting
+            if waiting { holds += 1 }
             lastReceiverProgress = waiting ? nil : .now
         }
+    }
+
+    /// A paused receiver stops reading. Keeping its connection lets Play continue from the same byte;
+    /// a receiver that has to request the stream again starts the track over.
+    func setPaused(_ value: Bool) {
+        lock.withLock {
+            guard paused != value else { return }
+            paused = value
+            if value {
+                holds += 1
+                loggedPauseWait = false
+            } else {
+                lastReceiverProgress = .now
+            }
+        }
+    }
+
+    /// The receiver lost its audio connection during a pause and has not asked for the stream again.
+    var needsRestartAfterPause: Bool {
+        lock.withLock { droppedWhilePaused && audioConnections == 0 }
     }
 
     func noteReceiverProgress() {
@@ -1136,10 +1167,10 @@ final class DLNARelay: @unchecked Sendable {
     }
 
     func freshListener() throws -> DLNARelay {
-        try DLNARelay(audio: audio, mime: mime, suffix: suffix, peer: peer)
+        try DLNARelay(audio: audio, mime: mime, suffix: suffix, peer: peer, stallLimit: stallLimit)
     }
 
-    private init(audio: DLNAAudioFile, mime: String, suffix: String, peer: String) throws {
+    private init(audio: DLNAAudioFile, mime: String, suffix: String, peer: String, stallLimit: Duration) throws {
         guard let local = sourceAddress(for: peer) else {
             throw DLNAError(message: "Couldn’t find a network route to the DLNA device.")
         }
@@ -1148,6 +1179,7 @@ final class DLNARelay: @unchecked Sendable {
         self.suffix = suffix
         self.peer = peer
         self.local = local
+        self.stallLimit = stallLimit
         path = "/" + UUID().uuidString + "." + suffix
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(local), port: .any)
@@ -1266,6 +1298,11 @@ final class DLNARelay: @unchecked Sendable {
         if range != nil { headers["Content-Range"] = "bytes \(bytes.start)-\(bytes.start + bytes.count - 1)/\(length)" }
         try await writeHeader(range == nil ? "200 OK" : "206 Partial Content", headers, to: connection)
         guard !head else { return }
+        lock.withLock {
+            audioConnections += 1
+            droppedWhilePaused = false
+        }
+        defer { lock.withLock { audioConnections -= 1 } }
         var offset = bytes.start
         let endOffset = bytes.start + bytes.count
         var lastSlowRead: ContinuousClock.Instant?
@@ -1286,33 +1323,69 @@ final class DLNARelay: @unchecked Sendable {
             }
             let writeStarted = ContinuousClock.now
             logSlowTransfer(.slowSourceRead, "read from source", from: readStarted, to: writeStarted, at: offset, lastLog: &lastSlowRead)
-            writeState.beginWrite(at: writeStarted)
+            let hold = lock.withLock { (count: holds, active: awaitingHandoff || paused) }
+            writeState.beginWrite()
             do {
                 try await sendRaw(data, to: connection)
             } catch {
                 writeState.endWrite()
-                logSlowTransfer(.receiverWriteInterrupted, "write interrupted", from: writeStarted, to: .now, at: offset, lastLog: &lastSlowWrite)
+                lock.withLock { if paused && !stopped { droppedWhilePaused = true } }
+                logSlowTransfer(.receiverWriteInterrupted, "write interrupted", from: writeStarted, to: .now, at: offset,
+                                lastLog: &lastSlowWrite, heldSince: hold)
                 throw error
             }
             writeState.endWrite()
-            logSlowTransfer(.slowReceiverWrite, "write to receiver", from: writeStarted, to: .now, at: offset, lastLog: &lastSlowWrite)
+            logSlowTransfer(.slowReceiverWrite, "write to receiver", from: writeStarted, to: .now, at: offset,
+                            lastLog: &lastSlowWrite, heldSince: hold)
             if offset == bytes.start { lock.withLock { sentAudio = true } }
             offset += UInt64(data.count)
         }
     }
 
+    // A receiver with a full buffer routinely leaves a write waiting a second or two.
+    private static let loggedReceiverWrite = Duration.seconds(3)
+
     private func logSlowTransfer(_ kind: PlaybackDiagnostics.EventKind, _ phase: String,
                                  from start: ContinuousClock.Instant, to end: ContinuousClock.Instant,
-                                 at offset: UInt64, lastLog: inout ContinuousClock.Instant?) {
+                                 at offset: UInt64, lastLog: inout ContinuousClock.Instant?,
+                                 heldSince hold: (count: Int, active: Bool)? = nil) {
         let elapsed = start.duration(to: end)
         guard elapsed >= .milliseconds(750),
               lastLog.map({ $0.duration(to: end) >= .seconds(5) }) ?? true,
-              lock.withLock({ !awaitingHandoff && !stopped }) else { return }
+              lock.withLock({
+                  // A write that waited out a handoff or a pause was held on purpose, however long it took.
+                  let held = hold.map { $0.active || $0.count != holds } ?? false
+                  return !awaitingHandoff && !paused && !stopped && !held
+              }) else { return }
         lastLog = end
         let parts = elapsed.components
         let milliseconds = parts.seconds * 1_000 + parts.attoseconds / 1_000_000_000_000_000
         PlaybackDiagnostics.shared.record(kind, stream: traceID, byteOffset: offset, milliseconds: milliseconds)
+        guard kind != .slowReceiverWrite || elapsed >= Self.loggedReceiverWrite else { return }
         playbackLog.notice("Stream \(self.traceID, privacy: .public) slow \(phase, privacy: .public) at byte \(offset, privacy: .public): \(milliseconds, privacy: .public) ms.")
+    }
+
+    /// Whether a blocked write should keep its connection: the receiver is holding the stream on purpose
+    /// or was confirmed playing moments ago.
+    private func retainsBlockedWrite(logging: Bool = true) -> Bool {
+        let (retain, wait) = lock.withLock { () -> (Bool, String?) in
+            var wait: String?
+            if logging, awaitingHandoff, !loggedPrefetchWait {
+                loggedPrefetchWait = true
+                wait = "queued receiver paused reading before handoff"
+            } else if logging, paused, !awaitingHandoff, !loggedPauseWait {
+                loggedPauseWait = true
+                wait = "receiver paused"
+            }
+            let recentlyAdvancing = lastReceiverProgress.map {
+                $0.duration(to: .now) < stallLimit
+            } ?? false
+            return (awaitingHandoff || paused || recentlyAdvancing, wait)
+        }
+        if let wait {
+            playbackLog.notice("Stream \(self.traceID, privacy: .public) \(wait, privacy: .public); retaining the audio connection.")
+        }
+        return retain
     }
 
     private func connectionDeadline(_ interval: DispatchTimeInterval, for connection: NWConnection) -> DispatchWorkItem {
@@ -1327,18 +1400,7 @@ final class DLNARelay: @unchecked Sendable {
         timeout.schedule(deadline: .now() + interval, repeating: interval)
         timeout.setEventHandler { [weak self, weak connection] in
             guard let self else { return }
-            let (waiting, shouldLog) = lock.withLock {
-                let shouldLog = writing && awaitingHandoff && !loggedPrefetchWait
-                if shouldLog { loggedPrefetchWait = true }
-                let recentlyAdvancing = lastReceiverProgress.map {
-                    $0.duration(to: .now) < Self.receiverProgressWindow
-                } ?? false
-                return (awaitingHandoff || recentlyAdvancing, shouldLog)
-            }
-            if shouldLog {
-                playbackLog.notice("Stream \(self.traceID, privacy: .public) queued receiver paused reading before handoff; retaining the audio connection.")
-            }
-            if !waiting {
+            if !retainsBlockedWrite(logging: writing) {
                 if writing {
                     PlaybackDiagnostics.shared.record(.receiverWriteTimedOut, stream: traceID)
                     playbackLog.notice("Stream \(self.traceID, privacy: .public) receiver write timed out during playback.")
@@ -1396,10 +1458,11 @@ final class DLNARelay: @unchecked Sendable {
 
     private final class WriteWatchdogState: @unchecked Sendable {
         private let lock = NSLock()
-        private var writeStarted: ContinuousClock.Instant?
+        // Timed on the clock that stops during system sleep: sleeping is not the receiver stalling.
+        private var writeStarted: SuspendingClock.Instant?
 
-        func beginWrite(at instant: ContinuousClock.Instant) {
-            lock.withLock { writeStarted = instant }
+        func beginWrite() {
+            lock.withLock { writeStarted = .now }
         }
 
         func endWrite() {
@@ -1416,21 +1479,11 @@ final class DLNARelay: @unchecked Sendable {
 
     private func writeWatchdog(for connection: NWConnection, state: WriteWatchdogState) -> DispatchSourceTimer {
         let timer = DispatchSource.makeTimerSource(queue: work)
-        timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2))
+        let tick = DispatchTimeInterval.milliseconds(Int(stallLimit.components.seconds) * 200)
+        timer.schedule(deadline: .now() + tick, repeating: tick)
         timer.setEventHandler { [weak self, weak connection] in
-            guard let self, state.stalled(for: .seconds(10)) else { return }
-            let (waiting, shouldLog) = lock.withLock {
-                let shouldLog = awaitingHandoff && !loggedPrefetchWait
-                if shouldLog { loggedPrefetchWait = true }
-                let recentlyAdvancing = lastReceiverProgress.map {
-                    $0.duration(to: .now) < Self.receiverProgressWindow
-                } ?? false
-                return (awaitingHandoff || recentlyAdvancing, shouldLog)
-            }
-            if shouldLog {
-                playbackLog.notice("Stream \(self.traceID, privacy: .public) queued receiver paused reading before handoff; retaining the audio connection.")
-            }
-            if !waiting {
+            guard let self, state.stalled(for: stallLimit) else { return }
+            if !retainsBlockedWrite() {
                 PlaybackDiagnostics.shared.record(.receiverWriteTimedOut, stream: traceID)
                 playbackLog.notice("Stream \(self.traceID, privacy: .public) receiver write timed out during playback.")
                 connection?.cancel()

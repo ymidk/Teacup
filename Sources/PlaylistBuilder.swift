@@ -61,7 +61,7 @@ struct SpotifyPlaylistExport: Decodable, Sendable {
     }
 }
 
-struct PlaylistDraft {
+struct PlaylistDraft: Sendable {
     var songs: [Track]
     var unmatched: [SpotifyPlaylistExport.Song] = []
 }
@@ -228,6 +228,8 @@ extension Server {
         .buttonStyle(SubtleButton(framed: true))
         .padding(22)
         .frame(minWidth: 520, idealWidth: 560, minHeight: 460, idealHeight: 540)
+        .foregroundStyle(textColor)
+        .presentationBackground(canvas)
         .dropDestination(for: URL.self) { urls, _ in
             guard let url = urls.first(where: { $0.pathExtension.lowercased() == "json" }) else { return false }
             source = .spotify

@@ -19,6 +19,7 @@ final class PlaybackDiagnostics: @unchecked Sendable {
     enum EventKind: String, Codable, Sendable {
         case receiverSample, receiverPollFailed, audioRequested, sourceReadFailed
         case slowSourceRead, slowReceiverWrite, receiverWriteInterrupted, receiverWriteTimedOut
+        case systemSleep, systemWake
     }
 
     struct Event: Codable, Sendable {
@@ -34,6 +35,7 @@ final class PlaybackDiagnostics: @unchecked Sendable {
 
     enum Trigger: String, Codable, Sendable {
         case sourceStall, transferFailed, receiverPaused, receiverStopped
+        case receiverStall, systemSleep
     }
 
     struct Report: Codable, Sendable {
@@ -60,14 +62,25 @@ final class PlaybackDiagnostics: @unchecked Sendable {
         }
     }
 
-    func recentTransferFault(stream: String, since start: Date) -> (time: Date, trigger: Trigger)? {
+    // Scheduled receiver backpressure holds a write for a second or two; this long means the audio ran dry.
+    private static let receiverStall: Int64 = 5_000
+
+    /// The newest fault on the playing stream. `span` is how long the fault lasted before `time`.
+    func recentTransferFault(stream: String, since start: Date) -> (time: Date, trigger: Trigger, span: TimeInterval)? {
         lock.withLock {
             for event in events.reversed() where event.stream == stream && event.time > start {
                 switch event.kind {
                 case .slowSourceRead where (event.milliseconds ?? 0) >= 1_500:
-                    return (event.time, .sourceStall)
+                    return (event.time, .sourceStall, 0)
                 case .sourceReadFailed, .receiverWriteTimedOut:
-                    return (event.time, .transferFailed)
+                    return (event.time, .transferFailed, 0)
+                case .slowReceiverWrite where (event.milliseconds ?? 0) >= Self.receiverStall:
+                    let span = TimeInterval(event.milliseconds ?? 0) / 1_000
+                    let began = event.time.addingTimeInterval(-span)
+                    let slept = events.contains {
+                        ($0.kind == .systemSleep || $0.kind == .systemWake) && $0.time >= began && $0.time <= event.time
+                    }
+                    return (event.time, slept ? .systemSleep : .receiverStall, span)
                 default:
                     continue
                 }
@@ -76,8 +89,8 @@ final class PlaybackDiagnostics: @unchecked Sendable {
         }
     }
 
-    func report(for mark: Mark, trigger: Trigger? = nil) -> Report {
-        let start = mark.time.addingTimeInterval(-Self.lookback)
+    func report(for mark: Mark, trigger: Trigger? = nil, covering span: TimeInterval = 0) -> Report {
+        let start = mark.time.addingTimeInterval(-Self.lookback - max(0, span))
         let end = mark.time.addingTimeInterval(3)
         let recent = lock.withLock { events.filter { $0.time >= start && $0.time <= end } }
         return Report(trigger: trigger, mark: mark, events: recent.sorted { $0.time < $1.time })
@@ -96,7 +109,7 @@ final class PlaybackDiagnostics: @unchecked Sendable {
             let support = try files.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                         appropriateFor: nil, create: true)
             folder = support
-                .appendingPathComponent(Bundle.main.bundleIdentifier ?? "local.soundshelf.dev", isDirectory: true)
+                .appendingPathComponent(Bundle.main.bundleIdentifier ?? "local.teacup.dev", isDirectory: true)
                 .appendingPathComponent("Playback Reports", isDirectory: true)
         }
         try files.createDirectory(at: folder, withIntermediateDirectories: true)

@@ -1,0 +1,752 @@
+import AppKit
+import AVFoundation
+import AVKit
+import CoreAudio
+import CryptoKit
+import Darwin
+import ImageIO
+import OSLog
+import Security
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct Track: Codable, Identifiable, Sendable {
+    struct Genre: Codable, Sendable { let name: String }
+    struct ReplayGain: Codable, Sendable {
+        let trackGain: Double?
+        let trackPeak: Double?
+
+        var multiplier: Double {
+            guard let trackGain, trackGain.isFinite else { return 1 }
+            let requested = pow(10, min(30, max(-30, trackGain)) / 20)
+            guard let trackPeak, trackPeak.isFinite, trackPeak > 0 else { return requested }
+            return min(requested, 1 / trackPeak)
+        }
+    }
+    let id: String
+    let title: String
+    var artist: String? = nil
+    var album: String? = nil
+    var albumId: String? = nil
+    var duration: Double? = nil
+    var coverArt: String? = nil
+    var contentType: String? = nil
+    var suffix: String? = nil
+    var artistId: String? = nil
+    var genre: String? = nil
+    var genres: [Genre]? = nil
+    var year: Int? = nil
+    var bpm: Double? = nil
+    var isVideo: Bool? = nil
+    var starred: String? = nil
+    var userRating: Int? = nil
+    var playCount: Int? = nil
+    var artists: [Artist]? = nil
+    var isDir: Bool? = nil
+    var bitRate: Int? = nil
+    var bitDepth: Int? = nil
+    var samplingRate: Int? = nil
+    var channelCount: Int? = nil
+    var replayGain: ReplayGain? = nil
+    var track: Int? = nil
+
+    var localURL: URL? {
+        guard id.hasPrefix("file:") else { return nil }
+        return URL(string: id)
+    }
+}
+
+struct AudioStreamDetails: Sendable {
+    let format: String?
+    let kilobitsPerSecond: Int?
+
+    var text: String? {
+        let parts = [format, kilobitsPerSecond.map { "\($0) kbps" }].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    static func kbps(_ bitsPerSecond: Double) -> Int? {
+        guard bitsPerSecond.isFinite, (500...1_000_000_000).contains(bitsPerSecond) else { return nil }
+        return Int((bitsPerSecond / 1000).rounded())
+    }
+
+    static func codec(_ value: FourCharCode) -> String? {
+        switch value {
+        case kAudioFormatFLAC: return "FLAC"
+        case kAudioFormatAppleLossless: return "ALAC"
+        case kAudioFormatMPEGLayer3: return "MP3"
+        case kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2: return "AAC"
+        case kAudioFormatOpus: return "Opus"
+        case kAudioFormatLinearPCM: return "PCM"
+        default: return nil
+        }
+    }
+}
+
+struct Album: Decodable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let artist: String?
+    let artistId: String?
+    let artists: [Artist]?
+    let coverArt: String?
+    let genre: String?
+    let year: Int?
+    let originalReleaseDate: ReleaseDate?
+    let musicBrainzId: String?
+    private let releaseTypes: [String]?
+    private let releaseDateTag: ReleaseDate?
+
+    init?(stubFrom track: Track) {
+        guard let albumID = track.albumId, let albumName = track.album else { return nil }
+        id = albumID
+        name = albumName
+        artist = track.artist
+        artistId = track.artistId
+        artists = track.artists
+        coverArt = track.coverArt
+        genre = track.genre
+        year = nil
+        originalReleaseDate = nil
+        musicBrainzId = nil
+        releaseTypes = nil
+        releaseDateTag = nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, artist, artistId, artists, coverArt, genre, year, originalReleaseDate, musicBrainzId, releaseTypes
+        case releaseDateTag = "releaseDate"
+    }
+
+    var hasReleaseType: Bool { releaseTypes?.isEmpty == false }
+    var isAlbum: Bool { releaseTypes?.contains { $0.localizedCaseInsensitiveCompare("album") == .orderedSame } == true }
+
+    enum ArtistSection: String, CaseIterable, Identifiable {
+        case album = "Albums", ep = "EPs", single = "Singles", featured = "Featured On"
+        var id: Self { self }
+    }
+
+    func section(for artist: Artist) -> ArtistSection {
+        if let credits = artists, !credits.isEmpty {
+            if !credits.contains(where: { $0.id == artist.id }) { return .featured }
+        } else if let artistId, !artistId.isEmpty, artistId != artist.id {
+            return .featured
+        } else if artistId == nil, let credited = self.artist,
+                  ReleaseCatalog.normalizedName(credited) != ReleaseCatalog.normalizedName(artist.name) {
+            return .featured
+        }
+        if releaseTypes?.contains(where: { $0.caseInsensitiveCompare("EP") == .orderedSame }) == true { return .ep }
+        if releaseTypes?.contains(where: { $0.caseInsensitiveCompare("single") == .orderedSame }) == true { return .single }
+        return .album
+    }
+
+    var releaseDate: ReleaseDate {
+        if let original = originalReleaseDate, original.isValid {
+            if original.day == nil, let tagged = releaseDateTag, tagged.isValid, tagged.year == original.year,
+               original.month == nil || tagged.month == original.month, tagged > original {
+                return tagged
+            }
+            return original
+        }
+        if let released = releaseDateTag, released.isValid { return released }
+        return ReleaseDate(year: year)
+    }
+}
+
+struct Artist: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let coverArt: String?
+    let albumCount: Int?
+    let musicBrainzId: String?
+}
+
+struct MusicPlaylist: Decodable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let songCount: Int?
+    let owner: String?
+}
+
+struct LibraryGenre: Decodable, Identifiable, Hashable, Sendable {
+    let value: String
+    let songCount: Int?
+    var id: String { value }
+}
+
+struct Reply: Decodable, Sendable {
+    struct Directory: Decodable, Sendable { let child: [Track]? }
+    struct Playlists: Decodable, Sendable { let playlist: [MusicPlaylist]? }
+    struct PlaylistDetail: Decodable, Sendable { let entry: [Track]? }
+    struct Genres: Decodable, Sendable { let genre: [LibraryGenre]? }
+    struct ArtistIndex: Decodable, Sendable {
+        struct Group: Decodable, Sendable { let artist: [Artist] }
+        let index: [Group]?
+    }
+    struct ArtistDetail: Decodable, Sendable {
+        let album: [Album]?
+        let musicBrainzId: String?
+        let name: String?
+        let coverArt: String?
+        let albumCount: Int?
+    }
+    struct ArtistInfo: Decodable, Sendable {
+        let musicBrainzId: String?
+        let similarArtist: [Artist]?
+    }
+    struct AlbumList: Decodable, Sendable { let album: [Album]? }
+    struct AlbumDetail: Decodable, Sendable {
+        let record: Album?
+        let song: [Track]?
+
+        private enum CodingKeys: String, CodingKey { case song }
+
+        init(from decoder: Decoder) throws {
+            record = try? Album(from: decoder)
+            song = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent([Track].self, forKey: .song)
+        }
+    }
+    struct Search: Decodable, Sendable {
+        let song: [Track]?
+        let album: [Album]?
+        let artist: [Artist]?
+    }
+    struct SongList: Decodable, Sendable { let song: [Track]? }
+    struct SonicMatch: Decodable, Sendable { let entry: Track }
+    struct ServerError: Decodable, Sendable { let code: Int }
+    let status: String
+    let type: String?
+    let error: ServerError?
+    let albumList2: AlbumList?
+    let artists: ArtistIndex?
+    let artist: ArtistDetail?
+    let artistInfo2: ArtistInfo?
+    let album: AlbumDetail?
+    let song: Track?
+    let searchResult3: Search?
+    let sonicMatch: [SonicMatch]?
+    let similarSongs: SongList?
+    let similarSongs2: SongList?
+    let topSongs: SongList?
+    let randomSongs: SongList?
+    let playlists: Playlists?
+    let playlist: PlaylistDetail?
+    let starred2: SongList?
+    let genres: Genres?
+    let songsByGenre: SongList?
+    let indexes: ArtistIndex?
+    let directory: Directory?
+}
+
+struct Envelope: Decodable {
+    let response: Reply
+    enum CodingKeys: String, CodingKey { case response = "subsonic-response" }
+}
+
+struct MusicError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+struct ServerTransportError: LocalizedError {
+    let code: URLError.Code
+
+    var canRetry: Bool {
+        switch code {
+        case .notConnectedToInternet, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .timedOut:
+            true
+        default:
+            false
+        }
+    }
+
+    var errorDescription: String? {
+        "Couldn’t reach the server. Check that it is running and that Teacup has Local Network access."
+    }
+}
+
+struct UncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+private final class DecodedImageBox: @unchecked Sendable {
+    let cgImage: CGImage
+    init(_ cgImage: CGImage) { self.cgImage = cgImage }
+}
+
+actor CoverCache {
+    static let shared = CoverCache()
+    private let images = NSCache<NSString, NSData>()
+    private let decoded = NSCache<NSString, DecodedImageBox>()
+    private var pending: [String: Task<Data?, Never>] = [:]
+    private var misses: [String: ContinuousClock.Instant] = [:]
+
+    init() {
+        images.totalCostLimit = 48 * 1024 * 1024
+        decoded.totalCostLimit = 64 * 1024 * 1024
+    }
+
+    func data(for key: String, load: @escaping @Sendable () async -> Data?) async -> Data? {
+        if let cached = images.object(forKey: key as NSString) { return cached as Data }
+        if let missedAt = misses[key], missedAt.duration(to: .now) < .seconds(60) { return nil }
+        if let request = pending[key] { return await request.value }
+        let request = Task { await load() }
+        pending[key] = request
+        let result = await request.value
+        pending[key] = nil
+        if let result {
+            misses[key] = nil
+            images.setObject(result as NSData, forKey: key as NSString, cost: result.count)
+        } else {
+            if misses.count >= 512 { misses.removeAll(keepingCapacity: true) }
+            misses[key] = .now
+        }
+        return result
+    }
+
+    func cgImage(for key: String, maxPixels: Int, load: @escaping @Sendable () async -> Data?) async -> CGImage? {
+        let decodedKey = "\(key)#\(maxPixels)" as NSString
+        if let cached = decoded.object(forKey: decodedKey) { return cached.cgImage }
+        guard let bytes = await data(for: key, load: load) else { return nil }
+        let cgImage: CGImage? = await Task.detached(priority: .userInitiated) {
+            Self.decodeThumbnail(bytes, maxPixels: maxPixels)
+        }.value
+        guard let cgImage else { return nil }
+        let cost = cgImage.width * cgImage.height * 4
+        decoded.setObject(DecodedImageBox(cgImage), forKey: decodedKey, cost: cost)
+        return cgImage
+    }
+
+    nonisolated private static func decodeThumbnail(_ data: Data, maxPixels: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(32, maxPixels),
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+}
+
+actor AlbumDetailCache {
+    static let shared = AlbumDetailCache()
+    private var saved: [String: (value: Reply.AlbumDetail, time: ContinuousClock.Instant)] = [:]
+    private var pending: [String: Task<Reply.AlbumDetail?, Error>] = [:]
+
+    func detail(on server: Server, id: String) async throws -> Reply.AlbumDetail? {
+        let key = server.historyKey + "|" + id
+        if let entry = saved[key], entry.time.duration(to: .now) < .seconds(90) { return entry.value }
+        if let task = pending[key] { return try await task.value }
+        let task = Task { try await server.request("getAlbum", ["id": id], timeout: 5).album }
+        pending[key] = task
+        defer { pending[key] = nil }
+        let detail = try await task.value
+        if let detail {
+            if saved.count >= 24, let oldest = saved.min(by: { $0.value.time < $1.value.time })?.key {
+                saved[oldest] = nil
+            }
+            saved[key] = (detail, .now)
+        }
+        return detail
+    }
+}
+
+struct Server: Codable, Sendable {
+    private static let session = URLSession(
+        configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil
+    )
+    private static let coverSession = URLSession(
+        configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil
+    )
+    let root: URL
+    let username: String
+    let password: String
+    let historyKey: String
+    private let endpointValid: Bool
+
+    enum CodingKeys: String, CodingKey { case root, username, password }
+
+    private static func computeHistoryKey(root: URL, username: String) -> String {
+        let digest = SHA256.hash(data: Data((root.absoluteString + "\n" + username).utf8))
+        return "server-history-" + digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        root = try container.decode(URL.self, forKey: .root)
+        username = try container.decode(String.self, forKey: .username)
+        password = try container.decode(String.self, forKey: .password)
+        historyKey = Self.computeHistoryKey(root: root, username: username)
+        endpointValid = Self.validEndpoint(root)
+    }
+
+    init(address: String, username: String, password: String, allowLocalHTTP: Bool = false) throws {
+        let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withScheme = address.contains("://") ? address : "https://" + address
+        guard let parts = URLComponents(string: withScheme), let root = parts.url,
+              Self.validEndpoint(root) else {
+            throw MusicError(message: "Enter an HTTPS server URL or an HTTP URL with a private network IP address.")
+        }
+        if root.scheme?.lowercased() == "http", !allowLocalHTTP {
+            throw MusicError(message: "Enable unencrypted HTTP for this local server to continue.")
+        }
+        guard !username.isEmpty, !password.isEmpty else {
+            throw MusicError(message: "Enter your server username and password.")
+        }
+        self.root = root
+        self.username = username
+        self.password = password
+        self.historyKey = Self.computeHistoryKey(root: root, username: username)
+        self.endpointValid = true
+    }
+
+    private static func validEndpoint(_ root: URL) -> Bool {
+        guard let parts = URLComponents(url: root, resolvingAgainstBaseURL: false),
+              let host = parts.host?.lowercased(), !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else { return false }
+        if parts.scheme?.lowercased() == "https" { return true }
+        guard parts.scheme?.lowercased() == "http" else { return false }
+        if ["localhost", "[::1]", "::1"].contains(host) { return true }
+        // Require numeric private IPv4 addresses to avoid trusting DNS for plaintext credentials.
+        var ip = in_addr()
+        guard inet_pton(AF_INET, host, &ip) == 1 else { return false }
+        let bytes = UInt32(bigEndian: ip.s_addr)
+        let first = bytes >> 24
+        let second = (bytes >> 16) & 255
+        return first == 10 || first == 127 || (first == 172 && (16...31).contains(second))
+            || (first == 192 && second == 168) || (first == 169 && second == 254)
+    }
+
+    func url(_ endpoint: String, _ parameters: [String: String] = [:]) -> URL? {
+        guard endpointValid else { return nil }
+        let salt = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let token = Insecure.MD5.hash(data: Data((password + salt).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        let path = root.appendingPathComponent("rest").appendingPathComponent(endpoint + ".view")
+        guard var parts = URLComponents(url: path, resolvingAgainstBaseURL: false) else { return nil }
+        let auth = ["u": username, "t": token, "s": salt, "v": "1.16.1", "c": "Teacup", "f": "json"]
+        parts.queryItems = auth.merging(parameters) { original, _ in original }
+            .sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return parts.url
+    }
+
+    func pingForReconnect() async throws -> Reply {
+        let delays: [Duration] = [.milliseconds(700), .seconds(2), .seconds(4)]
+        for delay in delays {
+            do {
+                return try await request("ping", timeout: 4)
+            } catch let error as ServerTransportError where error.canRetry {
+                try await Task.sleep(for: delay)
+            }
+        }
+        return try await request("ping", timeout: 4)
+    }
+
+    func request(_ endpoint: String, _ parameters: [String: String] = [:],
+                 timeout: TimeInterval = 15, form: [URLQueryItem]? = nil) async throws -> Reply {
+        guard let url = url(endpoint, parameters) else { throw MusicError(message: "Invalid server URL.") }
+        var request = URLRequest(url: url)
+        if let form, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            parts.queryItems = (parts.queryItems ?? []) + form
+            let body = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+            parts.query = nil
+            request.url = parts.url
+            request.httpMethod = "POST"
+            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body.map { Data($0.utf8) }
+        }
+        request.timeoutInterval = timeout
+        let result: (Data, URLResponse)
+        do {
+            result = try await Self.session.data(for: request)
+        } catch let error as URLError {
+            if error.code == .cancelled { throw CancellationError() }
+            throw ServerTransportError(code: error.code)
+        }
+        guard let response = result.1 as? HTTPURLResponse, (200..<300).contains(response.statusCode) else {
+            throw MusicError(message: "The server did not accept the request. Check the address, including any server subpath.")
+        }
+        guard let reply = try? JSONDecoder().decode(Envelope.self, from: result.0).response else {
+            throw MusicError(message: "That address did not return an OpenSubsonic response.")
+        }
+        guard reply.status == "ok" else {
+            throw MusicError(message: "The server rejected the request (code \(reply.error?.code ?? 0)).")
+        }
+        return reply
+    }
+
+    func newLibraryReleases() async throws -> [Album] {
+        let now = Date.now
+        let year = Calendar(identifier: .gregorian).component(.year, from: now)
+        let pageSize = 500
+        var offset = 0
+        var albums: [Album] = []
+        var seen = Set<String>()
+        while true {
+            let reply = try await request("getAlbumList2", [
+                "type": "byYear", "fromYear": String(year), "toYear": String(year - 1),
+                "size": String(pageSize), "offset": String(offset)
+            ])
+            let rows = reply.albumList2?.album ?? []
+            let unique = rows.filter { seen.insert($0.id).inserted }
+            albums.append(contentsOf: unique.filter { $0.releaseDate.isRecent(asOf: now) })
+            guard rows.count == pageSize, !unique.isEmpty else { break }
+            offset += rows.count
+        }
+        return albums.sorted {
+            $0.releaseDate == $1.releaseDate
+                ? $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                : $0.releaseDate > $1.releaseDate
+        }
+    }
+
+    func savePlaylist(_ name: String, tracks: [Track]) async throws {
+        guard !tracks.isEmpty, tracks.allSatisfy({ $0.localURL == nil }) else {
+            throw MusicError(message: "Server playlists can only contain songs from the connected library.")
+        }
+        let fields = [URLQueryItem(name: "name", value: name)] +
+            tracks.map { URLQueryItem(name: "songId", value: $0.id) }
+        _ = try await request("createPlaylist", form: fields)
+    }
+
+    func recentlyPlayedAlbums(from history: [Track]) async -> [Album] {
+        var seenAlbums = Set<String>()
+        var albums: [Album] = []
+        let tracks = Array(history.prefix(48))
+        for offset in stride(from: 0, to: tracks.count, by: 6) {
+            if Task.isCancelled { return [] }
+            let batch = tracks[offset..<min(offset + 6, tracks.count)]
+            let matches = await withTaskGroup(of: (Int, String?).self, returning: [String].self) { group in
+                for (index, track) in batch.enumerated() {
+                    group.addTask {
+                        if let albumID = track.albumId, !albumID.isEmpty { return (index, albumID) }
+                        let result = try? await request("getSong", ["id": track.id], timeout: 4)
+                        return (index, result?.song?.albumId)
+                    }
+                }
+                var ordered = Array<String?>(repeating: nil, count: batch.count)
+                for await (index, id) in group { ordered[index] = id }
+                return ordered.compactMap { $0 }.filter { !$0.isEmpty }
+            }
+            let fresh = matches.filter { seenAlbums.insert($0).inserted }
+            let details = await withTaskGroup(of: (Int, Album?).self, returning: [Album].self) { group in
+                for (index, id) in fresh.enumerated() {
+                    group.addTask {
+                        let detail = try? await AlbumDetailCache.shared.detail(on: self, id: id)
+                        return (index, detail?.record)
+                    }
+                }
+                var ordered = Array<Album?>(repeating: nil, count: fresh.count)
+                for await (index, album) in group { ordered[index] = album }
+                return ordered.compactMap { $0 }
+            }
+            albums.append(contentsOf: details)
+            if albums.count >= 8 { break }
+        }
+        return Array(albums.prefix(8))
+    }
+
+    func featuredAlbums(for artist: Artist, beside existing: [Album]) async -> [Album] {
+        let result = try? await request("search3", [
+            "query": artist.name, "artistCount": "0", "albumCount": "0", "songCount": "120"
+        ], timeout: 6)
+        var seen = Set(existing.map(\.id))
+        let name = ReleaseCatalog.normalizedName(artist.name)
+        let ids = (result?.searchResult3?.song ?? []).compactMap { track -> String? in
+            guard let id = track.albumId,
+                  (track.artistId == artist.id || track.artists?.contains { $0.id == artist.id } == true ||
+                    (track.artistId == nil && track.artist.map(ReleaseCatalog.normalizedName) == name)),
+                  seen.insert(id).inserted else { return nil }
+            return id
+        }
+        return await withTaskGroup(of: Album?.self, returning: [Album].self) { group in
+            for id in ids.prefix(12) {
+                group.addTask { try? await AlbumDetailCache.shared.detail(on: self, id: id)?.record }
+            }
+            var albums: [Album] = []
+            for await result in group {
+                if let result, result.section(for: artist) == .featured { albums.append(result) }
+            }
+            return albums
+        }
+    }
+
+    func catalogTracks(from albums: [Album]) async throws -> [Track] {
+        var tracks: [Track] = []
+        var seen = Set<String>()
+        for offset in stride(from: 0, to: albums.count, by: 4) {
+            let count = min(4, albums.count - offset)
+            let group = try await withThrowingTaskGroup(of: (Int, [Track]).self) { group in
+                for relativeIndex in 0..<count {
+                    let albumID = albums[offset + relativeIndex].id
+                    group.addTask {
+                        let response = try await request("getAlbum", ["id": albumID])
+                        guard let album = response.album else {
+                            throw MusicError(message: "The server didn’t return one of the artist’s albums.")
+                        }
+                        return (relativeIndex, album.song ?? [])
+                    }
+                }
+                var ordered = Array(repeating: [Track](), count: count)
+                for try await (relativeIndex, songs) in group { ordered[relativeIndex] = songs }
+                return ordered.flatMap { $0 }
+            }
+            tracks.append(contentsOf: group.filter { $0.isVideo != true && seen.insert($0.id).inserted })
+        }
+        return tracks
+    }
+
+    func coverData(_ id: String, size: Int?) async -> Data? {
+        let key = historyKey + "|" + id + "|" + (size.map(String.init) ?? "original")
+        return await CoverCache.shared.data(for: key) {
+            var parameters = ["id": id]
+            if let size { parameters["size"] = String(size) }
+            guard let url = url("getCoverArt", parameters) else { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 8
+            guard let (bytes, response) = try? await Self.coverSession.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200, bytes.count < 24_000_000,
+                  CGImageSourceCreateWithData(bytes as CFData, nil) != nil else { return nil }
+            return bytes
+        }
+    }
+
+    func artworkCGImage(_ id: String, size: Int) async -> CGImage? {
+        let key = historyKey + "|" + id + "|" + String(size)
+        return await CoverCache.shared.cgImage(for: key, maxPixels: size, load: {
+            let parameters = ["id": id, "size": String(size)]
+            guard let url = url("getCoverArt", parameters) else { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 8
+            guard let (bytes, response) = try? await Self.coverSession.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200, bytes.count < 24_000_000,
+                  CGImageSourceCreateWithData(bytes as CFData, nil) != nil else { return nil }
+            return bytes
+        })
+    }
+
+    @MainActor func artwork(_ id: String, size: Int) async -> NSImage? {
+        guard let cgImage = await artworkCGImage(id, size: size) else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+}
+
+enum SavedServer {
+    private static var bundleID: String { Bundle.main.bundleIdentifier ?? "local.teacup.dev" }
+
+    private static var legacyBundleID: String? {
+        if bundleID == "local.teacup.dev" { return "local.soundshelf.dev" }
+        if bundleID == "local.teacup.player" { return "local.soundshelf.player" }
+        return nil
+    }
+
+    static func migrateDefaultsIfNeeded() {
+        let standard = UserDefaults.standard
+        guard !standard.bool(forKey: "teacup-migrated-defaults"),
+              let legacyID = legacyBundleID,
+              let legacy = UserDefaults(suiteName: legacyID)?.persistentDomain(forName: legacyID) else { return }
+        for (key, value) in legacy where standard.object(forKey: key) == nil {
+            standard.set(value, forKey: key)
+        }
+        standard.set(true, forKey: "teacup-migrated-defaults")
+    }
+
+    private static func identity(_ account: String, service: String? = nil) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service ?? (bundleID + ".server"),
+            kSecAttrAccount as String: account
+        ]
+    }
+
+    static func read() throws -> Server? {
+        try read(Server.self, account: "selected-server")
+    }
+
+    static func additional() throws -> [Server] {
+        try read([Server].self, account: "other-servers") ?? []
+    }
+
+    private static func read<Value: Codable>(_ type: Value.Type, account: String) throws -> Value? {
+        if let current = try readFromService(type, account: account, service: nil) { return current }
+        let migratedKey = "teacup-migrated-keychain:\(account)"
+        guard !UserDefaults.standard.bool(forKey: migratedKey),
+              let legacyID = legacyBundleID else { return nil }
+        if let migrated = try? readFromService(type, account: account, service: legacyID + ".server") {
+            try? write(migrated, account: account)
+            UserDefaults.standard.set(true, forKey: migratedKey)
+            return migrated
+        }
+        return nil
+    }
+
+    private static func readFromService<Value: Decodable>(_ type: Value.Type, account: String, service: String?) throws -> Value? {
+        var query = identity(account, service: service)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        try check(status)
+        guard let data = result as? Data else {
+            throw MusicError(message: "Teacup couldn’t read the saved server from Keychain.")
+        }
+        return try JSONDecoder().decode(type, from: data)
+    }
+
+    static func save(_ server: Server) throws {
+        if let selected = try read(), selected.historyKey != server.historyKey {
+            var others = try additional()
+            others.removeAll { $0.historyKey == selected.historyKey }
+            others.insert(selected, at: 0)
+            try write(others, account: "other-servers")
+        }
+        try write(server, account: "selected-server")
+    }
+
+    private static func write<Value: Encodable>(_ value: Value, account: String) throws {
+        let data = try JSONEncoder().encode(value)
+        let attributes = [kSecValueData as String: data]
+        let status = SecItemUpdate(identity(account) as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var query = identity(account)
+            query[kSecValueData as String] = data
+            query[kSecAttrLabel as String] = "Teacup Music Servers"
+            try check(SecItemAdd(query as CFDictionary, nil))
+        } else {
+            try check(status)
+        }
+    }
+
+    static func forget(_ server: Server) throws {
+        let others = try additional()
+        let remaining = others.filter { $0.historyKey != server.historyKey }
+        if remaining.count != others.count {
+            try write(remaining, account: "other-servers")
+        }
+        if try read()?.historyKey == server.historyKey {
+            UserDefaults.standard.set(true, forKey: "teacup-migrated-keychain:selected-server")
+            let status = SecItemDelete(identity("selected-server") as CFDictionary)
+            if status != errSecItemNotFound { try check(status) }
+        }
+    }
+
+    private static func check(_ status: OSStatus) throws {
+        guard status == errSecSuccess else {
+            throw MusicError(message: "Teacup couldn’t access Keychain (\(status)).")
+        }
+    }
+}

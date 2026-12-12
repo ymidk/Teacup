@@ -1,4 +1,4 @@
-"""Local fixture for SoundShelf's Swift integration checks."""
+"""Local fixture for Teacup's Swift integration checks."""
 import json
 import random
 import struct
@@ -20,7 +20,7 @@ CANCELLATION_CASES = {"replace", "pause", "switch-output"}
 class Renderer:
     def __init__(self):
         self.lock = threading.Lock()
-        self.loads = self.plays = self.stops = self.next_loads = 0
+        self.loads = self.plays = self.stops = self.next_loads = self.pauses = self.polls = 0
         self.uri = "http://127.0.0.1/previous-track"
         self.started = None
         self.next_uri = None
@@ -59,6 +59,7 @@ class Renderer:
                 if mode == "lost-reply" and self.plays == 1:
                     return 3.1, {}
             elif action == "Pause":
+                self.pauses += 1
                 self.paused = True
                 if mode == "slow-queue-update":
                     return 0.35, {}
@@ -66,6 +67,7 @@ class Renderer:
                 self.stops += 1
                 self.started = None
             elif action == "GetTransportInfo":
+                self.polls += 1
                 if self.report_false_start:
                     self.report_false_start = False
                     self.paused = True
@@ -75,11 +77,15 @@ class Renderer:
                         return 0, {"CurrentTransportState": "STOPPED"}
                 if self.paused:
                     return 0, {"CurrentTransportState": "PAUSED_PLAYBACK"}
+                if mode == "slow-transition" and self.started is not None and time.monotonic() - self.started < 5:
+                    return 0, {"CurrentTransportState": "TRANSITIONING"}
                 return 0, {"CurrentTransportState": "PLAYING" if self.started is not None or self.provisional_play else "STOPPED"}
             elif action == "GetPositionInfo":
                 elapsed = int(time.monotonic() - self.started) if self.started is not None else 0
                 if mode == "slow-position":
                     elapsed = max(0, elapsed - 4)
+                if mode == "slow-transition":
+                    elapsed = max(0, elapsed - 5)
                 if mode == "end-clock-reset" and self.loads == 1:
                     if 2 <= elapsed < 4:
                         elapsed = 28
@@ -101,11 +107,11 @@ class Renderer:
 
     def counts(self):
         with self.lock:
-            return {"loads": self.loads, "plays": self.plays, "stops": self.stops, "playedOld": self.played_old, "nextLoads": self.next_loads}
+            return {"loads": self.loads, "plays": self.plays, "stops": self.stops, "playedOld": self.played_old, "nextLoads": self.next_loads, "pauses": self.pauses, "polls": self.polls}
 
 
 class Fixture(BaseHTTPRequestHandler):
-    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", *CANCELLATION_CASES)}
+    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", *CANCELLATION_CASES)}
 
     def log_message(self, *_):
         pass
@@ -122,9 +128,17 @@ class Fixture(BaseHTTPRequestHandler):
             pass
 
     waveform_requests = 0
+    genre_requests = 0
+    scrobbles = []
 
     def do_GET(self):
         parts = self.path.strip("/").split("/")
+        if self.path == "/scrobbles":
+            self.reply(json.dumps(type(self).scrobbles), "application/json")
+            return
+        if self.path == "/genre-request-count":
+            self.reply(json.dumps(type(self).genre_requests), "application/json")
+            return
         if self.path == "/waveform-request-count":
             self.reply(json.dumps(type(self).waveform_requests), "application/json")
             return
@@ -153,13 +167,24 @@ class Fixture(BaseHTTPRequestHandler):
         if self.path.startswith("/rest/"):
             response = {"status": "ok", "version": "1.16.1", "type": "fixture"}
             endpoint = self.path.split("?", 1)[0]
+            if endpoint == "/rest/scrobble.view":
+                type(self).scrobbles.append(self.path.split("?", 1)[1])
             repeat = {"id": "heard-sibling", "title": "Another Song", "albumId": "heard-album"}
             if endpoint == "/rest/getArtists.view":
                 response["artists"] = {"index": [{"artist": [
                     {"id": str(number), "name": f"Artist {number:02}"} for number in range(1, 43)
                 ]}]}
             elif endpoint == "/rest/getSonicSimilarTracks.view":
-                response["sonicMatch"] = [{"entry": repeat}]
+                if "id=seed" in self.path:
+                    response["sonicMatch"] = [{"entry": repeat}]
+            elif endpoint == "/rest/getSimilarSongs.view":
+                if "id=song-sim-seed" in self.path:
+                    response["similarSongs"] = {"song": [
+                        {"id": "song-similar-match", "title": "Track Match", "artist": "Close Artist", "albumId": "match-album", "duration": 210, "year": 2021, "genre": "Dream Pop"}
+                    ]}
+            elif endpoint == "/rest/getGenres.view":
+                type(self).genre_requests += 1
+                response["genres"] = {"genre": [{"value": "Dream Pop", "songCount": 12}, {"value": "Indie Rock", "songCount": 20}]}
             elif endpoint == "/rest/getRandomSongs.view":
                 fresh = {"id": "unplayed-library-song", "title": "Unplayed Song", "albumId": "unplayed-album"}
                 response["randomSongs"] = {"song": [repeat, fresh]}
