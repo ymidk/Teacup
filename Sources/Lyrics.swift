@@ -127,7 +127,7 @@ enum LyricsCatalog {
         guard let url = components.url else { throw URLError(.badURL) }
         var request = URLRequest(url: url, timeoutInterval: 8)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1"
-        request.setValue("SoundShelf/\(version)", forHTTPHeaderField: "User-Agent")
+        request.setValue("Teacup/\(version)", forHTTPHeaderField: "User-Agent")
         let (body, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         if http.statusCode == 404 { return nil }
