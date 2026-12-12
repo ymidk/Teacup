@@ -808,7 +808,7 @@ import UniformTypeIdentifiers
     private var transport: some View {
         let busyLabel: String? = library.preparingCast
             ? "Preparing audio…"
-            : (library.restoringOutput ? "Connecting output…" : (library.outputBusy ? "Sending to \(selectedOutput.name)…" : nil))
+            : (library.restoringOutput ? "Connecting output…" : (library.outputBusy && !library.outputCommandQuiet ? "Sending to \(selectedOutput.name)…" : nil))
         return HStack(spacing: 16) {
             HStack(spacing: 10) {
                 Button { openPlayer() } label: {

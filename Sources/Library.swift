@@ -230,6 +230,8 @@ import UniformTypeIdentifiers
     var lastOutputScan: ContinuousClock.Instant?
     @Published var outputError: String?
     @Published var outputBusy = false
+    @Published var outputCommandQuiet = false
+    var expectedTransportState: (playing: Bool, until: ContinuousClock.Instant)?
     var deferringPlaybackRequests = false
     var pendingPlaybackRequest: PlaybackRequest?
 
@@ -1354,20 +1356,33 @@ import UniformTypeIdentifiers
             // A receiver that lost its audio connection while paused would start the track over.
             let restartAt = dlna.interruptedPosition ?? (dlna.relay?.needsRestartAfterPause == true ? position : nil)
             if playing {
-                sendOutput("Pause") {
-                    self.playing = false
-                    self.dlna.relay?.setPaused(true)
-                }
+                playing = false
+                dlna.relay?.setPaused(true)
+                expectedTransportState = (false, .now.advanced(by: .seconds(3)))
+                sendOutput("Pause", quiet: true, update: {
+                    self.expectedTransportState = (false, .now.advanced(by: .seconds(3)))
+                }, revert: {
+                    self.expectedTransportState = nil
+                    self.playing = true
+                    self.dlna.relay?.setPaused(false)
+                })
             } else if let restartAt, let url = playableURL(for: current) {
                 cast(current, origin: url, to: renderer, at: restartAt)
             } else if dlna.relay != nil {
-                sendOutput("Play", fields: [("Speed", "1")]) {
-                    self.playing = true
-                    self.dlna.relay?.setPaused(false)
-                }
+                playing = true
+                dlna.relay?.setPaused(false)
+                expectedTransportState = (true, .now.advanced(by: .seconds(3)))
+                sendOutput("Play", fields: [("Speed", "1")], quiet: true, update: {
+                    self.expectedTransportState = (true, .now.advanced(by: .seconds(3)))
+                }, revert: {
+                    self.expectedTransportState = nil
+                    self.playing = false
+                    self.dlna.relay?.setPaused(true)
+                })
             }
             else if let url = playableURL(for: current) { cast(current, origin: url, to: renderer, at: position) }
         } else if playing {
+            playing = false
             player.pause()
             macUpcoming?.overlap?.pause()
         } else if macCurrentItem == nil || macCurrentItem?.status == .failed {
@@ -1376,6 +1391,7 @@ import UniformTypeIdentifiers
                 prepareAutoplay()
             }
         } else {
+            playing = true
             player.play()
             if fadeBeginning != nil { macUpcoming?.overlap?.play() }
         }

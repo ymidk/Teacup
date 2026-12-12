@@ -187,6 +187,8 @@ extension Library {
         monitorVolume(destination)
         clearNextCast()
         outputBusy = true
+        outputCommandQuiet = false
+        expectedTransportState = nil
         clearMacUpcoming()
         player.pause()
         playing = false
@@ -219,6 +221,7 @@ extension Library {
         guard dlna.cancelStart() else { return }
         preparingCast = false
         outputBusy = false
+        outputCommandQuiet = false
     }
 
     func monitorVolume(_ device: DLNARenderer?) {
@@ -324,6 +327,7 @@ extension Library {
         pendingPlaybackRequest = nil
         guard !Task.isCancelled else { return }
         outputBusy = false
+        outputCommandQuiet = false
         if let choice { requestPlayback(choice) }
     }
 
@@ -334,6 +338,7 @@ extension Library {
         length = sample.duration.flatMap { $0 > 0 ? $0 : nil } ?? armed.entry.track.duration ?? 0
         savePlaybackCheckpoint()
         playing = sample.state == "PLAYING"
+        expectedTransportState = nil
         dlna.interruptedPosition = nil
         recordedCurrentTrack = false
         listenTracker = ListenTracker()
@@ -348,8 +353,10 @@ extension Library {
         guard let entry = playbackQueue.current, entry.track.id == track.id,
               let resource = castResource(track, fallback: origin) else { return }
         outputBusy = true
+        outputCommandQuiet = false
         preparingCast = true
         playing = false
+        expectedTransportState = nil
         notice = nil
         dlna.start(entry, resource: resource, on: device, at: resumeAt) { [weak self] result in
             guard let self else { return }
@@ -376,6 +383,7 @@ extension Library {
     }
 
     func stopRelay() {
+        expectedTransportState = nil
         dlna.stopTransport()
     }
 
@@ -541,7 +549,18 @@ extension Library {
                         }
                     } else if sample.belongs(to: stream) {
                         stoppedSamples = 0
-                        dlna.relay?.setPaused(sample.state == "PAUSED_PLAYBACK")
+                        var settlingTransport = false
+                        if let expected = expectedTransportState {
+                            let confirmed = expected.playing ? sample.state == "PLAYING" : sample.state == "PAUSED_PLAYBACK"
+                            if confirmed || ContinuousClock.now >= expected.until {
+                                expectedTransportState = nil
+                            } else if sample.state == "PLAYING" || sample.state == "PAUSED_PLAYBACK" || sample.state == "TRANSITIONING" {
+                                settlingTransport = true
+                            }
+                        }
+                        if !settlingTransport {
+                            dlna.relay?.setPaused(sample.state == "PAUSED_PLAYBACK")
+                        }
                         if let seconds = sample.position {
                             if seconds == 0, position >= 3 {
                                 // The Denon can clear the clock before reporting that the current stream stopped.
@@ -564,15 +583,17 @@ extension Library {
                             }
                         }
                         if let duration = sample.duration, duration > 0, duration != length { length = duration }
-                        if sample.state == "PLAYING" {
-                            dlna.interruptedPosition = nil
-                            if !playing { playing = true }
-                            // Starts and endings are watched every second, where handoffs and stalls show.
-                            cruising = !loggedPositionReset && unconfirmedHandoffSince == nil
-                                && sample.position.map { $0 >= 5 && length - $0 > 15 } ?? false
-                        } else if sample.state == "PAUSED_PLAYBACK", playing {
-                            captureDropout(.receiverPaused)
-                            playing = false
+                        if !settlingTransport {
+                            if sample.state == "PLAYING" {
+                                dlna.interruptedPosition = nil
+                                if !playing { playing = true }
+                                // Starts and endings are watched every second, where handoffs and stalls show.
+                                cruising = !loggedPositionReset && unconfirmedHandoffSince == nil
+                                    && sample.position.map { $0 >= 5 && length - $0 > 15 } ?? false
+                            } else if sample.state == "PAUSED_PLAYBACK", playing {
+                                captureDropout(.receiverPaused)
+                                playing = false
+                            }
                         }
                         await updateReceiverQueue(device)
                     }
@@ -586,10 +607,12 @@ extension Library {
         }
     }
 
-    func sendOutput(_ action: String, fields: [(String, String)] = [],
-                            update: @escaping @MainActor () -> Void) {
+    func sendOutput(_ action: String, fields: [(String, String)] = [], quiet: Bool = false,
+                    update: @escaping @MainActor () -> Void = {},
+                    revert: (@MainActor () -> Void)? = nil) {
         guard let renderer, !outputBusy else { return }
         deferringPlaybackRequests = true
+        outputCommandQuiet = quiet
         outputBusy = true
         Task {
             defer { finishDeferredReceiverCommand() }
@@ -597,6 +620,7 @@ extension Library {
                 try await dlna.control(action, fields: fields, on: renderer)
                 update()
             } catch {
+                revert?()
                 notice = error.localizedDescription
             }
         }

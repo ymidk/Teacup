@@ -621,16 +621,16 @@ func require(_ condition: Bool, _ message: String) throws {
         try require(captured.loads == count.loads && captured.plays == count.plays && captured.stops == count.stops,
                     "Marking a dropout must leave the receiver’s playback commands alone.")
         library.toggle()
-        try require(library.outputBusy && library.canRequestPlayback,
-                    "Waiting for the receiver to pause must not dim or disable library buttons.")
+        try require(library.outputBusy && library.outputCommandQuiet && !library.playing && library.canRequestPlayback,
+                    "Pausing must update the play/pause state immediately without dimming controls or flashing a busy label.")
         let pauseDeadline = ContinuousClock.now.advanced(by: .seconds(3))
         while library.outputBusy, ContinuousClock.now < pauseDeadline {
             try await Task.sleep(for: .milliseconds(50))
         }
         try require(!library.playing && !library.outputBusy, "The receiver should finish pausing.")
         library.toggle()
-        try require(library.outputBusy && library.canRequestPlayback,
-                    "Waiting for the receiver to resume must not disable library buttons.")
+        try require(library.outputBusy && library.outputCommandQuiet && library.playing && library.canRequestPlayback,
+                    "Resuming must update the play/pause state immediately without dimming controls or flashing a busy label.")
         let resumeDeadline = ContinuousClock.now.advanced(by: .seconds(3))
         while library.outputBusy, ContinuousClock.now < resumeDeadline {
             try await Task.sleep(for: .milliseconds(50))

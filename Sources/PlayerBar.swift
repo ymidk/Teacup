@@ -313,19 +313,27 @@ struct AirPlayPicker: NSViewRepresentable {
 @MainActor struct PlayerTransport: View {
     @ObservedObject var library: Library
     let expanded: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: expanded ? 19 : 10) {
             control("backward.fill", "Previous Track", size: expanded ? 25 : 14, width: 44) {
                 library.previous()
             }
-            .disabled(library.current == nil || !library.canStartPlayback)
+            .disabled(library.current == nil || !library.canRequestPlayback)
             let pausable = library.playing || library.preparingCast
-            control(pausable ? "pause.fill" : "play.fill", pausable ? "Pause" : "Play",
-                    size: expanded ? 37 : 23, width: expanded ? 57 : 44) {
-                library.toggle()
+            Button(action: library.toggle) {
+                Image(systemName: pausable ? "pause.fill" : "play.fill")
+                    .font(.system(size: expanded ? 37 : 23, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                    .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: pausable)
+                    .frame(width: expanded ? 57 : 44, height: expanded ? 50 : 36)
+                    .contentShape(Rectangle())
             }
-            .disabled(library.queue.isEmpty || !library.canStartPlayback)
+            .accessibilityLabel(pausable ? "Pause" : "Play")
+            .help(pausable ? "Pause" : "Play")
+            .disabled(library.queue.isEmpty || !library.canRequestPlayback)
             control("forward.fill", "Next Track", size: expanded ? 25 : 14, width: 44) {
                 library.next()
             }
@@ -339,7 +347,7 @@ struct AirPlayPicker: NSViewRepresentable {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: size, weight: .semibold))
-                .foregroundStyle(symbol == "play.fill" || symbol == "pause.fill" ? Color.white : textColor)
+                .foregroundStyle(textColor)
                 .frame(width: width, height: expanded ? 50 : 36)
                 .contentShape(Rectangle())
         }
