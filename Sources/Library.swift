@@ -497,21 +497,9 @@ import UniformTypeIdentifiers
         for url in urls {
             let url = url.standardizedFileURL
             guard known.insert(url.absoluteString).inserted else { continue }
-            let asset = AVURLAsset(url: url)
-            guard let tracks = try? await asset.loadTracks(withMediaType: .audio), !tracks.isEmpty else { continue }
-            let metadata = (try? await asset.load(.commonMetadata)) ?? []
-            var tags: [AVMetadataKey: String] = [:]
-            for item in metadata {
-                if let key = item.commonKey, let value = try? await item.load(.stringValue) {
-                    tags[key] = value
-                }
+            if let track = await Self.loadLocalTrack(from: url) {
+                additions.append(track)
             }
-            let duration = (try? await asset.load(.duration))?.seconds
-            additions.append(Track(
-                id: url.absoluteString, title: tags[.commonKeyTitle] ?? url.deletingPathExtension().lastPathComponent,
-                artist: tags[.commonKeyArtist], album: tags[.commonKeyAlbumName],
-                duration: duration.flatMap { $0.isFinite ? $0 : nil }
-            ))
         }
         let existing = Set(files.map(\.id))
         files.append(contentsOf: additions.filter { !existing.contains($0.id) })
@@ -527,6 +515,53 @@ import UniformTypeIdentifiers
 
     private func saveFiles() {
         if let data = try? JSONEncoder().encode(files) { UserDefaults.standard.set(data, forKey: "local-library") }
+    }
+
+    // Keep AVFoundation asset loading nonisolated so non-Sendable AVAssetTrack/AVMetadataItem
+    // values on macOS 15 SDK never cross into MainActor.
+    nonisolated private static func loadLocalTrack(from url: URL) async -> Track? {
+        let asset = AVURLAsset(url: url)
+        guard let tracks = try? await asset.loadTracks(withMediaType: .audio), !tracks.isEmpty else { return nil }
+        let metadata = (try? await asset.load(.commonMetadata)) ?? []
+        var tags: [AVMetadataKey: String] = [:]
+        for item in metadata {
+            if let key = item.commonKey, let value = try? await item.load(.stringValue) {
+                tags[key] = value
+            }
+        }
+        let duration = (try? await asset.load(.duration))?.seconds
+        return Track(
+            id: url.absoluteString, title: tags[.commonKeyTitle] ?? url.deletingPathExtension().lastPathComponent,
+            artist: tags[.commonKeyArtist], album: tags[.commonKeyAlbumName],
+            duration: duration.flatMap { $0.isFinite ? $0 : nil }
+        )
+    }
+
+    nonisolated private static func makeEqualizerMix(
+        for asset: UncheckedSendableBox<AVAsset>, gains: [Double]
+    ) async -> UncheckedSendableBox<AVMutableAudioMix>? {
+        guard let tracks = try? await asset.value.loadTracks(withMediaType: .audio), !tracks.isEmpty else { return nil }
+        let inputs = tracks.compactMap { track -> AVAudioMixInputParameters? in
+            guard let tap = EqualizerTap(gains).makeTap() else { return nil }
+            let input = AVMutableAudioMixInputParameters(track: track)
+            input.audioTapProcessor = tap
+            return input
+        }
+        guard !inputs.isEmpty else { return nil }
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = inputs
+        return UncheckedSendableBox(mix)
+    }
+
+    nonisolated private static func loadAudioStreamInfo(
+        for asset: UncheckedSendableBox<AVAsset>
+    ) async -> (codec: String?, kbps: Int?)? {
+        guard let audio = try? await asset.value.loadTracks(withMediaType: .audio).first else { return nil }
+        let descriptions = try? await audio.load(.formatDescriptions)
+        let estimatedRate = try? await audio.load(.estimatedDataRate)
+        let codec = descriptions?.first.flatMap { AudioStreamDetails.codec(CMFormatDescriptionGetMediaSubType($0)) }
+        let rate = estimatedRate.flatMap { AudioStreamDetails.kbps(Double($0)) }
+        return (codec, rate)
     }
 
     var section: Page {
@@ -1173,19 +1208,11 @@ import UniformTypeIdentifiers
             item.audioMix = nil
             return
         }
+        let assetBox = UncheckedSendableBox(item.asset)
         Task { @MainActor in
-            guard let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
-                  equalizerRevision == revision, !tracks.isEmpty else { return }
-            let inputs = tracks.compactMap { track -> AVAudioMixInputParameters? in
-                guard let tap = EqualizerTap(gains).makeTap() else { return nil }
-                let input = AVMutableAudioMixInputParameters(track: track)
-                input.audioTapProcessor = tap
-                return input
-            }
-            guard !inputs.isEmpty else { return }
-            let mix = AVMutableAudioMix()
-            mix.inputParameters = inputs
-            item.audioMix = mix
+            guard let mix = await Self.makeEqualizerMix(for: assetBox, gains: gains),
+                  equalizerRevision == revision else { return }
+            item.audioMix = mix.value
         }
     }
 
@@ -1334,14 +1361,11 @@ import UniformTypeIdentifiers
                     self.player.pause()
                     self.playing = false
                     self.notice = "Couldn’t play this track. Check the file format or server connection."
-                } else if let audio = try? await observed.asset.loadTracks(withMediaType: .audio).first {
-                    let descriptions = try? await audio.load(.formatDescriptions)
-                    let estimatedRate = try? await audio.load(.estimatedDataRate)
+                } else if let info = await Self.loadAudioStreamInfo(for: UncheckedSendableBox(observed.asset)) {
                     guard self.macCurrentItem === observed, self.renderer == nil else { return }
-                    let codec = descriptions?.first.flatMap { AudioStreamDetails.codec(CMFormatDescriptionGetMediaSubType($0)) }
                     let local = self.current?.localURL
-                    let format = local == nil ? codec : self.sourceDetails?.format ?? codec
-                    var rate = estimatedRate.flatMap { AudioStreamDetails.kbps(Double($0)) }
+                    let format = local == nil ? info.codec : self.sourceDetails?.format ?? info.codec
+                    var rate = info.kbps
                     if rate == nil, let local, let duration = self.current?.duration,
                        let bytes = try? local.resourceValues(forKeys: [.fileSizeKey]).fileSize {
                         rate = AudioStreamDetails.kbps(Double(bytes) * 8 / duration)
