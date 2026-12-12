@@ -128,12 +128,16 @@ class Fixture(BaseHTTPRequestHandler):
             pass
 
     waveform_requests = 0
+    genre_requests = 0
     scrobbles = []
 
     def do_GET(self):
         parts = self.path.strip("/").split("/")
         if self.path == "/scrobbles":
             self.reply(json.dumps(type(self).scrobbles), "application/json")
+            return
+        if self.path == "/genre-request-count":
+            self.reply(json.dumps(type(self).genre_requests), "application/json")
             return
         if self.path == "/waveform-request-count":
             self.reply(json.dumps(type(self).waveform_requests), "application/json")
@@ -171,7 +175,16 @@ class Fixture(BaseHTTPRequestHandler):
                     {"id": str(number), "name": f"Artist {number:02}"} for number in range(1, 43)
                 ]}]}
             elif endpoint == "/rest/getSonicSimilarTracks.view":
-                response["sonicMatch"] = [{"entry": repeat}]
+                if "id=seed" in self.path:
+                    response["sonicMatch"] = [{"entry": repeat}]
+            elif endpoint == "/rest/getSimilarSongs.view":
+                if "id=song-sim-seed" in self.path:
+                    response["similarSongs"] = {"song": [
+                        {"id": "song-similar-match", "title": "Track Match", "artist": "Close Artist", "albumId": "match-album", "duration": 210, "year": 2021, "genre": "Dream Pop"}
+                    ]}
+            elif endpoint == "/rest/getGenres.view":
+                type(self).genre_requests += 1
+                response["genres"] = {"genre": [{"value": "Dream Pop", "songCount": 12}, {"value": "Indie Rock", "songCount": 20}]}
             elif endpoint == "/rest/getRandomSongs.view":
                 fresh = {"id": "unplayed-library-song", "title": "Unplayed Song", "albumId": "unplayed-album"}
                 response["randomSongs"] = {"song": [repeat, fresh]}

@@ -216,6 +216,39 @@ func require(_ condition: Bool, _ message: String) throws {
                                                     queued: [], limit: 10)
         try require(Set(eligible.map(\.id)) == [otherSong.id, alternative.id],
                     "A song heard more than 40 tracks ago should remain excluded without blocking its whole album.")
+
+        // Queue tail seeding should follow the end of the queue, skip short intros, and keep distinct context artists.
+        let opener = Track(id: "q-1", title: "Opener", artist: "Artist A", duration: 220, artistId: "a", genre: "Indie Rock")
+        let middle = Track(id: "q-2", title: "Middle", artist: "Artist B", duration: 210, artistId: "b", genre: "Dream Pop")
+        let skit = Track(id: "q-3", title: "Interlude", artist: "Artist C", duration: 28, artistId: "c", genre: "Dream Pop")
+        let tailSeeds = RecommendationRanking.queueSeeds(current: opener, upcoming: [middle, skit])
+        try require(tailSeeds.seed.id == "q-2" && tailSeeds.context.map(\.id).contains("q-1"),
+                    "Queue seeding must pick the last real song in the queue and keep earlier artists as context.")
+
+        // Ranking should favor matching era, normal duration, genre families, favorites, and artist variety, while avoiding 1-star tracks.
+        let vibeSeed = Track(id: "vibe-seed", title: "Vibe", artist: "Seed Band", albumId: "vibe-a",
+                             duration: 215, genre: "Indie Rock", year: 2022)
+        let recentBySeed = (1...4).map {
+            Track(id: "recent-seed-\($0)", title: "Recent \($0)", artist: "Seed Band", albumId: "recent-\($0)")
+        }
+        let familyMatch = Track(id: "family-match", title: "Hazy Skies", artist: "Fresh Band", albumId: "alb-1",
+                                duration: 220, genre: "Dream Pop", year: 2021, starred: "2026-01-01")
+        let distantEra = Track(id: "distant-era", title: "Old Anthem", artist: "Old Band", albumId: "alb-2",
+                               duration: 220, genre: "Indie", year: 1978)
+        let shortSkit = Track(id: "short-skit", title: "Skit", artist: "Skit Band", albumId: "alb-3",
+                              duration: 25, genre: "Indie Rock", year: 2022)
+        let oneStar = Track(id: "one-star", title: "Skipped One", artist: "Bad Band", albumId: "alb-4",
+                            duration: 220, genre: "Indie Rock", year: 2022, userRating: 1)
+        let sameRecentArtist = Track(id: "repeat-artist", title: "Same Band Song", artist: "Seed Band", albumId: "alb-5",
+                                     duration: 220, genre: "Dream Pop", year: 2021)
+        let scoredPool = [distantEra, shortSkit, oneStar, sameRecentArtist, familyMatch].map {
+            RelatedTrack(track: $0, source: .genre)
+        }
+        let ranked = RecommendationRanking.select(scoredPool, seed: vibeSeed, recent: recentBySeed, queued: [], limit: 5)
+        try require(ranked.first?.id == familyMatch.id
+                    && ranked.firstIndex(where: { $0.id == distantEra.id })! < ranked.firstIndex(where: { $0.id == shortSkit.id })!
+                    && ranked.last?.id == oneStar.id,
+                    "Autoplay ranking must reward genre-family/era/favorite matches and penalize skits, recent-artist repeats, and 1-star tracks.")
         print("Autoplay cooldown passed.")
     }
 
@@ -228,6 +261,15 @@ func require(_ condition: Bool, _ message: String) throws {
         let picks = try await server.relatedTracks(to: seed, recentlyPlayed: recent, excluding: [], limit: 1)
         try require(picks.map(\.id) == ["unplayed-library-song"],
                     "When sonic matches come from a recent album, autoplay should find an unplayed album in the library.")
+        let songSeed = Track(id: "song-sim-seed", title: "Song Seed", artist: "Seed Artist", albumId: "seed-album-2",
+                             duration: 210, genre: "Indie Rock", year: 2022)
+        let songPicks = try await server.relatedTracks(to: songSeed, recentlyPlayed: [songSeed], excluding: [], limit: 1)
+        try require(songPicks.first?.id == "song-similar-match",
+                    "Autoplay should use song-level getSimilarSongs matches ahead of random fallback.")
+        _ = try await server.relatedTracks(to: songSeed, recentlyPlayed: [songSeed], excluding: [], limit: 1)
+        let (genreCountData, _) = try await URLSession.shared.data(from: origin.appendingPathComponent("genre-request-count"))
+        let genreCount = try JSONDecoder().decode(Int.self, from: genreCountData)
+        try require(genreCount == 1, "Genre lists should be cached across autoplay requests.")
         print("Autoplay Navidrome fallback passed.")
     }
 

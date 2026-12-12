@@ -35,6 +35,7 @@ struct Track: Codable, Identifiable, Sendable {
     var artistId: String? = nil
     var genre: String? = nil
     var genres: [Genre]? = nil
+    var year: Int? = nil
     var bpm: Double? = nil
     var isVideo: Bool? = nil
     var starred: String? = nil
@@ -224,6 +225,7 @@ struct Reply: Decodable, Sendable {
     let song: Track?
     let searchResult3: Search?
     let sonicMatch: [SonicMatch]?
+    let similarSongs: SongList?
     let similarSongs2: SongList?
     let topSongs: SongList?
     let randomSongs: SongList?

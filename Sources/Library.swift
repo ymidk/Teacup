@@ -1062,6 +1062,7 @@ import UniformTypeIdentifiers
         savePlaybackCheckpoint()
         guard shuffleEnabled else { return }
         resetAutoplay()
+        prepareAutoplay()
         prepareNextCast()
         prepareMacUpcoming()
     }
@@ -1486,26 +1487,34 @@ import UniformTypeIdentifiers
 
     func prepareAutoplay() {
         guard autoplayEnabled, repeatMode == .off, let track = current, track.localURL == nil, let server else { return }
-        let seed = autoplaySeed ?? track
-        autoplaySeed = seed
-        let recent = autoplayHistory(startingWith: track)
         let upcoming = queue.dropFirst(firstUpcoming).map(\.track)
-        let validPreview = RecommendationRanking.withoutRepeats(autoplayTracks, seed: seed, recent: recent, queued: upcoming)
+        let earlier = queue.prefix(index ?? 0).reversed().map(\.track)
+        let (tailSeed, context) = RecommendationRanking.queueSeeds(current: track, upcoming: upcoming, earlier: earlier)
+        let recent = autoplayHistory(startingWith: track)
+        let validPreview = RecommendationRanking.withoutRepeats(autoplayTracks, seed: tailSeed, recent: recent, queued: upcoming)
         if validPreview.count != autoplayTracks.count { autoplayTracks = validPreview }
+        let seedChanged = autoplaySeed?.id != tailSeed.id && !upcoming.isEmpty
+        if seedChanged {
+            autoplayTask?.cancel()
+            autoplayTask = nil
+            autoplayLoading = false
+            autoplayTracks = []
+        }
         guard autoplayTask == nil, upcoming.count + autoplayTracks.count < 5 else { return }
+        autoplaySeed = tailSeed
         let excluded = upcoming + autoplayTracks.map(\.track)
         let limit = 10 - excluded.count
         autoplayLoading = true
         autoplayTask = Task {
             do {
-                let suggestions = try await server.relatedTracks(to: seed, recentlyPlayed: recent,
-                                                                excluding: excluded, limit: limit)
+                let suggestions = try await server.relatedTracks(to: tailSeed, context: context,
+                                                                 recentlyPlayed: recent, excluding: excluded, limit: limit)
                 guard !Task.isCancelled else { return }
                 autoplayLoading = false
                 autoplayTask = nil
                 guard let current, current.localURL == nil else { return }
                 let queued = queue.dropFirst(firstUpcoming).map(\.track) + autoplayTracks.map(\.track)
-                let fresh = RecommendationRanking.withoutRepeats(suggestions, seed: seed,
+                let fresh = RecommendationRanking.withoutRepeats(suggestions, seed: tailSeed,
                     recent: autoplayHistory(startingWith: current), queued: queued)
                 autoplayTracks.append(contentsOf: fresh.prefix(max(0, 10 - queued.count)))
                 prepareNextCast()
