@@ -1,6 +1,6 @@
-# SoundShelf
+# Teacup
 
-SoundShelf is a native macOS player for Navidrome and other OpenSubsonic servers. It plays on the Mac, through AirPlay, or on a DLNA receiver on the local network.
+Teacup is a native macOS player for Navidrome and other OpenSubsonic servers. It plays on the Mac, through AirPlay, or on a DLNA receiver on the local network.
 
 ## Build and run
 
@@ -8,18 +8,20 @@ Use macOS 14 or newer and an Xcode toolchain that supports Swift 6.
 
 ```sh
 ./build.sh dev
-open .build/dev/SoundShelf.app
+open .build/dev/Teacup.app
 ```
 
 The development build uses the SDK and an ad-hoc signature. It uses its own bundle identifier, preferences, and Keychain namespace. No Apple Developer account or signing certificate is needed for this build.
 
 Enter a server address and credentials in the connection sheet. The protocol menu defaults to HTTPS. Choose HTTP for an unencrypted connection to a private IPv4 address, localhost, or IPv6 loopback. Pasting a full HTTP or HTTPS URL selects its protocol automatically. The choice is stored as part of the saved server address when you choose to remember the server. A device can observe authentication data on plain HTTP. Use HTTPS whenever possible.
 
-The sidebar server button opens Connect when disconnected. Once connected, Add User saves another existing login on the current server. Switch between saved logins in Settings. SoundShelf does not create accounts on the server.
+The sidebar server button opens Connect when disconnected. Once connected, Add User saves another existing login on the current server. Switch between saved logins in Settings. Teacup does not create accounts on the server.
 
-SoundShelf asks for Local Network access to discover and control local receivers and reach local music servers. Known devices are verified by address before they appear in the picker. New devices still use DLNA discovery.
+Teacup asks for Local Network access to discover and control local receivers and reach local music servers. Known devices are verified by address before they appear in the picker. New devices still use DLNA discovery.
 
 The equalizer is visible in Settings and available from the slider icon in Now Playing. Presets and individual band gains apply to playback processed on the Mac, including AirPlay.
+
+Teacup integrates with macOS Now Playing, so keyboard media keys, Control Center, and headphone buttons control both local playback and DLNA casting. It also reports what is playing and records listens to your music server (at half the track or four minutes); turn this off with Report Plays to the Music Server in Settings.
 
 ## Keyboard controls
 
@@ -32,6 +34,7 @@ The equalizer is visible in Settings and available from the slider icon in Now P
 | ⌘K | Show or hide the queue |
 | ↑ / ↓, Return | Move through the focused queue and play a track |
 | ⌘F | Search |
+| ⇧⌘D | Save a playback dropout report |
 
 ## Checks
 
@@ -43,7 +46,7 @@ The checks use a local fixture and synthetic audio bytes. They exercise connecti
 
 ## Privacy and security
 
-See [PRIVACY.md](PRIVACY.md) for what SoundShelf stores and sends. Please report security issues privately to the maintainer of the repository you obtained this copy from. Include the app version and relevant behavior. Redact credentials, authenticated URLs, network addresses, and music history before sharing logs.
+See [PRIVACY.md](PRIVACY.md) for what Teacup stores and sends. Please report security issues privately to the maintainer of the repository you obtained this copy from. Include the app version and relevant behavior. Redact credentials, authenticated URLs, network addresses, and music history before sharing logs.
 
 ## Release a signed Mac app
 
