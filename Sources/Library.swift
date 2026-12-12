@@ -802,7 +802,7 @@ import UniformTypeIdentifiers
         var releases = progress?.matches.filter { $0.date.isRecent() } ?? []
         homeReleaseProgress = (artistKeys.count - remaining.count, artistKeys.count)
 
-        func saveProgress() {
+        func saveProgress() async {
             var seen = Set<UUID>()
             releases = releases.filter { seen.insert($0.id).inserted }
             let visible = (remaining.isEmpty ? releases : releases + former)
@@ -812,8 +812,11 @@ import UniformTypeIdentifiers
                 releases: visible.filter { seen.insert($0.id).inserted },
                 progress: remaining.isEmpty ? nil : .init(remaining: remaining, matches: releases))
             let defaultsBox = UncheckedSendableBox(defaults)
-            persistenceQueue.async {
-                if let data = try? JSONEncoder().encode(snapshot) { defaultsBox.value.set(data, forKey: cacheKey) }
+            await withCheckedContinuation { continuation in
+                persistenceQueue.async {
+                    if let data = try? JSONEncoder().encode(snapshot) { defaultsBox.value.set(data, forKey: cacheKey) }
+                    continuation.resume()
+                }
             }
         }
 
@@ -837,7 +840,7 @@ import UniformTypeIdentifiers
                         releases += entries
                         remaining.subtract(batch.map(key))
                         homeReleaseProgress = (artistKeys.count - remaining.count, artistKeys.count)
-                        saveProgress()
+                        await saveProgress()
                     } else {
                         failed.append(batch)
                     }
@@ -847,7 +850,7 @@ import UniformTypeIdentifiers
             return failed
         }
 
-        saveProgress()
+        await saveProgress()
         let failed = await collect(batches)
         guard homeReleaseScan == scan, !Task.isCancelled else { return }
         if !failed.isEmpty, failed.count < batches.count {

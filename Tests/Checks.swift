@@ -819,9 +819,12 @@ func require(_ condition: Bool, _ message: String) throws {
     }
 
     @MainActor static func releaseResumeCheck(_ origin: URL) async throws {
-        guard let defaults = UserDefaults(suiteName: "local.teacup.release-scan-fixture") else {
+        let suiteName = "local.teacup.release-scan-fixture"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
             throw CheckFailure("No fixture preferences available.")
         }
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let server = try Server(address: origin.absoluteString, username: "release-scan", password: "fixture-password",
                                 allowLocalHTTP: true)
         let date = Date.now.formatted(.iso8601.year().month().day().dateSeparator(.dash))
