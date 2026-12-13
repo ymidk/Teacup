@@ -94,10 +94,35 @@ struct DLNAError: LocalizedError {
 }
 
 struct DLNAPlaybackSample {
+    struct PriorPosition: Sendable {
+        let position: Double
+        let sampledAt: ContinuousClock.Instant
+        let uncertainty: Double
+        let quantized: Bool
+    }
+
     let state: String?
     let trackURI: String?
     let position: Double?
     let duration: Double?
+    var sampledAt: ContinuousClock.Instant = .now
+    var sampleUncertainty: Double = 0
+    var positionQuantized: Bool = true
+    var priorPosition: PriorPosition? = nil
+
+    func withPrior(_ previous: DLNAPlaybackSample?, for stream: URL) -> DLNAPlaybackSample {
+        guard let previous, previous.state == "PLAYING", previous.belongs(to: stream),
+              let previousPosition = previous.position, let currentPosition = position,
+              previousPosition < currentPosition else { return self }
+        var copy = self
+        copy.priorPosition = PriorPosition(
+            position: previousPosition,
+            sampledAt: previous.sampledAt,
+            uncertainty: previous.sampleUncertainty,
+            quantized: previous.positionQuantized
+        )
+        return copy
+    }
 
     func belongs(to stream: URL) -> Bool {
         trackURI == stream.absoluteString
@@ -308,7 +333,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         }
         // A reachable Denon in standby can be selected and woken by the output picker.
         guard supportsDenonWake, !Task.isCancelled else { return false }
-        return await DenonMainZone.command(.status, at: address) == "ZMOFF"
+        return await DenonMainZone.isInStandby(at: address)
     }
 
     func call(_ action: String, _ fields: [(String, String)] = [], timeout: TimeInterval = 5) async throws -> [String: String] {
@@ -383,11 +408,25 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
     private func playbackSample(timeout: TimeInterval = 5, recordReply: (@Sendable (DLNAReplyTrace) -> Void)?) async throws -> DLNAPlaybackSample {
         async let transport = request("GetTransportInfo", [], endpoint: control, service: service,
                                       timeout: timeout, recordReply: recordReply)
-        async let position = request("GetPositionInfo", [], endpoint: control, service: service,
-                                     timeout: timeout, recordReply: recordReply)
-        let (transportValues, positionValues) = try await (transport, position)
-        return DLNAPlaybackSample(state: transportValues["CurrentTransportState"], trackURI: positionValues["TrackURI"],
-                                  position: dlnaSeconds(positionValues["RelTime"]), duration: dlnaSeconds(positionValues["TrackDuration"]))
+        async let positionReply: (values: [String: String], sampledAt: ContinuousClock.Instant, halfRTT: Double) = {
+            let started = ContinuousClock.now
+            let values = try await request("GetPositionInfo", [], endpoint: control, service: service,
+                                           timeout: timeout, recordReply: recordReply)
+            let finished = ContinuousClock.now
+            let halfRTT = max(0, durationSeconds(started.duration(to: finished))) / 2
+            return (values, started.advanced(by: .seconds(halfRTT)), halfRTT)
+        }()
+        let (transportValues, positionInfo) = try await (transport, positionReply)
+        let rawRelTime = positionInfo.values["RelTime"]
+        return DLNAPlaybackSample(
+            state: transportValues["CurrentTransportState"],
+            trackURI: positionInfo.values["TrackURI"],
+            position: dlnaSeconds(rawRelTime),
+            duration: dlnaSeconds(positionInfo.values["TrackDuration"]),
+            sampledAt: positionInfo.sampledAt,
+            sampleUncertainty: positionInfo.halfRTT,
+            positionQuantized: !(rawRelTime?.contains(".") ?? false)
+        )
     }
 
     private final class ReplyCollector: @unchecked Sendable {
@@ -416,6 +455,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             try Task.checkCancellation()
             let replies = collector.snapshot()
             if let sample {
+                let previous = lastSample
                 lastSample = sample
                 if retryEarly, sample.state == "PLAYING" || sample.state == "TRANSITIONING", sample.belongs(to: stream) {
                     // Denon can deliver audio before its position starts advancing, and can spend
@@ -426,7 +466,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
                     if let relay {
                         playbackLog.notice("Stream \(relay.traceID, privacy: .public) confirmed PLAYING at \(sample.position ?? 0, privacy: .public)s.")
                     }
-                    return sample
+                    return sample.withPrior(previous, for: stream)
                 }
             }
             if !replies.isEmpty {
@@ -473,21 +513,22 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         name.localizedCaseInsensitiveContains("Denon")
     }
 
-    func wakeDenonIfInStandby() async -> ContinuousClock.Instant? {
-        guard supportsDenonWake,
-              await DenonMainZone.command(.status, at: address) == "ZMOFF",
-              !Task.isCancelled else { return nil }
-        let wake = ContinuousClock.now
-        _ = await DenonMainZone.command(.wake, at: address)
-        guard !Task.isCancelled else { return nil }
-        _ = await DenonMainZone.command(.network, at: address)
+    func wakeDenonIfInStandby(telnetPort: UInt16 = 23) async -> ContinuousClock.Instant? {
+        guard supportsDenonWake, !Task.isCancelled else { return nil }
+        guard let wake = await DenonMainZone.wakeIfInStandby(at: address, port: telnetPort) else { return nil }
         playbackLog.notice("Denon standby wake requested.")
         return wake
     }
 
     @MainActor func startAfterDenonWake(
         _ stream: URL, mime: String, title: String, artist: String?, relay: DLNARelay,
-        wokeAt: ContinuousClock.Instant, didSubmit: () -> Void
+        wokeAt: ContinuousClock.Instant, telnetPort: UInt16 = 23,
+        earliestProbeDelay: Duration = .milliseconds(1500),
+        readinessCeilingDelay: Duration = .seconds(9),
+        minimumSubmitDelay: Duration = .seconds(3),
+        settleAfterNetwork: Duration = .seconds(1),
+        retryInterval: Duration = .milliseconds(2500),
+        didSubmit: () -> Void
     ) async throws -> DLNAPlaybackSample {
         let metadata = metadata(stream, mime: mime, title: title, artist: artist)
         func command(_ name: String, _ fields: [(String, String)]) async throws -> Bool {
@@ -495,45 +536,93 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             do {
                 _ = try await call(name, fields, timeout: 2.5)
                 return true
-            } catch let error as URLError where [.timedOut, .networkConnectionLost].contains(error.code) {
-                playbackLog.notice("Denon \(name, privacy: .public) outcome unknown; checking actual transport.")
+            } catch let error as URLError where [.timedOut, .networkConnectionLost, .cannotConnectToHost,
+                                                 .cannotFindHost, .notConnectedToInternet].contains(error.code) {
+                playbackLog.notice("Denon \(name, privacy: .public) not ready yet (\(error.code.rawValue)); will check transport.")
+                return false
+            } catch is DLNAError {
+                playbackLog.notice("Denon \(name, privacy: .public) rejected during wake; will retry once ready.")
                 return false
             }
         }
 
         let fields = [("CurrentURI", stream.absoluteString), ("CurrentURIMetaData", metadata)]
-        try await Task.sleep(until: wokeAt.advanced(by: .seconds(14)), clock: .continuous)
-        let submitted = ContinuousClock.now
+        let earliestProbe = wokeAt.advanced(by: earliestProbeDelay)
+        let readinessCeiling = wokeAt.advanced(by: readinessCeilingDelay)
+        if ContinuousClock.now < earliestProbe {
+            try await Task.sleep(until: earliestProbe, clock: .continuous)
+        }
+        var readiness = DenonMainZone.NetworkReadiness.notReady
+        while ContinuousClock.now < readinessCeiling {
+            try Task.checkCancellation()
+            readiness = await DenonMainZone.ensureNetworkInput(at: address, port: telnetPort)
+            if readiness != .notReady { break }
+            try await Task.sleep(for: .milliseconds(400))
+        }
+        if readiness != .notReady {
+            let minimum = wokeAt.advanced(by: minimumSubmitDelay)
+            let settleUntil = readiness == .switched
+                ? max(ContinuousClock.now.advanced(by: settleAfterNetwork), minimum)
+                : minimum
+            if ContinuousClock.now < settleUntil {
+                try await Task.sleep(until: settleUntil, clock: .continuous)
+            }
+            let elapsed = durationSeconds(wokeAt.duration(to: .now))
+            playbackLog.notice("Denon main zone and network input ready \(elapsed, format: .fixed(precision: 1), privacy: .public)s after wake.")
+        }
+
+        func submit(_ recovery: DLNAPlaybackSample.StartRecovery = .loadAndPlay) async throws -> Bool {
+            if recovery == .loadAndPlay {
+                guard try await command("SetAVTransportURI", fields) else { return false }
+            }
+            return try await command("Play", [("Speed", "1")])
+        }
+
+        let firstSubmitted = ContinuousClock.now
         didSubmit()
         playbackLog.notice("Denon cold start submitting the selected stream.")
-        if try await command("SetAVTransportURI", fields) {
-            _ = try await command("Play", [("Speed", "1")])
-        }
-        let recoveryAt = max(submitted.advanced(by: .seconds(5)), wokeAt.advanced(by: .seconds(19)))
-        let deadline = submitted.advanced(by: .seconds(24))
-        var recovered = false
+        var lastSubmitSucceeded = try await submit(.loadAndPlay)
+        var lastSubmit = ContinuousClock.now
+        var retries = 0
+        let retryCutoff = max(firstSubmitted.advanced(by: .seconds(16)), wokeAt.advanced(by: .seconds(22)))
+        let deadline = max(firstSubmitted.advanced(by: .seconds(24)), wokeAt.advanced(by: .seconds(34)))
         var lastSample: DLNAPlaybackSample?
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
-            if let sample = try? await playbackSample(timeout: 0.8, recordReply: nil) {
-                try Task.checkCancellation()
+            let sample = try? await playbackSample(timeout: 0.8, recordReply: nil)
+            try Task.checkCancellation()
+            if let sample {
+                let previous = lastSample
                 lastSample = sample
-                if sample.confirmsStart(of: stream, at: 0, elapsed: submitted.duration(to: .now)) {
-                    playbackLog.notice("Denon cold start confirmed with advancing position.")
-                    return sample
+                if sample.belongs(to: stream), sample.state == "PLAYING" || sample.state == "TRANSITIONING" {
+                    lastSubmitSucceeded = true
                 }
-                if !recovered, ContinuousClock.now >= recoveryAt, let recovery = sample.startRecovery(for: stream) {
-                    if recovery == .loadAndPlay {
-                        guard try await command("SetAVTransportURI", fields) else {
-                            try await Task.sleep(for: .milliseconds(300))
-                            continue
-                        }
-                    }
-                    _ = try await command("Play", [("Speed", "1")])
-                    recovered = true
+                if sample.confirmsStart(of: stream, at: 0, elapsed: firstSubmitted.duration(to: .now)) {
+                    let total = durationSeconds(wokeAt.duration(to: .now))
+                    playbackLog.notice("Denon cold start confirmed with advancing position in \(total, format: .fixed(precision: 1), privacy: .public)s.")
+                    return sample.withPrior(previous, for: stream)
                 }
             }
-            try await Task.sleep(for: .milliseconds(300))
+            let now = ContinuousClock.now
+            let waitBeforeRetry = lastSubmitSucceeded && relay.audioTransferStarted
+                ? retryInterval + .seconds(2) : retryInterval
+            if retries < 6, now < retryCutoff, now >= lastSubmit.advanced(by: waitBeforeRetry) {
+                let recovery: DLNAPlaybackSample.StartRecovery?
+                if let sample {
+                    recovery = sample.startRecovery(for: stream)
+                } else if !lastSubmitSucceeded {
+                    recovery = .loadAndPlay
+                } else {
+                    recovery = nil
+                }
+                if let recovery {
+                    retries += 1
+                    playbackLog.notice("Denon cold start retry \(retries, privacy: .public) (\(recovery == .play ? "Play" : "SetAVTransportURI + Play", privacy: .public)).")
+                    lastSubmitSucceeded = try await submit(recovery)
+                    lastSubmit = .now
+                }
+            }
+            try await Task.sleep(for: .milliseconds(200))
         }
         throw DLNAStartTimeout(receiver: name, sample: lastSample, stream: stream)
     }
@@ -711,72 +800,128 @@ func dlnaClock(_ seconds: Double) -> String {
     return String(format: "%02d:%02d:%02d", time / 3600, (time / 60) % 60, time % 60)
 }
 
-private enum DenonMainZone {
-    enum Command: String, Sendable {
-        case status = "ZM?", wake = "ZMON", network = "SINET"
-
-        func matches(_ reply: String) -> Bool {
-            switch self {
-            case .status: reply == "ZMON" || reply == "ZMOFF"
-            case .wake: reply == "ZMON"
-            case .network: reply == "SINET"
-            }
-        }
+enum DenonMainZone {
+    enum NetworkReadiness: Equatable, Sendable {
+        case notReady, switched, alreadyNetwork
     }
 
-    static func command(_ command: Command, at peer: String) async -> String? {
-        await Task.detached { exchange(command, peer: peer) }.value
-    }
+    private final class Session {
+        private let fd: Int32
+        private var line: [UInt8] = []
+        private var pending: [UInt8] = []
 
-    private static func exchange(_ command: Command, peer: String) -> String? {
-        var endpoint = ipv4(peer, port: 23)
-        guard isLocalAddress(endpoint.sin_addr) else { return nil }
-        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return nil }
-        var suppressSIGPIPE: Int32 = 1
-        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &suppressSIGPIPE,
-                         socklen_t(MemoryLayout<Int32>.size)) == 0 else { return nil }
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(900))
-        let connected = withUnsafePointer(to: &endpoint) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        init?(peer: String, port: UInt16, timeout: Duration) {
+            var endpoint = ipv4(peer, port: port)
+            guard isLocalAddress(endpoint.sin_addr) else { return nil }
+            let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+            guard fd >= 0 else { return nil }
+            guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { close(fd); return nil }
+            var suppressSIGPIPE: Int32 = 1
+            guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &suppressSIGPIPE,
+                             socklen_t(MemoryLayout<Int32>.size)) == 0 else { close(fd); return nil }
+            let deadline = ContinuousClock.now.advanced(by: timeout)
+            let connected = withUnsafePointer(to: &endpoint) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
             }
+            if connected != 0 {
+                guard errno == EINPROGRESS, Self.ready(fd, events: Int16(POLLOUT), before: deadline) else {
+                    close(fd)
+                    return nil
+                }
+                var error: Int32 = 0
+                var size = socklen_t(MemoryLayout<Int32>.size)
+                guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0, error == 0 else {
+                    close(fd)
+                    return nil
+                }
+            }
+            self.fd = fd
         }
-        if connected != 0 {
-            guard errno == EINPROGRESS, ready(fd, events: Int16(POLLOUT), before: deadline) else { return nil }
-            var error: Int32 = 0
-            var size = socklen_t(MemoryLayout<Int32>.size)
-            guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0, error == 0 else { return nil }
+
+        deinit { close(fd) }
+
+        func exchange(_ raw: String, timeout: Duration, matching: (String) -> Bool) -> String? {
+            let payload = Array((raw + "\r").utf8)
+            guard payload.withUnsafeBytes({ send(fd, $0.baseAddress, $0.count, 0) }) == payload.count else { return nil }
+            if let reply = consumePending(matching: matching) { return reply }
+            let deadline = ContinuousClock.now.advanced(by: timeout)
+            var buffer = [UInt8](repeating: 0, count: 256)
+            while Self.ready(fd, events: Int16(POLLIN), before: deadline) {
+                let count = recv(fd, &buffer, buffer.count, 0)
+                guard count > 0 else { return nil }
+                pending.append(contentsOf: buffer.prefix(count))
+                if let reply = consumePending(matching: matching) { return reply }
+            }
+            return nil
         }
-        let payload = Array((command.rawValue + "\r").utf8)
-        guard payload.withUnsafeBytes({ send(fd, $0.baseAddress, $0.count, 0) }) == payload.count else { return nil }
-        var line: [UInt8] = []
-        var buffer = [UInt8](repeating: 0, count: 256)
-        while ready(fd, events: Int16(POLLIN), before: deadline) {
-            let count = recv(fd, &buffer, buffer.count, 0)
-            guard count > 0 else { return nil }
-            for byte in buffer.prefix(count) {
+
+        private func consumePending(matching: (String) -> Bool) -> String? {
+            var index = 0
+            while index < pending.count {
+                let byte = pending[index]
+                index += 1
                 if byte == 13 {
                     let reply = String(decoding: line, as: UTF8.self)
-                    if command.matches(reply) { return reply }
                     line.removeAll(keepingCapacity: true)
+                    if matching(reply) {
+                        pending.removeFirst(index)
+                        return reply
+                    }
                 } else if byte != 10 {
-                    guard line.count < 256 else { return nil }
+                    guard line.count < 256 else {
+                        pending.removeAll(keepingCapacity: true)
+                        line.removeAll(keepingCapacity: true)
+                        return nil
+                    }
                     line.append(byte)
                 }
             }
+            pending.removeAll(keepingCapacity: true)
+            return nil
         }
-        return nil
+
+        private static func ready(_ fd: Int32, events: Int16, before deadline: ContinuousClock.Instant) -> Bool {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { return false }
+            let millis = remaining.components.seconds * 1000 + remaining.components.attoseconds / 1_000_000_000_000_000
+            var descriptor = pollfd(fd: fd, events: events, revents: 0)
+            return poll(&descriptor, 1, Int32(max(1, millis))) > 0 && descriptor.revents & events != 0
+        }
     }
 
-    private static func ready(_ fd: Int32, events: Int16, before deadline: ContinuousClock.Instant) -> Bool {
-        let remaining = ContinuousClock.now.duration(to: deadline)
-        guard remaining > .zero else { return false }
-        let millis = remaining.components.seconds * 1000 + remaining.components.attoseconds / 1_000_000_000_000_000
-        var descriptor = pollfd(fd: fd, events: events, revents: 0)
-        return poll(&descriptor, 1, Int32(max(1, millis))) > 0 && descriptor.revents & events != 0
+    static func isInStandby(at peer: String, port: UInt16 = 23) async -> Bool {
+        await Task.detached {
+            guard let session = Session(peer: peer, port: port, timeout: .milliseconds(900)) else { return false }
+            return session.exchange("ZM?", timeout: .milliseconds(900), matching: { $0 == "ZMON" || $0 == "ZMOFF" }) == "ZMOFF"
+        }.value
+    }
+
+    static func wakeIfInStandby(at peer: String, port: UInt16 = 23) async -> ContinuousClock.Instant? {
+        await Task.detached {
+            guard let session = Session(peer: peer, port: port, timeout: .milliseconds(900)),
+                  session.exchange("ZM?", timeout: .milliseconds(900), matching: { $0 == "ZMON" || $0 == "ZMOFF" }) == "ZMOFF"
+            else { return nil }
+            let wake = ContinuousClock.now
+            _ = session.exchange("ZMON", timeout: .milliseconds(600), matching: { $0 == "ZMON" })
+            // Ask for the network input right away; if ignored during power-on, ensureNetworkInput retries it.
+            _ = session.exchange("SINET", timeout: .milliseconds(250), matching: { $0 == "SINET" })
+            return wake
+        }.value
+    }
+
+    static func ensureNetworkInput(at peer: String, port: UInt16 = 23) async -> NetworkReadiness {
+        await Task.detached {
+            guard let session = Session(peer: peer, port: port, timeout: .milliseconds(500)),
+                  session.exchange("ZM?", timeout: .milliseconds(500), matching: { $0 == "ZMON" || $0 == "ZMOFF" }) == "ZMON"
+            else { return .notReady }
+            guard let source = session.exchange("SI?", timeout: .milliseconds(500), matching: { $0.hasPrefix("SI") })
+            else { return .notReady }
+            if source == "SINET" { return .alreadyNetwork }
+            return session.exchange("SINET", timeout: .milliseconds(600), matching: { $0 == "SINET" }) == "SINET"
+                ? .switched : .notReady
+        }.value
     }
 }
 

@@ -59,6 +59,7 @@ func require(_ condition: Bool, _ message: String) throws {
             try await macPlaybackRetryCheck(origin)
             try await waveformCheck(origin)
             try await bufferedWaveformCheck(origin)
+            try await denonWakeCheck(origin)
             try await releaseResumeCheck(origin)
             print("All Teacup checks passed.")
         } catch {
@@ -956,8 +957,77 @@ func require(_ condition: Bool, _ message: String) throws {
         clock.sync(to: 35, at: poll.advanced(by: .seconds(1)), easing: true)
         try require(abs(clock.position(at: poll.advanced(by: .seconds(1))) - 35) < 0.001,
                     "A seek must move the waveform to the new position immediately.")
+        let stalledAt = poll.advanced(by: .seconds(2))
+        clock.sync(to: 35, at: stalledAt, easing: false, advancing: false)
+        try require(abs(clock.position(at: stalledAt.advanced(by: .seconds(1))) - 35) < 0.001,
+                    "A buffering or stalled clock must hold its position instead of running ahead.")
+
+        // Startup 0 -> 1 transition 120ms apart pins the receiver's sub-second phase tightly.
+        var startupPhase = ReceiverClockPhase()
+        let t0 = ContinuousClock.now
+        _ = startupPhase.observe(position: 0, at: t0, uncertainty: 0.02, quantized: true)
+        let started = startupPhase.observe(position: 1, at: t0.advanced(by: .milliseconds(120)),
+                                           uncertainty: 0.02, quantized: true)
+        try require(started.advancing && abs(started.position - 1.06) < 0.08,
+                    "A startup second rollover should lock the receiver phase within tens of milliseconds.")
+
+        // Mid-track integer-second polls narrow phase and detect stalls cleanly.
+        var phase = ReceiverClockPhase()
+        // True track position is 10.85s at t0 (floor -> 10), 11.93s at +1.08s (11), 13.01s at +2.16s (13).
+        _ = phase.observe(position: 10, at: t0, uncertainty: 0.02, quantized: true)
+        _ = phase.observe(position: 11, at: t0.advanced(by: .milliseconds(1080)), uncertainty: 0.02, quantized: true)
+        let locked = phase.observe(position: 13, at: t0.advanced(by: .milliseconds(2160)), uncertainty: 0.02, quantized: true)
+        try require(locked.advancing && !locked.discontinuity && abs(locked.position - 13.01) < 0.1,
+                    "Mid-track integer RelTime polls should narrow the receiver's sub-second phase.")
+        let stall1 = phase.observe(position: 13, at: t0.advanced(by: .milliseconds(3260)), uncertainty: 0.02, quantized: true)
+        let stall2 = phase.observe(position: 13, at: t0.advanced(by: .milliseconds(4360)), uncertainty: 0.02, quantized: true)
+        let resumed = phase.observe(position: 14, at: t0.advanced(by: .milliseconds(5460)), uncertainty: 0.02, quantized: true)
+        try require(!stall1.advancing && !stall2.advancing && resumed.advancing && resumed.discontinuity,
+                    "Repeated integer RelTime samples across a second must pause the indicator until playback resumes.")
 
         print("Streamed waveform follows the audio and keeps moving while samples load.")
+    }
+
+    @MainActor static func denonWakeCheck(_ origin: URL) async throws {
+        struct TelnetState: Decodable {
+            let port: UInt16
+            let power: String
+            let source: String
+            let connections: Int
+        }
+        func telnetState() async throws -> TelnetState {
+            let (data, _) = try await URLSession.shared.data(from: origin.appendingPathComponent("denon-telnet"))
+            return try JSONDecoder().decode(TelnetState.self, from: data)
+        }
+        let initial = try await telnetState()
+        guard let wokeAt = await DenonMainZone.wakeIfInStandby(at: "127.0.0.1", port: initial.port) else {
+            throw CheckFailure("Denon wake should detect ZMOFF and issue ZMON.")
+        }
+        let afterWake = try await telnetState()
+        try require(afterWake.power == "ZMON" && afterWake.connections == initial.connections + 1,
+                    "Standby wake must check power, wake, and request network input on a single telnet connection.")
+
+        let device = try await renderer(origin, route: "denon-wake")
+        let audio = URL(fileURLWithPath: CommandLine.arguments[2])
+        let resource = DLNAResource(source: audio, contentType: "audio/flac", suffix: "flac")
+        let relay = try await DLNARelay.prepare(resource: resource, peer: device.address)
+        defer { relay.stop() }
+        let stream = try await relay.start()
+        var submitted = false
+        let sample = try await device.startAfterDenonWake(
+            stream, mime: resource.mime, title: "Wake Track", artist: "Artist", relay: relay,
+            wokeAt: wokeAt, telnetPort: initial.port,
+            earliestProbeDelay: .milliseconds(50),
+            readinessCeilingDelay: .seconds(3),
+            minimumSubmitDelay: .milliseconds(150),
+            settleAfterNetwork: .milliseconds(50),
+            retryInterval: .milliseconds(350)
+        ) { submitted = true }
+        let afterPlay = try await telnetState()
+        let count = try await counts(origin, route: "denon-wake")
+        try require(submitted && sample.state == "PLAYING" && afterPlay.source == "SINET" && count.loads == 2,
+                    "Denon cold start must confirm network input, recover from an early 701 load rejection, and start promptly.")
+        print("Denon wake uses a single telnet session, confirms network input, and retries early load rejections.")
     }
 }
 

@@ -49,6 +49,7 @@ extension Library {
         }
         relay.setPaused(true)
         playing = false
+        playbackPosition.syncIndicator(to: position, advancing: false, easing: false)
         sleepPause = (entry, .now)
         playbackLog.notice("Paused the receiver for system sleep.")
     }
@@ -191,8 +192,11 @@ extension Library {
         expectedTransportState = nil
         expectedSeekPosition = nil
         clearMacUpcoming()
+        macSeekToken += 1
+        macSeeking = false
         player.pause()
         playing = false
+        playbackPosition.syncIndicator(to: position, advancing: false, easing: false)
         stopRelay()
         func applySelection() {
             outputBusy = false
@@ -345,6 +349,7 @@ extension Library {
         length = sample.duration.flatMap { $0 > 0 ? $0 : nil } ?? armed.entry.track.duration ?? 0
         savePlaybackCheckpoint()
         playing = sample.state == "PLAYING"
+        playbackPosition.syncIndicator(to: position, at: sample.sampledAt, advancing: playing, easing: false)
         expectedTransportState = nil
         expectedSeekPosition = nil
         dlna.interruptedPosition = nil
@@ -379,9 +384,30 @@ extension Library {
                     notice = "\(device.name) is playing, but couldn’t resume at \(clock(resumeAt))."
                 }
                 playing = true
+                var initialClock = ReceiverClockPhase()
+                if let prior = confirmed.sample.priorPosition {
+                    initialClock.observe(position: prior.position, at: prior.sampledAt,
+                                         uncertainty: prior.uncertainty, quantized: prior.quantized)
+                }
+                if let seconds = confirmed.sample.position {
+                    let observed = initialClock.observe(
+                        position: seconds,
+                        at: confirmed.sample.sampledAt,
+                        uncertainty: confirmed.sample.sampleUncertainty,
+                        quantized: confirmed.sample.positionQuantized
+                    )
+                    let indicatorPos = length > 0 ? min(length, observed.position) : observed.position
+                    playbackPosition.syncIndicator(to: indicatorPos, at: confirmed.sample.sampledAt,
+                                                   advancing: observed.advancing, easing: false)
+                } else {
+                    playbackPosition.syncIndicator(to: position, at: confirmed.sample.sampledAt,
+                                                   advancing: true, easing: false)
+                }
                 dlna.relay?.noteReceiverProgress()
                 recordListening()
-                beginPolling(device, stream: confirmed.stream)
+                beginPolling(device, stream: confirmed.stream, initialClock: initialClock,
+                             initialRawPosition: confirmed.sample.position,
+                             initialSampleAt: confirmed.sample.sampledAt)
                 savePlaybackCheckpoint()
                 prepareNextCast()
                 prepareAutoplay()
@@ -441,13 +467,19 @@ extension Library {
         }
     }
 
-    func beginPolling(_ device: DLNARenderer, stream: URL) {
+    func beginPolling(_ device: DLNARenderer, stream: URL,
+                      initialClock: ReceiverClockPhase = ReceiverClockPhase(),
+                      initialRawPosition: Double? = nil,
+                      initialSampleAt: ContinuousClock.Instant = .now) {
         let receiverName = device.name
         dlna.observe { [weak self] in
             var stream = stream
             var missed = 0
             var stoppedSamples = 0
-            var lastPositionSample = ContinuousClock.now
+            var lastPositionSample = initialSampleAt
+            var lastRawPosition = initialRawPosition
+            var receiverClock = initialClock
+            var wasAdvancing = true
             var recordedAdvance = false
             var lastObservedTransferFault = Date.distantPast
             var loggedPositionReset = false
@@ -470,9 +502,15 @@ extension Library {
                     }
                     if cruising, playing, cruiseTicks < 2, expectedSeekPosition == nil {
                         cruiseTicks += 1
+                        let now = ContinuousClock.now
                         let sampled = cruisedFrom ?? position
                         cruisedFrom = sampled
-                        position = min(length, sampled + Double(lastPositionSample.duration(to: .now).components.seconds))
+                        let cruised = sampled + Double(lastPositionSample.duration(to: now).components.seconds)
+                        position = length > 0 ? min(length, cruised) : cruised
+                        let elapsed = max(0, durationSeconds(lastPositionSample.duration(to: now)))
+                        let estimated = receiverClock.position(at: now) ?? (sampled + elapsed)
+                        let indicatorPos = length > 0 ? min(length, estimated) : estimated
+                        playbackPosition.syncIndicator(to: indicatorPos, at: now, advancing: true, easing: false)
                         await updateReceiverQueue(device)
                         continue
                     }
@@ -480,7 +518,7 @@ extension Library {
                     guard !Task.isCancelled else { return }
                     guard !outputBusy else { continue }
                     missed = 0
-                    let sampledPosition = cruisedFrom ?? position
+                    let sampledPosition = lastRawPosition ?? cruisedFrom ?? position
                     cruising = false
                     cruiseTicks = 0
                     cruisedFrom = nil
@@ -504,7 +542,10 @@ extension Library {
                             }
                             stream = nextStream
                             stoppedSamples = 0
-                            lastPositionSample = .now
+                            lastPositionSample = sample.sampledAt
+                            lastRawPosition = nil
+                            receiverClock.reset()
+                            wasAdvancing = false
                             recordedAdvance = false
                             loggedPositionReset = false
                             unconfirmedHandoffSince = nil
@@ -537,6 +578,9 @@ extension Library {
                         guard nearEnd || stoppedSamples >= 2 else { continue }
                         let wasPlaying = playing
                         playing = false
+                        receiverClock.reset()
+                        wasAdvancing = false
+                        playbackPosition.syncIndicator(to: position, advancing: false, easing: false)
                         if wasPlaying {
                             let lastKnown = sample.belongs(to: stream)
                                 ? sample.stoppedPosition(lastKnown: position, elapsed: lastPositionSample.duration(to: .now))
@@ -560,9 +604,11 @@ extension Library {
                     } else if sample.belongs(to: stream) {
                         stoppedSamples = 0
                         var settlingTransport = false
+                        var transportJustResumed = false
                         if let expected = expectedTransportState {
                             let confirmed = expected.playing ? sample.state == "PLAYING" : sample.state == "PAUSED_PLAYBACK"
                             if confirmed || ContinuousClock.now >= expected.until {
+                                if confirmed && expected.playing { transportJustResumed = true }
                                 expectedTransportState = nil
                             } else if sample.state == "PLAYING" || sample.state == "PAUSED_PLAYBACK" || sample.state == "TRANSITIONING" {
                                 settlingTransport = true
@@ -588,17 +634,44 @@ extension Library {
                                         recordedAdvance = true
                                     }
                                 }
+                                lastRawPosition = seconds
                                 var settlingSeek = false
+                                var seekJustSettled = false
                                 if let expectedSeek = expectedSeekPosition {
                                     if abs(seconds - expectedSeek.target) <= 3 || ContinuousClock.now >= expectedSeek.until {
                                         expectedSeekPosition = nil
+                                        seekJustSettled = true
                                     } else {
                                         settlingSeek = true
                                     }
                                 }
                                 if !settlingSeek {
                                     position = seconds
-                                    lastPositionSample = .now
+                                    lastPositionSample = sample.sampledAt
+                                    if sample.state == "PLAYING", !settlingTransport {
+                                        if seekJustSettled || transportJustResumed {
+                                            receiverClock.reset()
+                                        }
+                                        let observed = receiverClock.observe(
+                                            position: seconds,
+                                            at: sample.sampledAt,
+                                            uncertainty: sample.sampleUncertainty,
+                                            quantized: sample.positionQuantized
+                                        )
+                                        let indicatorPos = length > 0 ? min(length, observed.position) : observed.position
+                                        playbackPosition.syncIndicator(
+                                            to: indicatorPos,
+                                            at: sample.sampledAt,
+                                            advancing: observed.advancing,
+                                            easing: !seekJustSettled && !transportJustResumed && wasAdvancing && !observed.discontinuity
+                                        )
+                                        wasAdvancing = observed.advancing
+                                    } else if !settlingTransport {
+                                        receiverClock.reset()
+                                        playbackPosition.syncIndicator(to: seconds, at: sample.sampledAt,
+                                                                       advancing: false, easing: false)
+                                        wasAdvancing = false
+                                    }
                                 }
                             }
                         }
@@ -608,9 +681,13 @@ extension Library {
                                 dlna.interruptedPosition = nil
                                 if !playing { playing = true }
                                 // Starts and endings are watched every second, where handoffs and stalls show.
-                                cruising = !loggedPositionReset && unconfirmedHandoffSince == nil
+                                cruising = !loggedPositionReset && unconfirmedHandoffSince == nil && wasAdvancing
                                     && sample.position.map { $0 >= 5 && length - $0 > 15 } ?? false
                             } else if sample.state == "PAUSED_PLAYBACK", playing {
+                                receiverClock.reset()
+                                wasAdvancing = false
+                                playbackPosition.syncIndicator(to: position, at: sample.sampledAt,
+                                                               advancing: false, easing: false)
                                 captureDropout(.receiverPaused)
                                 playing = false
                             }

@@ -77,6 +77,7 @@ import OSLog
     private var startTask: Task<Void, Never>?
     private var cleanup: Task<Void, Never>?
     private var wakeTask: Task<ContinuousClock.Instant?, Never>?
+    private var wakeToken = 0
     private var wakeStarted: ContinuousClock.Instant?
     private var lastConfirmedAwake: ContinuousClock.Instant?
     private var pollTask: Task<Void, Never>?
@@ -87,10 +88,20 @@ import OSLog
 
     func scheduleWake(_ device: DLNARenderer) {
         guard device.supportsDenonWake, wakeTask == nil else { return }
-        wakeTask = Task { await device.wakeDenonIfInStandby() }
+        wakeToken += 1
+        let token = wakeToken
+        wakeTask = Task { [weak self] in
+            let started = await device.wakeDenonIfInStandby()
+            guard !Task.isCancelled, let self, self.wakeToken == token else { return started }
+            self.wakeTask = nil
+            self.wakeStarted = started
+            if started == nil { self.lastConfirmedAwake = .now }
+            return started
+        }
     }
 
     func resetWake() {
+        wakeToken += 1
         wakeTask?.cancel()
         wakeTask = nil
         wakeStarted = nil
@@ -166,9 +177,11 @@ import OSLog
                     if let task = wakeTask {
                         let started = await task.value
                         try Task.checkCancellation()
-                        wakeTask = nil
-                        wakeStarted = started
-                        if started == nil { lastConfirmedAwake = .now }
+                        if wakeTask != nil {
+                            wakeTask = nil
+                            wakeStarted = started
+                            if started == nil { lastConfirmedAwake = .now }
+                        }
                     }
                 }
                 let (audio, stream) = try await prepareAudio.value
