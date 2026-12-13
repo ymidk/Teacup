@@ -12,6 +12,20 @@ import UniformTypeIdentifiers
 
 @MainActor final class PlaybackPosition: ObservableObject {
     @Published var seconds = 0.0
+    private var indicatorClock = PlayingIndicatorClock()
+    private var indicatorAdvancing = false
+    var liveIndicator: (@MainActor () -> (position: Double, advancing: Bool)?)?
+
+    func syncIndicator(to position: Double, at instant: ContinuousClock.Instant = .now,
+                       advancing: Bool, easing: Bool) {
+        indicatorAdvancing = advancing
+        indicatorClock.sync(to: position, at: instant, easing: easing, advancing: advancing)
+    }
+
+    func indicatorSample(at now: ContinuousClock.Instant = .now) -> (position: Double, advancing: Bool) {
+        if let live = liveIndicator?() { return live }
+        return (indicatorClock.position(at: now), indicatorAdvancing)
+    }
 }
 
 @MainActor final class Library: ObservableObject {
@@ -261,6 +275,8 @@ import UniformTypeIdentifiers
     }
     private var macUpcoming: MacUpcoming?
     private var macCurrentItem: AVPlayerItem?
+    var macSeekToken = 0
+    var macSeeking = false
     @Published private var macStreamDetails: AudioStreamDetails?
     private var fadeBeginning: Double?
     private var fadeDuration = 0.0
@@ -282,13 +298,14 @@ import UniformTypeIdentifiers
     struct WaveformRequest: Hashable {
         let trackID: String
         let serverID: String?
+        let raw: Bool
     }
 
     var waveformRequest: WaveformRequest? {
         guard let current, renderer == nil ? macCurrentItem != nil : dlna.relay != nil else { return nil }
-        if current.localURL != nil { return WaveformRequest(trackID: current.id, serverID: nil) }
+        if current.localURL != nil { return WaveformRequest(trackID: current.id, serverID: nil, raw: false) }
         guard let server else { return nil }
-        return WaveformRequest(trackID: current.id, serverID: server.historyKey)
+        return WaveformRequest(trackID: current.id, serverID: server.historyKey, raw: renderer != nil)
     }
 
     var currentAudioLevels: AudioLevelTrace? {
@@ -310,6 +327,7 @@ import UniformTypeIdentifiers
         if let relay = dlna.relay {
             let buffered = await relay.waveform(publishPreview: publish)
             if let trace = buffered.trace {
+                if buffered.complete { cacheAudioLevels(trace, for: request) }
                 publishAudioLevels(trace, for: request, complete: buffered.complete)
                 if buffered.complete { return }
                 usedBufferedOpening = true
@@ -321,7 +339,9 @@ import UniformTypeIdentifiers
             trace = await AudioLevelTrace.sample(url)
         } else {
             guard let duration = track.duration, duration > 0, duration <= AudioLevelTrace.maximumDuration,
-                  let url = server?.url("stream", ["id": track.id, "format": "raw"]) else { return }
+                  let url = request.raw
+                      ? server?.url("stream", ["id": track.id, "format": "raw"])
+                      : playableURL(for: track) else { return }
             if let bitRate = track.bitRate,
                Double(bitRate) * 125 * duration > Double(AudioLevelTrace.maximumBytes) { return }
             let initial = await AudioLevelTrace.sampleStream(url, publishPreview: usedBufferedOpening ? nil : publish)
@@ -333,16 +353,20 @@ import UniformTypeIdentifiers
             }
         }
         if let trace {
-            if waveformCache[request] == nil {
-                waveformCacheOrder.append(request)
-                if waveformCacheOrder.count > 64 {
-                    let evicted = waveformCacheOrder.removeFirst()
-                    waveformCache[evicted] = nil
-                }
-            }
-            waveformCache[request] = trace
+            cacheAudioLevels(trace, for: request)
             publishAudioLevels(trace, for: request, complete: true)
         }
+    }
+
+    private func cacheAudioLevels(_ trace: AudioLevelTrace, for request: WaveformRequest) {
+        if waveformCache[request] == nil {
+            waveformCacheOrder.append(request)
+            if waveformCacheOrder.count > 64 {
+                let evicted = waveformCacheOrder.removeFirst()
+                waveformCache[evicted] = nil
+            }
+        }
+        waveformCache[request] = trace
     }
 
     private func publishAudioLevels(_ trace: AudioLevelTrace, for request: WaveformRequest, complete: Bool = false) {
@@ -401,6 +425,14 @@ import UniformTypeIdentifiers
         if let data = UserDefaults.standard.data(forKey: "local-library"),
            let tracks = try? JSONDecoder().decode([Track].self, from: data) { files = tracks }
         updateMacVolume()
+        playbackPosition.liveIndicator = { [weak self] in
+            guard let self, self.renderer == nil, let item = self.macCurrentItem,
+                  self.player.currentItem === item else { return nil }
+            if self.macSeeking { return (self.position, false) }
+            let time = self.player.currentTime().seconds
+            guard time.isFinite else { return (self.position, false) }
+            return (max(0, time), self.player.timeControlStatus == .playing)
+        }
         attachMacObservers()
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
@@ -472,6 +504,7 @@ import UniformTypeIdentifiers
             MainActor.assumeIsolated {
                 guard let self, self.renderer == nil, !self.outputBusy, self.macCurrentItem != nil else { return }
                 self.adoptGaplessItem()
+                guard !self.macSeeking else { return }
                 let time = self.player.currentTime().seconds
                 if time.isFinite { self.position = max(0, time) }
                 self.applyCrossfade(at: time)
@@ -1018,12 +1051,15 @@ import UniformTypeIdentifiers
             }
         }
         clearMacUpcoming()
+        macSeekToken += 1
+        macSeeking = false
         player.pause()
         playing = false
         player.removeAllItems()
         macCurrentItem = nil
         playbackQueue = PlaybackQueue()
         position = 0
+        playbackPosition.syncIndicator(to: 0, advancing: false, easing: false)
         length = 0
         savePlaybackCheckpoint()
     }
@@ -1170,6 +1206,7 @@ import UniformTypeIdentifiers
     private func start(_ entry: PlaybackQueue.Entry, url: URL) {
         guard playbackQueue.select(entry.id) else { return }
         position = 0
+        playbackPosition.syncIndicator(to: 0, advancing: false, easing: false)
         length = entry.track.duration ?? 0
         savePlaybackCheckpoint()
         recordedCurrentTrack = false
@@ -1302,6 +1339,8 @@ import UniformTypeIdentifiers
             return
         }
         macCurrentItem = pending.item
+        macSeekToken += 1
+        macSeeking = false
         position = pending.item.currentTime().seconds.isFinite ? pending.item.currentTime().seconds : 0
         length = current?.duration ?? 0
         savePlaybackCheckpoint()
@@ -1335,6 +1374,8 @@ import UniformTypeIdentifiers
 
     func startMac(_ url: URL, at time: Double, autoplay: Bool = true) {
         clearMacUpcoming()
+        macSeekToken += 1
+        macSeeking = false
         notice = nil
         updateMacVolume()
         let item = AVPlayerItem(url: url)
@@ -1343,7 +1384,20 @@ import UniformTypeIdentifiers
         observeMacItem(item)
         player.removeAllItems()
         player.insert(item, after: nil)
-        if time > 0 { player.seek(to: CMTime(seconds: time, preferredTimescale: 600)) }
+        if time > 0 {
+            let token = macSeekToken
+            macSeeking = true
+            let tolerance = CMTime(seconds: 0.05, preferredTimescale: 600)
+            player.seek(to: CMTime(seconds: time, preferredTimescale: 600),
+                        toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.macSeekToken == token else { return }
+                    self.macSeeking = false
+                    let current = self.player.currentTime().seconds
+                    if current.isFinite { self.position = max(0, current) }
+                }
+            }
+        }
         if autoplay { player.play() }
         else { player.pause() }
         prepareMacUpcoming()
@@ -1395,6 +1449,7 @@ import UniformTypeIdentifiers
             let restartAt = dlna.interruptedPosition ?? (dlna.relay?.needsRestartAfterPause == true ? position : nil)
             if playing {
                 playing = false
+                playbackPosition.syncIndicator(to: position, advancing: false, easing: false)
                 dlna.relay?.setPaused(true)
                 expectedTransportState = (false, .now.advanced(by: .seconds(3)))
                 sendOutput("Pause", quiet: true, update: {
@@ -1402,19 +1457,23 @@ import UniformTypeIdentifiers
                 }, revert: {
                     self.expectedTransportState = nil
                     self.playing = true
+                    self.playbackPosition.syncIndicator(to: self.position, advancing: true, easing: false)
                     self.dlna.relay?.setPaused(false)
                 })
             } else if let restartAt, let url = playableURL(for: current) {
                 cast(current, origin: url, to: renderer, at: restartAt)
             } else if dlna.relay != nil {
                 playing = true
+                playbackPosition.syncIndicator(to: position, advancing: false, easing: false)
                 dlna.relay?.setPaused(false)
                 expectedTransportState = (true, .now.advanced(by: .seconds(3)))
                 sendOutput("Play", fields: [("Speed", "1")], quiet: true, update: {
                     self.expectedTransportState = (true, .now.advanced(by: .seconds(3)))
+                    self.playbackPosition.syncIndicator(to: self.position, advancing: true, easing: false)
                 }, revert: {
                     self.expectedTransportState = nil
                     self.playing = false
+                    self.playbackPosition.syncIndicator(to: self.position, advancing: false, easing: false)
                     self.dlna.relay?.setPaused(true)
                 })
             }
@@ -1485,6 +1544,7 @@ import UniformTypeIdentifiers
         player.pause()
         stopRelay()
         position = 0
+        playbackPosition.syncIndicator(to: 0, advancing: false, easing: false)
         if renderer == nil { seek(0) }
         playing = false
         savePlaybackCheckpoint()
@@ -1586,21 +1646,38 @@ import UniformTypeIdentifiers
             let priorPosition = position
             let priorInterrupted = dlna.interruptedPosition
             position = target
+            playbackPosition.syncIndicator(to: target, advancing: false, easing: false)
             if dlna.interruptedPosition != nil { dlna.interruptedPosition = target }
             expectedSeekPosition = (target, .now.advanced(by: .seconds(3)))
             sendOutput("Seek", fields: [("Unit", "REL_TIME"), ("Target", dlnaClock(target))], quiet: true, update: {
                 self.expectedSeekPosition = (target, .now.advanced(by: .seconds(3)))
+                self.playbackPosition.syncIndicator(to: target, advancing: self.playing, easing: false)
                 self.savePlaybackCheckpoint()
             }, revert: {
                 self.expectedSeekPosition = nil
                 self.position = priorPosition
+                self.playbackPosition.syncIndicator(to: priorPosition, advancing: self.playing, easing: false)
                 self.dlna.interruptedPosition = priorInterrupted
             })
         } else {
             let midCrossfade = fadeBeginning != nil
             if midCrossfade { clearMacUpcoming() }
             position = target
-            player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+            if macCurrentItem != nil {
+                macSeekToken += 1
+                let token = macSeekToken
+                macSeeking = true
+                let tolerance = CMTime(seconds: 0.05, preferredTimescale: 600)
+                player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                            toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, self.macSeekToken == token else { return }
+                        self.macSeeking = false
+                        let current = self.player.currentTime().seconds
+                        if current.isFinite { self.position = max(0, current) }
+                    }
+                }
+            }
             savePlaybackCheckpoint(force: true)
             if midCrossfade { prepareMacUpcoming() }
         }

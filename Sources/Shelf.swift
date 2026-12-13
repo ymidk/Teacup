@@ -47,7 +47,7 @@ import UniformTypeIdentifiers
     }
 
     private var waveformAnalysisRequest: Library.WaveformRequest? {
-        windowActive && library.playing && !reduceMotion ? library.waveformRequest : nil
+        library.playing && !reduceMotion ? library.waveformRequest : nil
     }
 
     private enum QueueRow: Hashable {

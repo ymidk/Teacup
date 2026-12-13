@@ -280,41 +280,62 @@ struct AudioLevelTrace: Sendable {
         let channelCount = Int(format.channelCount)
         var filters = Array(repeating: SIMD4<Float>.zero, count: channelCount)
         var levels: [Window] = []
+        var windowEnergy = SIMD4<Float>.zero
+        var windowTotalEnergy: Float = 0
+        var windowSamples = 0
+        var framesInWindow = 0
+
+        func finishWindow() {
+            let divisor = Float(max(1, windowSamples))
+            let average = windowEnergy / divisor
+            let bands = SIMD4(visibleLevel(average[0]), visibleLevel(average[1]),
+                              visibleLevel(average[2]), visibleLevel(average[3]))
+            let decibels = 10 * log10(max(1e-8, windowTotalEnergy / divisor))
+            let overall = min(1, max(0, (decibels + 36) / 31))
+            levels.append(Window(bands: bands, overall: overall * overall))
+            windowEnergy = .zero
+            windowTotalEnergy = 0
+            windowSamples = 0
+            framesInWindow = 0
+        }
+
         do {
             while file.framePosition < file.length, sampleLimit.map({ levels.count < $0 }) ?? true {
                 if cancelled() { return nil }
                 try file.read(into: buffer, frameCount: capacity)
                 let count = Int(buffer.frameLength)
                 guard count > 0, let channels = buffer.floatChannelData else { break }
-                for first in stride(from: 0, to: count, by: framesPerSample) {
-                    let end = min(count, first + framesPerSample)
-                    var energy = SIMD4<Float>.zero
-                    var totalEnergy: Float = 0
-                    var samples = 0
-                    for channel in 0..<channelCount {
-                        var filter = filters[channel]
-                        for frame in stride(from: first, to: end, by: step) {
-                            let amplitude = channels[channel][frame]
-                            filter += (SIMD4(repeating: amplitude) - filter) * smoothing
-                            let bands = SIMD4(filter[0], filter[1] - filter[0],
-                                              filter[2] - filter[1], amplitude - filter[2])
-                            energy += bands * bands
-                            totalEnergy += amplitude * amplitude
-                            samples += 1
+                var offset = 0
+                while offset < count, sampleLimit.map({ levels.count < $0 }) ?? true {
+                    let take = min(count - offset, framesPerSample - framesInWindow)
+                    let startPhase = (step - (framesInWindow % step)) % step
+                    let first = offset + startPhase
+                    let end = offset + take
+                    if first < end {
+                        for channel in 0..<channelCount {
+                            var filter = filters[channel]
+                            for frame in stride(from: first, to: end, by: step) {
+                                let amplitude = channels[channel][frame]
+                                filter += (SIMD4(repeating: amplitude) - filter) * smoothing
+                                let bands = SIMD4(filter[0], filter[1] - filter[0],
+                                                  filter[2] - filter[1], amplitude - filter[2])
+                                windowEnergy += bands * bands
+                                windowTotalEnergy += amplitude * amplitude
+                                windowSamples += 1
+                            }
+                            filters[channel] = filter
                         }
-                        filters[channel] = filter
                     }
-                    let divisor = Float(max(1, samples))
-                    let average = energy / divisor
-                    let bands = SIMD4(visibleLevel(average[0]), visibleLevel(average[1]),
-                                      visibleLevel(average[2]), visibleLevel(average[3]))
-                    let decibels = 10 * log10(max(1e-8, totalEnergy / divisor))
-                    let overall = min(1, max(0, (decibels + 36) / 31))
-                    levels.append(Window(bands: bands, overall: overall * overall))
+                    framesInWindow += take
+                    offset += take
+                    if framesInWindow == framesPerSample { finishWindow() }
                 }
             }
         } catch {
             guard preview else { return nil }
+        }
+        if framesInWindow > 0, sampleLimit.map({ levels.count < $0 }) ?? true {
+            finishWindow()
         }
         return levels.isEmpty ? nil : Self(levels: levels, windowsPerSecond: rate / Double(framesPerSample))
     }
@@ -337,21 +358,118 @@ struct AudioLevelTrace: Sendable {
     }
 }
 
+func durationSeconds(_ duration: Duration) -> Double {
+    let components = duration.components
+    return Double(components.seconds) + Double(components.attoseconds) / 1e18
+}
+
+/// Estimates a receiver's sub-second playback position from integer-second RelTime samples.
+struct ReceiverClockPhase: Sendable {
+    private var origin: ContinuousClock.Instant?
+    private var low = 0.0
+    private var high = 0.0
+    private var lastSampleAt: ContinuousClock.Instant?
+    private var lastReported: Double?
+
+    mutating func reset() {
+        origin = nil
+        low = 0
+        high = 0
+        lastSampleAt = nil
+        lastReported = nil
+    }
+
+    func position(at now: ContinuousClock.Instant) -> Double? {
+        guard let origin else { return nil }
+        let elapsed = max(0, durationSeconds(origin.duration(to: now)))
+        return max(0, elapsed + (low + high) / 2)
+    }
+
+    @discardableResult
+    mutating func observe(position reported: Double, at instant: ContinuousClock.Instant,
+                          uncertainty: Double = 0, quantized: Bool = true)
+        -> (position: Double, advancing: Bool, discontinuity: Bool) {
+        let halfRTT = min(0.5, max(0, uncertainty))
+        if !quantized {
+            let base = origin ?? instant
+            origin = base
+            let elapsed = durationSeconds(base.duration(to: instant))
+            let dt = lastSampleAt.map { max(0, durationSeconds($0.duration(to: instant))) } ?? 0
+            let stalled = lastReported == reported && dt >= 0.9
+            let previousEstimate = lastSampleAt != nil ? elapsed + (low + high) / 2 : reported
+            let discontinuity = lastSampleAt != nil && abs(previousEstimate - reported) > 0.5
+            low = reported - elapsed - halfRTT
+            high = reported - elapsed + halfRTT
+            lastSampleAt = instant
+            lastReported = reported
+            return (max(0, reported), !stalled, discontinuity)
+        }
+
+        if let base = origin, let previousAt = lastSampleAt {
+            let elapsed = durationSeconds(base.duration(to: instant))
+            // Integer-second RelTime reports floor(truePosition), so truePosition lies in [reported, reported + 1).
+            let sampleLow = reported - elapsed - halfRTT
+            let sampleHigh = reported + 1.0 - elapsed + halfRTT
+            let dt = max(0, durationSeconds(previousAt.duration(to: instant)))
+            let drift = dt * 0.002
+            let narrowedLow = max(low - drift, sampleLow)
+            let narrowedHigh = min(high + drift, sampleHigh)
+            if narrowedLow <= narrowedHigh {
+                low = narrowedLow
+                high = narrowedHigh
+                lastSampleAt = instant
+                lastReported = reported
+                return (max(0, elapsed + (low + high) / 2), true, false)
+            }
+            if lastReported == reported && dt >= 0.9 {
+                origin = nil
+                low = 0
+                high = 0
+                lastSampleAt = instant
+                lastReported = reported
+                return (max(0, reported), false, true)
+            }
+            origin = instant
+            low = reported - halfRTT
+            high = reported + 1.0 + halfRTT
+            lastSampleAt = instant
+            lastReported = reported
+            return (max(0, reported + 0.5), true, true)
+        }
+
+        if let previousAt = lastSampleAt, lastReported == reported,
+           durationSeconds(previousAt.duration(to: instant)) >= 0.9 {
+            lastSampleAt = instant
+            return (max(0, reported), false, true)
+        }
+
+        let hadPrevious = lastSampleAt != nil
+        origin = instant
+        low = reported - halfRTT
+        high = reported + 1.0 + halfRTT
+        lastSampleAt = instant
+        lastReported = reported
+        return (max(0, reported + 0.5), true, hadPrevious)
+    }
+}
+
 struct PlayingIndicatorClock {
     private var sampledAt = ContinuousClock.now
     private var sample = 0.0
     private var correction = 0.0
+    private var advancing = true
 
-    mutating func sync(to position: Double, at now: ContinuousClock.Instant, easing: Bool) {
+    mutating func sync(to position: Double, at now: ContinuousClock.Instant, easing: Bool, advancing: Bool = true) {
         let difference = self.position(at: now) - position
-        correction = easing && abs(difference) <= 0.5 ? difference : 0
+        correction = advancing && easing && abs(difference) <= 0.5 ? difference : 0
         sample = position
         sampledAt = now
+        self.advancing = advancing
     }
 
     func position(at now: ContinuousClock.Instant) -> Double {
-        let elapsed = sampledAt.duration(to: now).components
-        let seconds = max(0, Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18)
+        guard advancing else { return max(0, sample) }
+        let seconds = max(0, durationSeconds(sampledAt.duration(to: now)))
         return max(0, sample + min(seconds, 1.5) + correction * max(0, 1 - seconds / 0.65))
     }
 }
@@ -392,32 +510,29 @@ struct PlayingIndicator: View {
     let trace: AudioLevelTrace?
     var tint = selection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var playhead = PlayingIndicatorClock()
 
     private var animating: Bool { playing && visible && !reduceMotion }
 
     var body: some View {
         Group {
             if animating {
-                PlaybackPositionReader(clock: clock) { position in
-                    TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
-                        let bars = PlayingIndicatorLevels.bars(trace: trace, position: playhead.position(at: .now),
+                TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+                    let sample = clock.indicatorSample(at: .now)
+                    let bars = sample.advancing
+                        ? PlayingIndicatorLevels.bars(trace: trace, position: sample.position,
                             animationTime: timeline.date.timeIntervalSinceReferenceDate)
-                        Canvas { context, size in
-                            let width = 1.8
-                            let gap = 1.6
-                            let totalWidth = Double(bars.count) * width + Double(bars.count - 1) * gap
-                            var x = (size.width - totalWidth) / 2
-                            for bar in bars {
-                                let height = 2 + 16 * Double(bar)
-                                let rect = CGRect(x: x, y: (size.height - height) / 2, width: width, height: height)
-                                context.fill(Path(roundedRect: rect, cornerRadius: width / 2), with: .foreground)
-                                x += width + gap
-                            }
+                        : Array(repeating: Float(0), count: 5)
+                    Canvas { context, size in
+                        let width = 1.8
+                        let gap = 1.6
+                        let totalWidth = Double(bars.count) * width + Double(bars.count - 1) * gap
+                        var x = (size.width - totalWidth) / 2
+                        for bar in bars {
+                            let height = 2 + 16 * Double(bar)
+                            let rect = CGRect(x: x, y: (size.height - height) / 2, width: width, height: height)
+                            context.fill(Path(roundedRect: rect, cornerRadius: width / 2), with: .foreground)
+                            x += width + gap
                         }
-                    }
-                    .onChange(of: position, initial: true) { old, new in
-                        playhead.sync(to: new, at: .now, easing: old != new)
                     }
                 }
             } else {

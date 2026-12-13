@@ -1,6 +1,7 @@
 """Local fixture for Teacup's Swift integration checks."""
 import json
 import random
+import socket
 import struct
 import subprocess
 import sys
@@ -35,6 +36,8 @@ class Renderer:
                 self.loads += 1
                 if mode == "missing-uri" and self.loads == 1:
                     return 3.1, {}
+                if mode == "denon-wake" and self.loads == 1:
+                    return 0, {"errorCode": "701"}
                 self.uri = fields["CurrentURI"]
                 self.started = None
                 self.provisional_play = False
@@ -110,8 +113,71 @@ class Renderer:
             return {"loads": self.loads, "plays": self.plays, "stops": self.stops, "playedOld": self.played_old, "nextLoads": self.next_loads, "pauses": self.pauses, "polls": self.polls}
 
 
+class DenonTelnetStub:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.power = "ZMOFF"
+        self.source = "SITV"
+        self.connections = 0
+        self.ignored_initial_sinet = False
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with self.lock:
+                self.connections += 1
+            threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
+
+    def handle(self, conn):
+        with conn:
+            buf = b""
+            while True:
+                data = conn.recv(256)
+                if not data:
+                    return
+                buf += data
+                while b"\r" in buf:
+                    raw, buf = buf.split(b"\r", 1)
+                    cmd = raw.decode("utf-8", errors="ignore").strip()
+                    reply = self.process(cmd)
+                    if reply:
+                        conn.sendall((reply + "\r").encode())
+
+    def process(self, cmd):
+        with self.lock:
+            if cmd == "ZM?":
+                return self.power
+            if cmd == "ZMON":
+                self.power = "ZMON"
+                return "ZMON"
+            if cmd == "SI?":
+                return self.source
+            if cmd == "SINET":
+                if not self.ignored_initial_sinet:
+                    # Simulate a Denon ignoring SINET immediately after ZMON while powering on.
+                    self.ignored_initial_sinet = True
+                    return None
+                self.source = "SINET"
+                return "SINET"
+            return None
+
+    def state(self):
+        with self.lock:
+            return {"port": self.port, "power": self.power, "source": self.source, "connections": self.connections}
+
+
 class Fixture(BaseHTTPRequestHandler):
-    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", *CANCELLATION_CASES)}
+    denon_telnet = DenonTelnetStub()
+    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "denon-wake", *CANCELLATION_CASES)}
 
     def log_message(self, *_):
         pass
@@ -133,6 +199,9 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parts = self.path.strip("/").split("/")
+        if self.path == "/denon-telnet":
+            self.reply(json.dumps(type(self).denon_telnet.state()), "application/json")
+            return
         if self.path == "/scrobbles":
             self.reply(json.dumps(type(self).scrobbles), "application/json")
             return
