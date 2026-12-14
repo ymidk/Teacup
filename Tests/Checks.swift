@@ -255,6 +255,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("dlnaLocalSilenceCheck") { try await dlnaLocalSilenceCheck(origin) },
             CheckCase(parallel: "equalizerTapSafetyCheck") { try equalizerTapSafetyCheck() },
             CheckCase(parallel: "collaborationCreditsCheck") { try collaborationCreditsCheck() },
+            CheckCase(parallel: "collaborationLyricsCheck") { try await collaborationLyricsCheck() },
             CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
             CheckCase(parallel: "bufferedWaveformCheck", lane: "waveform") { try await bufferedWaveformCheck(origin) },
             CheckCase("denonWakeCheck") { try await denonWakeCheck(origin) },
@@ -1574,6 +1575,77 @@ func release(_ origin: URL, route: String) async throws {
         let unlinked = Track(id: "u1", title: "Collab", artist: "GENER8ION, Yung Lean & 070 Shake", artistId: nil)
         try require(unlinked.creditedArtists.map(\.name) == ["GENER8ION", "Yung Lean", "070 Shake"],
                     "Unlinked multi-artist list must split on commas and ampersands (got \(unlinked.creditedArtists)).")
+    }
+
+    static func collaborationLyricsCheck() async throws {
+        let storm = Track(
+            id: "storm-2", title: "STORM II", artist: "GENER8ION; Yung Lean", album: "STORM",
+            duration: 185, artistId: "ar-gen",
+            artists: [
+                Artist(id: "ar-gen", name: "GENER8ION", coverArt: nil, albumCount: nil, musicBrainzId: nil),
+                Artist(id: "ar-lean", name: "Yung Lean", coverArt: nil, albumCount: nil, musicBrainzId: nil)
+            ]
+        )
+
+        // 1. Query candidate order: primary credited artist first, then collaborator, comma-joined, then raw string.
+        let candidates = LyricsCatalog.artistQueryCandidates(for: storm)
+        try require(candidates == ["GENER8ION", "Yung Lean", "GENER8ION, Yung Lean", "GENER8ION; Yung Lean"],
+                    "Collaboration lyrics candidates must try primary artist first (got \(candidates)).")
+
+        // 2. Solo artist produces only one candidate (no extra requests).
+        let solo = Track(id: "sg", title: "The Sound of Silence", artist: "Simon & Garfunkel", artistId: "ar-sg")
+        try require(LyricsCatalog.artistQueryCandidates(for: solo) == ["Simon & Garfunkel"],
+                    "Solo/duo artist with single ID must keep a single lyrics candidate.")
+
+        // 3. Matching accepts primary, collaborator, comma/ampersand forms, and rejects unrelated covers.
+        try require(LyricsCatalog.artistMatches(entryArtist: "GENER8ION", for: storm), "Must match primary artist.")
+        try require(LyricsCatalog.artistMatches(entryArtist: "Yung Lean", for: storm), "Must match collaborator.")
+        try require(LyricsCatalog.artistMatches(entryArtist: "GENER8ION, Yung Lean", for: storm), "Must match comma form.")
+        try require(LyricsCatalog.artistMatches(entryArtist: "GENER8ION & Yung Lean", for: storm), "Must match ampersand form.")
+        try require(!LyricsCatalog.artistMatches(entryArtist: "Random Cover Band", for: storm), "Must reject unrelated artist.")
+
+        // 4. Full lookup finds lyrics when LRCLIB only indexes under the second credited artist ("Yung Lean").
+        var exactQueries: [String] = []
+        let foundByCollaborator = try await LyricsCatalog.lookup(
+            storm,
+            fetchExact: { query in
+                let artist = query.first { $0.name == "artist_name" }?.value ?? ""
+                exactQueries.append(artist)
+                guard artist == "Yung Lean" else { return nil }
+                return LyricsCatalog.Entry(
+                    trackName: "STORM II", artistName: "Yung Lean", albumName: "STORM",
+                    duration: 185, instrumental: false, plainLyrics: "Thunder in the night", syncedLyrics: nil
+                )
+            },
+            fetchSearch: { _ in [] }
+        )
+        guard case .lyrics(let lyrics) = foundByCollaborator, lyrics.lines.first?.value == "Thunder in the night" else {
+            throw CheckFailure("Lyrics lookup must retry credited artists and return match.")
+        }
+        try require(exactQueries == ["GENER8ION", "Yung Lean"],
+                    "Lookup must query primary artist first and stop once collaborator matches (got \(exactQueries)).")
+
+        // 5. Search fallback deduplicates normalized forms and matches ampersand-formatted LRCLIB search hits.
+        var searchQueries: [String] = []
+        let foundBySearch = try await LyricsCatalog.lookup(
+            storm,
+            fetchExact: { _ in nil },
+            fetchSearch: { query in
+                let artist = query.first { $0.name == "artist_name" }?.value ?? ""
+                searchQueries.append(artist)
+                guard artist == "GENER8ION" else { return [] }
+                return [
+                    LyricsCatalog.Entry(
+                        trackName: "STORM II", artistName: "GENER8ION & Yung Lean", albumName: "STORM",
+                        duration: 185, instrumental: false, plainLyrics: nil, syncedLyrics: "[00:01.00]Storm rises"
+                    )
+                ]
+            }
+        )
+        guard case .lyrics(let synced) = foundBySearch, synced.synced, synced.lines.first?.value == "Storm rises" else {
+            throw CheckFailure("Lyrics search fallback must match differently separated collaboration credits.")
+        }
+        try require(searchQueries == ["GENER8ION"], "Search must stop on first matching candidate.")
     }
 
     static func bufferedWaveformCheck(_ origin: URL) async throws {
