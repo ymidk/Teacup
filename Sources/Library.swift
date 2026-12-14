@@ -235,7 +235,7 @@ import UniformTypeIdentifiers
     var outputVerifiedAt: [String: ContinuousClock.Instant] = [:]
 
     var outputs: [DLNARenderer] {
-        let now = ContinuousClock.now
+        let now = appClock.now
         return verifiedOutputs.filter { device in
             outputVerifiedAt[device.rememberedID].map { $0.duration(to: now) < .seconds(8) } ?? false
         }
@@ -259,7 +259,8 @@ import UniformTypeIdentifiers
         case autoplay(PlaybackQueue.Entry)
     }
     @Published var preparingCast = false { didSet { updateCastWakeLock() } }
-    let dlna = DLNAPlaybackSession()
+    let appClock: any AppClock
+    let dlna: DLNAPlaybackSession
     @Published var receiverVolume: Double?
     var receiverVolumeRange: DLNAVolumeRange?
     var confirmedReceiverVolume: Int?
@@ -347,7 +348,7 @@ import UniformTypeIdentifiers
             let initial = await AudioLevelTrace.sampleStream(url, publishPreview: usedBufferedOpening ? nil : publish)
             if let initial { trace = initial }
             else {
-                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                do { try await appClock.sleep(for: .seconds(3)) } catch { return }
                 guard waveformRequest == request else { return }
                 trace = await AudioLevelTrace.sampleStream(url)
             }
@@ -417,7 +418,9 @@ import UniformTypeIdentifiers
         canRequestPlayback && nextPlaybackEntry(automatic: false, skipping: pendingSkipCount) != nil
     }
 
-    init(checkpointDefaults: UserDefaults? = nil) {
+    init(checkpointDefaults: UserDefaults? = nil, clock: any AppClock = ContinuousClock()) {
+        self.appClock = clock
+        self.dlna = DLNAPlaybackSession(clock: clock)
         self.checkpointDefaults = checkpointDefaults
         pendingCheckpoint = checkpointDefaults?.data(forKey: PlaybackCheckpoint.key)
             .flatMap { try? JSONDecoder().decode(PlaybackCheckpoint.self, from: $0) }
@@ -474,7 +477,7 @@ import UniformTypeIdentifiers
     func savePlaybackCheckpoint(force: Bool = true) {
         guard let checkpointDefaults, !restoringCheckpoint,
               pendingCheckpoint == nil || !queue.isEmpty else { return }
-        let now = ContinuousClock.now
+        let now = appClock.now
         if !force, let lastCheckpointWrite, lastCheckpointWrite.duration(to: now) < .seconds(5) { return }
         let containsServerTracks = queue.contains { $0.track.localURL == nil }
         guard !containsServerTracks || server != nil else { return }
@@ -696,7 +699,7 @@ import UniformTypeIdentifiers
         notice = nil
         defer { restoring = false }
         do {
-            let ping = try await profile.pingForReconnect()
+            let ping = try await profile.pingForReconnect(clock: appClock)
             try Task.checkCancellation()
             apply(profile, name: ping.type)
         } catch is CancellationError {
@@ -735,7 +738,7 @@ import UniformTypeIdentifiers
         restoring = true
         defer { restoring = false }
         do {
-            let ping = try await selected.pingForReconnect()
+            let ping = try await selected.pingForReconnect(clock: appClock)
             try Task.checkCancellation()
             guard !outputBusy else { throw MusicError(message: "Wait for the current playback change to finish.") }
             try await Task.detached { try SavedServer.save(selected) }.value
@@ -1451,9 +1454,9 @@ import UniformTypeIdentifiers
                 playing = false
                 playbackPosition.syncIndicator(to: position, advancing: false, easing: false)
                 dlna.relay?.setPaused(true)
-                expectedTransportState = (false, .now.advanced(by: .seconds(3)))
+                expectedTransportState = (false, appClock.now.advanced(by: .seconds(3)))
                 sendOutput("Pause", quiet: true, update: {
-                    self.expectedTransportState = (false, .now.advanced(by: .seconds(3)))
+                    self.expectedTransportState = (false, self.appClock.now.advanced(by: .seconds(3)))
                 }, revert: {
                     self.expectedTransportState = nil
                     self.playing = true
@@ -1466,9 +1469,9 @@ import UniformTypeIdentifiers
                 playing = true
                 playbackPosition.syncIndicator(to: position, advancing: false, easing: false)
                 dlna.relay?.setPaused(false)
-                expectedTransportState = (true, .now.advanced(by: .seconds(3)))
+                expectedTransportState = (true, appClock.now.advanced(by: .seconds(3)))
                 sendOutput("Play", fields: [("Speed", "1")], quiet: true, update: {
-                    self.expectedTransportState = (true, .now.advanced(by: .seconds(3)))
+                    self.expectedTransportState = (true, self.appClock.now.advanced(by: .seconds(3)))
                     self.playbackPosition.syncIndicator(to: self.position, advancing: true, easing: false)
                 }, revert: {
                     self.expectedTransportState = nil
@@ -1648,9 +1651,9 @@ import UniformTypeIdentifiers
             position = target
             playbackPosition.syncIndicator(to: target, advancing: false, easing: false)
             if dlna.interruptedPosition != nil { dlna.interruptedPosition = target }
-            expectedSeekPosition = (target, .now.advanced(by: .seconds(3)))
+            expectedSeekPosition = (target, appClock.now.advanced(by: .seconds(3)))
             sendOutput("Seek", fields: [("Unit", "REL_TIME"), ("Target", dlnaClock(target))], quiet: true, update: {
-                self.expectedSeekPosition = (target, .now.advanced(by: .seconds(3)))
+                self.expectedSeekPosition = (target, self.appClock.now.advanced(by: .seconds(3)))
                 self.playbackPosition.syncIndicator(to: target, advancing: self.playing, easing: false)
                 self.savePlaybackCheckpoint()
             }, revert: {

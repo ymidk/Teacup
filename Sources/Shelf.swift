@@ -240,7 +240,7 @@ import UniformTypeIdentifiers
             while !Task.isCancelled {
                 let current = MacOutput.current()
                 if macOutput != current { macOutput = current }
-                do { try await Task.sleep(for: .seconds(1)) }
+                do { try await library.appClock.sleep(for: .seconds(1)) }
                 catch { return }
             }
         }
@@ -248,6 +248,7 @@ import UniformTypeIdentifiers
             airPlayActive = $0
         }
         .task(id: library.revision) { await library.loadHomeReleases() }
+        .environment(\.appClock, library.appClock)
         .buttonStyle(SubtleButton())
     }
 
@@ -1187,6 +1188,7 @@ enum AlphabeticalIndex {
     @State private var query = ""
     @State private var index: [AlphabeticalIndex.Entry<Item>] = []
     @State private var sections: [Section] = []
+    @Environment(\.appClock) private var clock
     @State private var ordered: [Item] = []
     @State private var letters = Set<String>()
     @State private var filterRevision = 0
@@ -1241,7 +1243,7 @@ enum AlphabeticalIndex {
         }
         .task(id: query) {
             if !query.isEmpty {
-                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                do { try await clock.sleep(for: .milliseconds(120)) } catch { return }
             }
             guard !Task.isCancelled else { return }
             filter()

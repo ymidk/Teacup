@@ -50,7 +50,7 @@ extension Library {
         relay.setPaused(true)
         playing = false
         playbackPosition.syncIndicator(to: position, advancing: false, easing: false)
-        sleepPause = (entry, .now)
+        sleepPause = (entry, appClock.now)
         playbackLog.notice("Paused the receiver for system sleep.")
     }
 
@@ -60,9 +60,9 @@ extension Library {
         updateCastWakeLock()
         guard let pause = sleepPause else { return }
         sleepPause = nil
-        let slept = pause.began.duration(to: .now).components.seconds
+        let slept = pause.began.duration(to: appClock.now).components.seconds
         guard let device = renderer, !playing, playbackQueue.currentID == pause.entry else { return }
-        guard pause.began.duration(to: .now) < sleepResumeLimit else {
+        guard pause.began.duration(to: appClock.now) < sleepResumeLimit else {
             playbackLog.notice("Left the receiver paused after \(slept, privacy: .public)s of system sleep.")
             return
         }
@@ -70,10 +70,12 @@ extension Library {
             // The network returns a moment after the Mac does.
             for _ in 0..<10 {
                 if (try? await device.call("GetTransportInfo", timeout: 2)) != nil { break }
-                try? await Task.sleep(for: .seconds(2))
+                guard let self else { return }
+                try? await self.appClock.sleep(for: .seconds(2))
             }
             for _ in 0..<10 where self?.canStartPlayback == false {
-                try? await Task.sleep(for: .milliseconds(300))
+                guard let self else { return }
+                try? await self.appClock.sleep(for: .milliseconds(300))
             }
             guard let self, !Task.isCancelled, renderer == device, !playing, !preparingCast,
                   playbackQueue.currentID == pause.entry, canStartPlayback else { return }
@@ -89,7 +91,7 @@ extension Library {
     func scanOutputs(reuseRecent: Bool = false, discoverNew: Bool = false) async {
         guard !scanningOutputs, !preparingCast else { return }
         if reuseRecent, !outputs.isEmpty, let lastOutputScan,
-           lastOutputScan.duration(to: .now) < .seconds(6) { return }
+           lastOutputScan.duration(to: appClock.now) < .seconds(6) { return }
 
         scanningOutputs = true
         outputError = nil
@@ -106,7 +108,7 @@ extension Library {
             known[preferredOutput] = address.absoluteString
         }
         if let renderer { known[renderer.rememberedID] = renderer.descriptionURL.absoluteString }
-        let started = ContinuousClock.now
+        let started = appClock.now
         await withTaskGroup(of: DLNARenderer?.self) { group in
             for (id, address) in known {
                 guard let url = URL(string: address) else { continue }
@@ -119,20 +121,20 @@ extension Library {
             for await device in group {
                 if let device {
                     addDiscoveredOutput(device)
-                    let elapsed = String(describing: started.duration(to: .now))
+                    let elapsed = String(describing: started.duration(to: appClock.now))
                     playbackLog.notice("Verified saved DLNA output by address in \(elapsed, privacy: .public).")
                 }
             }
         }
 
         guard !Task.isCancelled, !preparingCast else { return }
-        lastOutputScan = .now
+        lastOutputScan = appClock.now
         if reuseRecent && !discoverNew && !outputs.isEmpty { return }
         do {
             _ = try await DLNARenderer.discover { [weak self] device in
                 await self?.verifyDiscoveredOutput(device)
             }
-            if !Task.isCancelled { lastOutputScan = .now }
+            if !Task.isCancelled { lastOutputScan = appClock.now }
         } catch {
             if !Task.isCancelled { outputError = error.localizedDescription }
         }
@@ -146,7 +148,7 @@ extension Library {
 
     func addDiscoveredOutput(_ device: DLNARenderer) {
         guard !Task.isCancelled else { return }
-        outputVerifiedAt[device.rememberedID] = .now
+        outputVerifiedAt[device.rememberedID] = appClock.now
         var currentOutputs = verifiedOutputs.filter { $0.rememberedID != device.rememberedID }
         currentOutputs.append(device)
         verifiedOutputs = currentOutputs.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -249,14 +251,14 @@ extension Library {
                 receiverVolume = range.fraction(for: first)
             }
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(playing ? 3 : 8)) }
+                do { try await appClock.sleep(for: .seconds(playing ? 3 : 8)) }
                 catch { return }
                 let lastConfirmed = confirmedReceiverVolume
                 if volumeWriter == nil,
-                   receiverVolumeSettlingUntil.map({ ContinuousClock.now >= $0 }) ?? true,
+                   receiverVolumeSettlingUntil.map({ appClock.now >= $0 }) ?? true,
                    let value = try? await device.volume(),
                    !Task.isCancelled, volumeWriter == nil, confirmedReceiverVolume == lastConfirmed,
-                   receiverVolumeSettlingUntil.map({ ContinuousClock.now >= $0 }) ?? true {
+                   receiverVolumeSettlingUntil.map({ appClock.now >= $0 }) ?? true {
                     confirmedReceiverVolume = value
                     let nextFraction = range.fraction(for: value)
                     if receiverVolume != nextFraction { receiverVolume = nextFraction }
@@ -272,13 +274,13 @@ extension Library {
         guard receiverVolume != range.fraction(for: value) else { return }
         receiverVolume = range.fraction(for: value)
         pendingReceiverVolume = value
-        receiverVolumeSettlingUntil = .now.advanced(by: .seconds(2))
+        receiverVolumeSettlingUntil = appClock.now.advanced(by: .seconds(2))
         guard volumeWriter == nil else { return }
 
         volumeWriter = Task {
             defer { if !Task.isCancelled { volumeWriter = nil } }
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(110)) }
+                do { try await appClock.sleep(for: .milliseconds(110)) }
                 catch { return }
                 guard let next = pendingReceiverVolume else { return }
                 pendingReceiverVolume = nil
@@ -286,7 +288,7 @@ extension Library {
                     try await device.setVolume(next)
                     guard !Task.isCancelled else { return }
                     confirmedReceiverVolume = next
-                    receiverVolumeSettlingUntil = .now.advanced(by: .seconds(2))
+                    receiverVolumeSettlingUntil = appClock.now.advanced(by: .seconds(2))
                 } catch {
                     guard !Task.isCancelled else { return }
                     if pendingReceiverVolume == nil {
@@ -437,10 +439,10 @@ extension Library {
     func captureDropout(_ trigger: PlaybackDiagnostics.Trigger, at time: Date = .now,
                                 covering span: TimeInterval = 0) {
         guard let mark = dropoutMark(at: time), pendingDropoutReports.insert(trigger).inserted else { return }
-        Task { [weak self] in
+        Task { [weak self, appClock] in
             defer { self?.pendingDropoutReports.remove(trigger) }
             do {
-                try await Task.sleep(for: .seconds(3))
+                try await appClock.sleep(for: .seconds(3))
                 let report = PlaybackDiagnostics.shared.report(for: mark, trigger: trigger, covering: span)
                 _ = try await Task.detached(priority: .utility) { try PlaybackDiagnostics.save(report) }.value
             } catch {
@@ -454,7 +456,7 @@ extension Library {
         capturingDropout = true
         defer { capturingDropout = false }
         do {
-            try await Task.sleep(for: .seconds(3))
+            try await appClock.sleep(for: .seconds(3))
             let report = PlaybackDiagnostics.shared.report(for: mark)
             let file = try await Task.detached(priority: .utility) {
                 try PlaybackDiagnostics.save(report, to: directory)
@@ -470,8 +472,9 @@ extension Library {
     func beginPolling(_ device: DLNARenderer, stream: URL,
                       initialClock: ReceiverClockPhase = ReceiverClockPhase(),
                       initialRawPosition: Double? = nil,
-                      initialSampleAt: ContinuousClock.Instant = .now) {
+                      initialSampleAt: ContinuousClock.Instant? = nil) {
         let receiverName = device.name
+        let initialSampleAt = initialSampleAt ?? appClock.now
         dlna.observe { [weak self] in
             var stream = stream
             var missed = 0
@@ -492,7 +495,7 @@ extension Library {
             while !Task.isCancelled {
                 guard let self else { return }
                 do {
-                    try await Task.sleep(for: .seconds(missed >= 3 ? 3 : (playing || dlna.armed != nil ? 1 : 3)))
+                    try await appClock.sleep(for: .seconds(missed >= 3 ? 3 : (playing || dlna.armed != nil ? 1 : 3)))
                     guard !outputBusy else { continue }
                     if playing, let relay = dlna.relay,
                        let fault = PlaybackDiagnostics.shared.recentTransferFault(stream: relay.traceID,
@@ -502,7 +505,7 @@ extension Library {
                     }
                     if cruising, playing, cruiseTicks < 2, expectedSeekPosition == nil {
                         cruiseTicks += 1
-                        let now = ContinuousClock.now
+                        let now = appClock.now
                         let sampled = cruisedFrom ?? position
                         cruisedFrom = sampled
                         let cruised = sampled + Double(lastPositionSample.duration(to: now).components.seconds)
@@ -514,7 +517,7 @@ extension Library {
                         await updateReceiverQueue(device)
                         continue
                     }
-                    let sample = try await device.playbackSample()
+                    let sample = try await device.playbackSample(clock: appClock)
                     guard !Task.isCancelled else { return }
                     guard !outputBusy else { continue }
                     missed = 0
@@ -531,9 +534,9 @@ extension Library {
                     if let armedCast = dlna.armed, let nextStream = armedCast.stream, sample.belongs(to: nextStream) {
                         let pausedAtStart = playing && sample.pausedBeforeProgress
                         if pausedAtStart {
-                            let began = unconfirmedHandoffSince ?? .now
+                            let began = unconfirmedHandoffSince ?? appClock.now
                             unconfirmedHandoffSince = began
-                            if began.duration(to: .now) < .seconds(2) { continue }
+                            if began.duration(to: appClock.now) < .seconds(2) { continue }
                         }
                         if sample.confirmsNativeHandoff(to: nextStream) {
                             guard adoptReceiverTrack(armedCast, sample: sample) else {
@@ -556,9 +559,9 @@ extension Library {
                                 playbackLog.notice("Receiver paused before the queued track advanced.")
                             }
                         } else if sample.state == "PLAYING" {
-                            let began = unconfirmedHandoffSince ?? .now
+                            let began = unconfirmedHandoffSince ?? appClock.now
                             unconfirmedHandoffSince = began
-                            if playing, began.duration(to: .now) >= .seconds(5) {
+                            if playing, began.duration(to: appClock.now) >= .seconds(5) {
                                 playbackLog.notice("Receiver reported the queued stream playing without progress. Starting it explicitly.")
                                 finishTrack()
                                 return
@@ -583,7 +586,7 @@ extension Library {
                         playbackPosition.syncIndicator(to: position, advancing: false, easing: false)
                         if wasPlaying {
                             let lastKnown = sample.belongs(to: stream)
-                                ? sample.stoppedPosition(lastKnown: position, elapsed: lastPositionSample.duration(to: .now))
+                                ? sample.stoppedPosition(lastKnown: position, elapsed: lastPositionSample.duration(to: appClock.now))
                                 : position
                             if stoppedOnNext || (length > 0 && lastKnown >= max(0.5, length - 3)) {
                                 if stoppedOnNext {
@@ -607,7 +610,7 @@ extension Library {
                         var transportJustResumed = false
                         if let expected = expectedTransportState {
                             let confirmed = expected.playing ? sample.state == "PLAYING" : sample.state == "PAUSED_PLAYBACK"
-                            if confirmed || ContinuousClock.now >= expected.until {
+                            if confirmed || appClock.now >= expected.until {
                                 if confirmed && expected.playing { transportJustResumed = true }
                                 expectedTransportState = nil
                             } else if sample.state == "PLAYING" || sample.state == "PAUSED_PLAYBACK" || sample.state == "TRANSITIONING" {
@@ -638,7 +641,7 @@ extension Library {
                                 var settlingSeek = false
                                 var seekJustSettled = false
                                 if let expectedSeek = expectedSeekPosition {
-                                    if abs(seconds - expectedSeek.target) <= 3 || ContinuousClock.now >= expectedSeek.until {
+                                    if abs(seconds - expectedSeek.target) <= 3 || appClock.now >= expectedSeek.until {
                                         expectedSeekPosition = nil
                                         seekJustSettled = true
                                     } else {

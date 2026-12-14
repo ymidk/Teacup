@@ -401,18 +401,19 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         return parser.values
     }
 
-    func playbackSample() async throws -> DLNAPlaybackSample {
-        try await playbackSample(recordReply: nil)
+    func playbackSample(clock: any AppClock = ContinuousClock()) async throws -> DLNAPlaybackSample {
+        try await playbackSample(recordReply: nil, clock: clock)
     }
 
-    private func playbackSample(timeout: TimeInterval = 5, recordReply: (@Sendable (DLNAReplyTrace) -> Void)?) async throws -> DLNAPlaybackSample {
+    private func playbackSample(timeout: TimeInterval = 5, recordReply: (@Sendable (DLNAReplyTrace) -> Void)?,
+                                clock: any AppClock = ContinuousClock()) async throws -> DLNAPlaybackSample {
         async let transport = request("GetTransportInfo", [], endpoint: control, service: service,
                                       timeout: timeout, recordReply: recordReply)
         async let positionReply: (values: [String: String], sampledAt: ContinuousClock.Instant, halfRTT: Double) = {
-            let started = ContinuousClock.now
+            let started = clock.now
             let values = try await request("GetPositionInfo", [], endpoint: control, service: service,
                                            timeout: timeout, recordReply: recordReply)
-            let finished = ContinuousClock.now
+            let finished = clock.now
             let halfRTT = max(0, durationSeconds(started.duration(to: finished))) / 2
             return (values, started.advanced(by: .seconds(halfRTT)), halfRTT)
         }()
@@ -438,20 +439,21 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
 
     private func waitForPlayback(_ stream: URL, from requestedTime: Double,
                                  relay: DLNARelay? = nil, window: Duration = .seconds(8),
-                                 retryEarly: Bool = false) async throws -> DLNAPlaybackSample {
-        let start = ContinuousClock.now
+                                 retryEarly: Bool = false,
+                                 clock: any AppClock = ContinuousClock()) async throws -> DLNAPlaybackSample {
+        let start = clock.now
         var deadline = start.advanced(by: window)
         var observations: [String] = []
         var firstReplies: [DLNAReplyTrace] = []
         var lastReplies: [DLNAReplyTrace] = []
         var lastSample: DLNAPlaybackSample?
         var firstPoll = true
-        while ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(firstPoll ? 80 : 120))
+        while clock.now < deadline {
+            try await clock.sleep(for: .milliseconds(firstPoll ? 80 : 120))
             firstPoll = false
-            let elapsed = start.duration(to: .now)
+            let elapsed = start.duration(to: clock.now)
             let collector = ReplyCollector()
-            let sample = try? await playbackSample(timeout: 1.5) { collector.append($0) }
+            let sample = try? await playbackSample(timeout: 1.5, recordReply: { collector.append($0) }, clock: clock)
             try Task.checkCancellation()
             let replies = collector.snapshot()
             if let sample {
@@ -462,7 +464,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
                     // several seconds buffering a stream that replaces one already playing.
                     deadline = start.advanced(by: .seconds(10))
                 }
-                if sample.confirmsStart(of: stream, at: requestedTime, elapsed: start.duration(to: .now)) {
+                if sample.confirmsStart(of: stream, at: requestedTime, elapsed: start.duration(to: clock.now)) {
                     if let relay {
                         playbackLog.notice("Stream \(relay.traceID, privacy: .public) confirmed PLAYING at \(sample.position ?? 0, privacy: .public)s.")
                     }
@@ -484,7 +486,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             }
             if retryEarly, let sample {
                 let grace = relay?.audioTransferStarted == true ? Duration.milliseconds(2200) : .seconds(1)
-                if start.duration(to: .now) >= grace,
+                if start.duration(to: clock.now) >= grace,
                    sample.hasEmptyTransport || sample.state == "NO_MEDIA_PRESENT" ||
                    (sample.state == "STOPPED" && !sample.belongs(to: stream)) { break }
             }
@@ -513,9 +515,9 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         name.localizedCaseInsensitiveContains("Denon")
     }
 
-    func wakeDenonIfInStandby(telnetPort: UInt16 = 23) async -> ContinuousClock.Instant? {
+    func wakeDenonIfInStandby(telnetPort: UInt16 = 23, clock: any AppClock = ContinuousClock()) async -> ContinuousClock.Instant? {
         guard supportsDenonWake, !Task.isCancelled else { return nil }
-        guard let wake = await DenonMainZone.wakeIfInStandby(at: address, port: telnetPort) else { return nil }
+        guard let wake = await DenonMainZone.wakeIfInStandby(at: address, port: telnetPort, clock: clock) else { return nil }
         playbackLog.notice("Denon standby wake requested.")
         return wake
     }
@@ -528,13 +530,15 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         minimumSubmitDelay: Duration = .seconds(3),
         settleAfterNetwork: Duration = .seconds(1),
         retryInterval: Duration = .milliseconds(2500),
+        commandTimeout: TimeInterval = 2.5,
+        clock: any AppClock = ContinuousClock(),
         didSubmit: () -> Void
     ) async throws -> DLNAPlaybackSample {
         let metadata = metadata(stream, mime: mime, title: title, artist: artist)
         func command(_ name: String, _ fields: [(String, String)]) async throws -> Bool {
             try Task.checkCancellation()
             do {
-                _ = try await call(name, fields, timeout: 2.5)
+                _ = try await call(name, fields, timeout: commandTimeout)
                 return true
             } catch let error as URLError where [.timedOut, .networkConnectionLost, .cannotConnectToHost,
                                                  .cannotFindHost, .notConnectedToInternet].contains(error.code) {
@@ -549,25 +553,25 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         let fields = [("CurrentURI", stream.absoluteString), ("CurrentURIMetaData", metadata)]
         let earliestProbe = wokeAt.advanced(by: earliestProbeDelay)
         let readinessCeiling = wokeAt.advanced(by: readinessCeilingDelay)
-        if ContinuousClock.now < earliestProbe {
-            try await Task.sleep(until: earliestProbe, clock: .continuous)
+        if clock.now < earliestProbe {
+            try await clock.sleep(until: earliestProbe)
         }
         var readiness = DenonMainZone.NetworkReadiness.notReady
-        while ContinuousClock.now < readinessCeiling {
+        while clock.now < readinessCeiling {
             try Task.checkCancellation()
             readiness = await DenonMainZone.ensureNetworkInput(at: address, port: telnetPort)
             if readiness != .notReady { break }
-            try await Task.sleep(for: .milliseconds(400))
+            try await clock.sleep(for: .milliseconds(400))
         }
         if readiness != .notReady {
             let minimum = wokeAt.advanced(by: minimumSubmitDelay)
             let settleUntil = readiness == .switched
-                ? max(ContinuousClock.now.advanced(by: settleAfterNetwork), minimum)
+                ? max(clock.now.advanced(by: settleAfterNetwork), minimum)
                 : minimum
-            if ContinuousClock.now < settleUntil {
-                try await Task.sleep(until: settleUntil, clock: .continuous)
+            if clock.now < settleUntil {
+                try await clock.sleep(until: settleUntil)
             }
-            let elapsed = durationSeconds(wokeAt.duration(to: .now))
+            let elapsed = durationSeconds(wokeAt.duration(to: clock.now))
             playbackLog.notice("Denon main zone and network input ready \(elapsed, format: .fixed(precision: 1), privacy: .public)s after wake.")
         }
 
@@ -578,18 +582,18 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             return try await command("Play", [("Speed", "1")])
         }
 
-        let firstSubmitted = ContinuousClock.now
+        let firstSubmitted = clock.now
         didSubmit()
         playbackLog.notice("Denon cold start submitting the selected stream.")
         var lastSubmitSucceeded = try await submit(.loadAndPlay)
-        var lastSubmit = ContinuousClock.now
+        var lastSubmit = clock.now
         var retries = 0
         let retryCutoff = max(firstSubmitted.advanced(by: .seconds(16)), wokeAt.advanced(by: .seconds(22)))
         let deadline = max(firstSubmitted.advanced(by: .seconds(24)), wokeAt.advanced(by: .seconds(34)))
         var lastSample: DLNAPlaybackSample?
-        while ContinuousClock.now < deadline {
+        while clock.now < deadline {
             try Task.checkCancellation()
-            let sample = try? await playbackSample(timeout: 0.8, recordReply: nil)
+            let sample = try? await playbackSample(timeout: 0.8, recordReply: nil, clock: clock)
             try Task.checkCancellation()
             if let sample {
                 let previous = lastSample
@@ -597,13 +601,13 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
                 if sample.belongs(to: stream), sample.state == "PLAYING" || sample.state == "TRANSITIONING" {
                     lastSubmitSucceeded = true
                 }
-                if sample.confirmsStart(of: stream, at: 0, elapsed: firstSubmitted.duration(to: .now)) {
-                    let total = durationSeconds(wokeAt.duration(to: .now))
+                if sample.confirmsStart(of: stream, at: 0, elapsed: firstSubmitted.duration(to: clock.now)) {
+                    let total = durationSeconds(wokeAt.duration(to: clock.now))
                     playbackLog.notice("Denon cold start confirmed with advancing position in \(total, format: .fixed(precision: 1), privacy: .public)s.")
                     return sample.withPrior(previous, for: stream)
                 }
             }
-            let now = ContinuousClock.now
+            let now = clock.now
             let waitBeforeRetry = lastSubmitSucceeded && relay.audioTransferStarted
                 ? retryInterval + .seconds(2) : retryInterval
             if retries < 6, now < retryCutoff, now >= lastSubmit.advanced(by: waitBeforeRetry) {
@@ -619,16 +623,16 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
                     retries += 1
                     playbackLog.notice("Denon cold start retry \(retries, privacy: .public) (\(recovery == .play ? "Play" : "SetAVTransportURI + Play", privacy: .public)).")
                     lastSubmitSucceeded = try await submit(recovery)
-                    lastSubmit = .now
+                    lastSubmit = clock.now
                 }
             }
-            try await Task.sleep(for: .milliseconds(200))
+            try await clock.sleep(for: .milliseconds(200))
         }
         throw DLNAStartTimeout(receiver: name, sample: lastSample, stream: stream)
     }
 
     func startPlayback(_ url: URL, mime: String, title: String, artist: String?, resumeAt: Double,
-                       relay: DLNARelay) async throws
+                       relay: DLNARelay, clock: any AppClock = ContinuousClock()) async throws
         -> (sample: DLNAPlaybackSample, resumed: Bool, relay: DLNARelay, stream: URL) {
         var activeRelay = relay
         var stream = url
@@ -640,7 +644,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         try await play(stream, mime: mime, title: title, artist: artist, relay: activeRelay)
         let started: DLNAPlaybackSample
         do {
-            started = try await waitForPlayback(stream, from: 0, relay: relay, window: .seconds(4), retryEarly: true)
+            started = try await waitForPlayback(stream, from: 0, relay: relay, window: .seconds(4), retryEarly: true, clock: clock)
         } catch let failure as DLNAStartTimeout {
             guard let sample = failure.sample, sample.allowsStartRetry(for: stream) else { throw failure }
             try Task.checkCancellation()
@@ -648,23 +652,24 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             activeRelay = try relay.freshListener()
             stream = try await activeRelay.start()
             try await play(stream, mime: mime, title: title, artist: artist, relay: activeRelay)
-            started = try await waitForPlayback(stream, from: 0, relay: activeRelay, window: .seconds(6))
+            started = try await waitForPlayback(stream, from: 0, relay: activeRelay, window: .seconds(6), clock: clock)
         }
-        let (sample, resumed) = try await resumePlayback(stream, from: started, at: resumeAt)
+        let (sample, resumed) = try await resumePlayback(stream, from: started, at: resumeAt, clock: clock)
         succeeded = true
         return (sample, resumed, activeRelay, stream)
     }
 
-    func resumePlayback(_ stream: URL, from started: DLNAPlaybackSample, at time: Double)
+    func resumePlayback(_ stream: URL, from started: DLNAPlaybackSample, at time: Double,
+                        clock: any AppClock = ContinuousClock())
         async throws -> (DLNAPlaybackSample, Bool) {
         guard time >= 1 else { return (started, true) }
         try Task.checkCancellation()
         do {
             _ = try await call("Seek", [("Unit", "REL_TIME"), ("Target", dlnaClock(time))])
-            return (try await waitForPlayback(stream, from: time), true)
+            return (try await waitForPlayback(stream, from: time, clock: clock), true)
         } catch {
             try Task.checkCancellation()
-            let sample = try await playbackSample()
+            let sample = try await playbackSample(clock: clock)
             guard sample.belongs(to: stream), sample.state == "PLAYING", let position = sample.position else {
                 throw DLNAStartTimeout(receiver: name, sample: sample, stream: stream)
             }
@@ -898,12 +903,12 @@ enum DenonMainZone {
         }.value
     }
 
-    static func wakeIfInStandby(at peer: String, port: UInt16 = 23) async -> ContinuousClock.Instant? {
+    static func wakeIfInStandby(at peer: String, port: UInt16 = 23, clock: any AppClock = ContinuousClock()) async -> ContinuousClock.Instant? {
         await Task.detached {
             guard let session = Session(peer: peer, port: port, timeout: .milliseconds(900)),
                   session.exchange("ZM?", timeout: .milliseconds(900), matching: { $0 == "ZMON" || $0 == "ZMOFF" }) == "ZMOFF"
             else { return nil }
-            let wake = ContinuousClock.now
+            let wake = clock.now
             _ = session.exchange("ZMON", timeout: .milliseconds(600), matching: { $0 == "ZMON" })
             // Ask for the network input right away; if ignored during power-on, ensureNetworkInput retries it.
             _ = session.exchange("SINET", timeout: .milliseconds(250), matching: { $0 == "SINET" })
@@ -1237,7 +1242,7 @@ final class DLNARelay: @unchecked Sendable {
     let traceID = UUID().uuidString
     private let path: String
     private let work = DispatchQueue(label: "local.teacup.dlna-relay")
-    private static let headerTimeout = DispatchTimeInterval.seconds(5)
+    private let headerTimeout: DispatchTimeInterval
     private static let writeTimeout = DispatchTimeInterval.seconds(10)
     // How long the receiver may leave a write waiting, with no sign of playback, before the connection is dropped.
     private let stallLimit: Duration
@@ -1260,7 +1265,9 @@ final class DLNARelay: @unchecked Sendable {
     var audioTransferStarted: Bool { lock.withLock { sentAudio } }
 
     static func prepare(resource: DLNAResource, peer: String, fullyBuffered: Bool = false,
-                        stallLimit: Duration = .seconds(10)) async throws -> DLNARelay {
+                        stallLimit: Duration = .seconds(10),
+                        headerTimeout: DispatchTimeInterval = .seconds(5),
+                        clock: any AppClock = ContinuousClock()) async throws -> DLNARelay {
         let audio: DLNAAudioFile
         if fullyBuffered || resource.source.isFileURL {
             audio = try await DLNAAudioFile.prepare(resource.source, using: http, fullyBuffered: fullyBuffered)
@@ -1268,7 +1275,7 @@ final class DLNARelay: @unchecked Sendable {
             audio = try await withThrowingTaskGroup(of: DLNAAudioFile.self) { tasks in
                 tasks.addTask { try await DLNAAudioFile.prepare(resource.source, using: http, fullyBuffered: fullyBuffered) }
                 tasks.addTask {
-                    try await Task.sleep(for: .seconds(8))
+                    try await clock.sleep(for: .seconds(8))
                     throw DLNAError(message: "The music server took too long to open this track. Press Play to try again.")
                 }
                 defer { tasks.cancelAll() }
@@ -1276,7 +1283,8 @@ final class DLNARelay: @unchecked Sendable {
                 return prepared
             }
         }
-        return try DLNARelay(audio: audio, mime: resource.mime, suffix: resource.suffix, peer: peer, stallLimit: stallLimit)
+        return try DLNARelay(audio: audio, mime: resource.mime, suffix: resource.suffix, peer: peer,
+                             stallLimit: stallLimit, headerTimeout: headerTimeout)
     }
 
     func setAwaitingHandoff(_ waiting: Bool) {
@@ -1312,10 +1320,12 @@ final class DLNARelay: @unchecked Sendable {
     }
 
     func freshListener() throws -> DLNARelay {
-        try DLNARelay(audio: audio, mime: mime, suffix: suffix, peer: peer, stallLimit: stallLimit)
+        try DLNARelay(audio: audio, mime: mime, suffix: suffix, peer: peer,
+                      stallLimit: stallLimit, headerTimeout: headerTimeout)
     }
 
-    private init(audio: DLNAAudioFile, mime: String, suffix: String, peer: String, stallLimit: Duration) throws {
+    private init(audio: DLNAAudioFile, mime: String, suffix: String, peer: String,
+                 stallLimit: Duration, headerTimeout: DispatchTimeInterval) throws {
         guard let local = sourceAddress(for: peer) else {
             throw DLNAError(message: "Couldn’t find a network route to the DLNA device.")
         }
@@ -1325,6 +1335,7 @@ final class DLNARelay: @unchecked Sendable {
         self.peer = peer
         self.local = local
         self.stallLimit = stallLimit
+        self.headerTimeout = headerTimeout
         path = "/" + UUID().uuidString + "." + suffix
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(local), port: .any)
@@ -1558,7 +1569,7 @@ final class DLNARelay: @unchecked Sendable {
     }
 
     private func requestHeader(from connection: NWConnection) async throws -> String? {
-        let timeout = connectionDeadline(Self.headerTimeout, for: connection)
+        let timeout = connectionDeadline(headerTimeout, for: connection)
         defer { timeout.cancel() }
         var header = Data()
         let end = Data("\r\n\r\n".utf8)
@@ -1624,7 +1635,8 @@ final class DLNARelay: @unchecked Sendable {
 
     private func writeWatchdog(for connection: NWConnection, state: WriteWatchdogState) -> DispatchSourceTimer {
         let timer = DispatchSource.makeTimerSource(queue: work)
-        let tick = DispatchTimeInterval.milliseconds(Int(stallLimit.components.seconds) * 200)
+        let stallMillis = Int(stallLimit.components.seconds * 1_000 + stallLimit.components.attoseconds / 1_000_000_000_000_000)
+        let tick = DispatchTimeInterval.milliseconds(max(10, stallMillis / 5))
         timer.schedule(deadline: .now() + tick, repeating: tick)
         timer.setEventHandler { [weak self, weak connection] in
             guard let self, state.stalled(for: stallLimit) else { return }

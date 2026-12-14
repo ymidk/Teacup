@@ -443,13 +443,13 @@ struct Server: Codable, Sendable {
         return parts.url
     }
 
-    func pingForReconnect() async throws -> Reply {
+    func pingForReconnect(clock: any AppClock = ContinuousClock()) async throws -> Reply {
         let delays: [Duration] = [.milliseconds(700), .seconds(2), .seconds(4)]
         for delay in delays {
             do {
                 return try await request("ping", timeout: 4)
             } catch let error as ServerTransportError where error.canRetry {
-                try await Task.sleep(for: delay)
+                try await clock.sleep(for: delay)
             }
         }
         return try await request("ping", timeout: 4)
