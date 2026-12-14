@@ -1,10 +1,10 @@
 import Foundation
+import os
 
-final class PlaybackDiagnostics: @unchecked Sendable {
+final class PlaybackDiagnostics: Sendable {
     static let shared = PlaybackDiagnostics()
     private static let lookback: TimeInterval = 45
-    private let lock = NSLock()
-    private var events: [Event] = []
+    private let events = OSAllocatedUnfairLock<[Event]>(initialState: [])
 
     struct Mark: Codable, Sendable {
         let time: Date
@@ -56,9 +56,9 @@ final class PlaybackDiagnostics: @unchecked Sendable {
                           expectedStream: expected.flatMap { url in sample.map { $0.belongs(to: url) } },
                           positionSeconds: Self.validPosition(sample?.position),
                           byteOffset: byteOffset, milliseconds: milliseconds)
-        lock.withLock {
-            events.append(event)
-            if events.count > 240 { events.removeFirst(events.count - 240) }
+        events.withLock { log in
+            log.append(event)
+            if log.count > 240 { log.removeFirst(log.count - 240) }
         }
     }
 
@@ -67,8 +67,8 @@ final class PlaybackDiagnostics: @unchecked Sendable {
 
     /// The newest fault on the playing stream. `span` is how long the fault lasted before `time`.
     func recentTransferFault(stream: String, since start: Date) -> (time: Date, trigger: Trigger, span: TimeInterval)? {
-        lock.withLock {
-            for event in events.reversed() where event.stream == stream && event.time > start {
+        events.withLock { log in
+            for event in log.reversed() where event.stream == stream && event.time > start {
                 switch event.kind {
                 case .slowSourceRead where (event.milliseconds ?? 0) >= 1_500:
                     return (event.time, .sourceStall, 0)
@@ -77,7 +77,7 @@ final class PlaybackDiagnostics: @unchecked Sendable {
                 case .slowReceiverWrite where (event.milliseconds ?? 0) >= Self.receiverStall:
                     let span = TimeInterval(event.milliseconds ?? 0) / 1_000
                     let began = event.time.addingTimeInterval(-span)
-                    let slept = events.contains {
+                    let slept = log.contains {
                         ($0.kind == .systemSleep || $0.kind == .systemWake) && $0.time >= began && $0.time <= event.time
                     }
                     return (event.time, slept ? .systemSleep : .receiverStall, span)
@@ -92,7 +92,7 @@ final class PlaybackDiagnostics: @unchecked Sendable {
     func report(for mark: Mark, trigger: Trigger? = nil, covering span: TimeInterval = 0) -> Report {
         let start = mark.time.addingTimeInterval(-Self.lookback - max(0, span))
         let end = mark.time.addingTimeInterval(3)
-        let recent = lock.withLock { events.filter { $0.time >= start && $0.time <= end } }
+        let recent = events.withLock { log in log.filter { $0.time >= start && $0.time <= end } }
         return Report(trigger: trigger, mark: mark, events: recent.sorted { $0.time < $1.time })
     }
 

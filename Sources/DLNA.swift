@@ -6,7 +6,7 @@ import OSLog
 
 let playbackLog = Logger(subsystem: "local.teacup.player", category: "DLNA")
 
-private struct DLNAReplyTrace {
+private struct DLNAReplyTrace: Sendable {
     let action: String
     let body: Data
     let byteCount: Int
@@ -430,13 +430,6 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         )
     }
 
-    private final class ReplyCollector: @unchecked Sendable {
-        private let lock = NSLock()
-        private var items: [DLNAReplyTrace] = []
-        func append(_ trace: DLNAReplyTrace) { lock.withLock { items.append(trace) } }
-        func snapshot() -> [DLNAReplyTrace] { lock.withLock { items } }
-    }
-
     private func waitForPlayback(_ stream: URL, from requestedTime: Double,
                                  relay: DLNARelay? = nil, window: Duration = .seconds(8),
                                  retryEarly: Bool = false,
@@ -452,10 +445,12 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             try await clock.sleep(for: .milliseconds(firstPoll ? 80 : 120))
             firstPoll = false
             let elapsed = start.duration(to: clock.now)
-            let collector = ReplyCollector()
-            let sample = try? await playbackSample(timeout: 1.5, recordReply: { collector.append($0) }, clock: clock)
+            let collector = OSAllocatedUnfairLock<[DLNAReplyTrace]>(initialState: [])
+            let sample = try? await playbackSample(timeout: 1.5, recordReply: { trace in
+                collector.withLock { $0.append(trace) }
+            }, clock: clock)
             try Task.checkCancellation()
-            let replies = collector.snapshot()
+            let replies = collector.withLock { $0 }
             if let sample {
                 let previous = lastSample
                 lastSample = sample
@@ -992,46 +987,60 @@ struct DLNAResource: Sendable {
     }
 }
 
-final class AudioDownload: @unchecked Sendable {
-    private let lock = NSLock()
-    private var task: URLSessionDownloadTask?
-    private var cancelled = false
-    var isCancelled: Bool { lock.withLock { cancelled } }
+final class AudioDownload: Sendable {
+    private struct State: Sendable {
+        var task: URLSessionDownloadTask?
+        var cancelled = false
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    var isCancelled: Bool { state.withLock { $0.cancelled } }
 
     func start(_ task: URLSessionDownloadTask) {
-        lock.withLock {
-            if cancelled { task.cancel() }
+        state.withLock { state in
+            if state.cancelled { task.cancel() }
             else {
-                self.task = task
+                state.task = task
                 task.resume()
             }
         }
     }
 
     func cancel() {
-        lock.withLock {
-            cancelled = true
-            task?.cancel()
+        state.withLock { state in
+            state.cancelled = true
+            state.task?.cancel()
         }
     }
 }
 
-private final class DLNAAudioFile: @unchecked Sendable {
+private final class DLNAAudioFile: Sendable {
     private static let blockSize: UInt64 = 512 * 1024
     let length: UInt64
-    private let handle: FileHandle
+    private let fd: Int32
     private let bufferedLength: UInt64
-    private let waveformLock = NSLock()
+    private let waveformLock = OSAllocatedUnfairLock(initialState: ())
     private let ranges: RemoteAudioRanges?
 
     private init(_ url: URL, totalLength: UInt64? = nil, ranges: RemoteAudioRanges? = nil) throws {
-        let handle = try FileHandle(forReadingFrom: url)
-        self.handle = handle
+        let descriptor = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.open(path, O_RDONLY)
+        }
+        guard descriptor >= 0 else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let end = lseek(descriptor, 0, SEEK_END)
+        guard end > 0 else {
+            close(descriptor)
+            throw DLNAError(message: "The audio file is empty.")
+        }
+        self.fd = descriptor
         self.ranges = ranges
-        bufferedLength = try handle.seekToEnd()
-        length = totalLength ?? bufferedLength
-        guard bufferedLength > 0 else { throw DLNAError(message: "The audio file is empty.") }
+        self.bufferedLength = UInt64(end)
+        self.length = totalLength ?? UInt64(end)
     }
+
+    deinit { close(fd) }
 
     static func prepare(_ source: URL, using session: URLSession, fullyBuffered: Bool) async throws -> DLNAAudioFile {
         if source.isFileURL { return try DLNAAudioFile(source) }
@@ -1108,11 +1117,11 @@ private final class DLNAAudioFile: @unchecked Sendable {
 
     private func sampleBuffered(partial: Bool, limit: Int? = nil) async -> AudioLevelTrace? {
         let task = Task.detached(priority: .utility) { [self] in
-            waveformLock.withLock {
+            waveformLock.withLock { _ in
                 guard !Task.isCancelled else { return nil as AudioLevelTrace? }
                 // URLSession removes the path. The relay’s descriptor remains open and its reads use pread.
-                do { try handle.seek(toOffset: 0) } catch { return nil }
-                let url = URL(fileURLWithPath: "/dev/fd/\(handle.fileDescriptor)")
+                guard lseek(fd, 0, SEEK_SET) == 0 else { return nil }
+                let url = URL(fileURLWithPath: "/dev/fd/\(fd)")
                 return AudioLevelTrace.read(url, preview: partial, sampleLimit: limit, cancelled: { Task.isCancelled })
             }
         }
@@ -1128,7 +1137,7 @@ private final class DLNAAudioFile: @unchecked Sendable {
         var data = Data(count: count)
         let received = data.withUnsafeMutableBytes { buffer in
             while true {
-                let received = pread(handle.fileDescriptor, buffer.baseAddress, count, off_t(offset))
+                let received = pread(fd, buffer.baseAddress, count, off_t(offset))
                 if received != -1 || errno != EINTR { return received }
             }
         }
@@ -1253,7 +1262,25 @@ actor RemoteAudioRanges {
     }
 }
 
-final class DLNARelay: @unchecked Sendable {
+final class DLNARelay: Sendable {
+    private struct State: Sendable {
+        var connections: [ObjectIdentifier: NWConnection] = [:]
+        var connectionTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+        var stopped = false
+        var requestedAudio = false
+        var awaitingHandoff = false
+        var paused = false
+        // Counts the holds (handoff waits and pauses) begun so far, so a write can tell one interrupted it.
+        var holds = 0
+        var audioConnections = 0
+        var droppedWhilePaused = false
+        // The watchdog timers stop while the Mac sleeps, so receiver progress is timed on the same clock.
+        var lastReceiverProgress: SuspendingClock.Instant?
+        var loggedPrefetchWait = false
+        var loggedPauseWait = false
+        var sentAudio = false
+    }
+
     private static let http = URLSession(
         configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil
     )
@@ -1276,27 +1303,12 @@ final class DLNARelay: @unchecked Sendable {
     private static let writeTimeout = DispatchTimeInterval.seconds(10)
     // How long the receiver may leave a write waiting, with no sign of playback, before the connection is dropped.
     private let stallLimit: Duration
-    private let lock = NSLock()
-    private var connections: [ObjectIdentifier: NWConnection] = [:]
-    private var connectionTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
-    private var stopped = false
-    private var requestedAudio = false
-    private var awaitingHandoff = false
-    private var paused = false
-    // Counts the holds (handoff waits and pauses) begun so far, so a write can tell one interrupted it.
-    private var holds = 0
-    private var audioConnections = 0
-    private var droppedWhilePaused = false
-    // The watchdog timers stop while the Mac sleeps, so receiver progress is timed on the same clock.
-    private var lastReceiverProgress: SuspendingClock.Instant?
-    private var loggedPrefetchWait = false
-    private var loggedPauseWait = false
-    private var sentAudio = false
-    var audioTransferStarted: Bool { lock.withLock { sentAudio } }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    var audioTransferStarted: Bool { state.withLock { $0.sentAudio } }
     #if TEACUP_TEST
-    var isStopped: Bool { lock.withLock { stopped } }
-    var activeConnectionCount: Int { lock.withLock { connections.count } }
-    var trackedTaskCount: Int { lock.withLock { connectionTasks.count } }
+    var isStopped: Bool { state.withLock { $0.stopped } }
+    var activeConnectionCount: Int { state.withLock { $0.connections.count } }
+    var trackedTaskCount: Int { state.withLock { $0.connectionTasks.count } }
     #endif
 
     static func prepare(resource: DLNAResource, peer: String, fullyBuffered: Bool = false,
@@ -1323,35 +1335,35 @@ final class DLNARelay: @unchecked Sendable {
     }
 
     func setAwaitingHandoff(_ waiting: Bool) {
-        lock.withLock {
-            awaitingHandoff = waiting
-            if waiting { holds += 1 }
-            lastReceiverProgress = waiting ? nil : .now
+        state.withLock { state in
+            state.awaitingHandoff = waiting
+            if waiting { state.holds += 1 }
+            state.lastReceiverProgress = waiting ? nil : .now
         }
     }
 
     /// A paused receiver stops reading. Keeping its connection lets Play continue from the same byte;
     /// a receiver that has to request the stream again starts the track over.
     func setPaused(_ value: Bool) {
-        lock.withLock {
-            guard paused != value else { return }
-            paused = value
+        state.withLock { state in
+            guard state.paused != value else { return }
+            state.paused = value
             if value {
-                holds += 1
-                loggedPauseWait = false
+                state.holds += 1
+                state.loggedPauseWait = false
             } else {
-                lastReceiverProgress = .now
+                state.lastReceiverProgress = .now
             }
         }
     }
 
     /// The receiver lost its audio connection during a pause and has not asked for the stream again.
     var needsRestartAfterPause: Bool {
-        lock.withLock { droppedWhilePaused && audioConnections == 0 }
+        state.withLock { $0.droppedWhilePaused && $0.audioConnections == 0 }
     }
 
     func noteReceiverProgress() {
-        lock.withLock { lastReceiverProgress = .now }
+        state.withLock { $0.lastReceiverProgress = .now }
     }
 
     func freshListener() throws -> DLNARelay {
@@ -1378,7 +1390,7 @@ final class DLNARelay: @unchecked Sendable {
     }
 
     func start() async throws -> URL {
-        if lock.withLock({ stopped }) { throw CancellationError() }
+        if state.withLock({ $0.stopped }) { throw CancellationError() }
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { connection.cancel(); return }
             self.accept(connection)
@@ -1413,8 +1425,8 @@ final class DLNARelay: @unchecked Sendable {
                 default: break
                 }
             }
-            let alreadyStopped = lock.withLock { () -> Bool in
-                if stopped { return true }
+            let alreadyStopped = state.withLock { state -> Bool in
+                if state.stopped { return true }
                 listener.start(queue: work)
                 return false
             }
@@ -1426,12 +1438,12 @@ final class DLNARelay: @unchecked Sendable {
     }
 
     func stop() {
-        let (active, tasks) = lock.withLock {
-            stopped = true
-            let active = Array(connections.values)
-            let tasks = Array(connectionTasks.values)
-            connections = [:]
-            connectionTasks = [:]
+        let (active, tasks) = state.withLock { state in
+            state.stopped = true
+            let active = Array(state.connections.values)
+            let tasks = Array(state.connectionTasks.values)
+            state.connections = [:]
+            state.connectionTasks = [:]
             return (active, tasks)
         }
         listener.cancel()
@@ -1443,9 +1455,9 @@ final class DLNARelay: @unchecked Sendable {
         guard case .hostPort(let host, _) = connection.endpoint,
               String(describing: host) == peer else { connection.cancel(); return }
         let id = ObjectIdentifier(connection)
-        let accepted = lock.withLock {
-            guard !stopped, connections.count < 12 else { return false }
-            connections[id] = connection
+        let accepted = state.withLock { state in
+            guard !state.stopped, state.connections.count < 12 else { return false }
+            state.connections[id] = connection
             return true
         }
         guard accepted else { connection.cancel(); return }
@@ -1453,9 +1465,9 @@ final class DLNARelay: @unchecked Sendable {
         let task = Task {
             defer {
                 connection.cancel()
-                lock.withLock {
-                    connections[id] = nil
-                    connectionTasks[id] = nil
+                state.withLock { state in
+                    state.connections[id] = nil
+                    state.connectionTasks[id] = nil
                 }
             }
             do {
@@ -1465,11 +1477,11 @@ final class DLNARelay: @unchecked Sendable {
                 // Receivers may close a request early when seeking or starting another request.
             }
         }
-        lock.withLock {
-            if stopped || connections[id] == nil {
+        state.withLock { state in
+            if state.stopped || state.connections[id] == nil {
                 task.cancel()
             } else {
-                connectionTasks[id] = task
+                state.connectionTasks[id] = task
             }
         }
     }
@@ -1484,9 +1496,9 @@ final class DLNARelay: @unchecked Sendable {
         }
         let head = request[0] == "HEAD"
         if !head {
-            let firstRequest = lock.withLock {
-                guard !requestedAudio else { return false }
-                requestedAudio = true
+            let firstRequest = state.withLock { state in
+                guard !state.requestedAudio else { return false }
+                state.requestedAudio = true
                 return true
             }
             if firstRequest {
@@ -1507,17 +1519,18 @@ final class DLNARelay: @unchecked Sendable {
         if range != nil { headers["Content-Range"] = "bytes \(bytes.start)-\(bytes.last)/\(length)" }
         try await writeHeader(range == nil ? "200 OK" : "206 Partial Content", headers, to: connection)
         guard !head else { return }
-        lock.withLock {
-            audioConnections += 1
-            droppedWhilePaused = false
+        state.withLock { state in
+            state.audioConnections += 1
+            state.droppedWhilePaused = false
         }
-        defer { lock.withLock { audioConnections -= 1 } }
+        defer { state.withLock { $0.audioConnections -= 1 } }
         var offset = bytes.start
         let endOffset = bytes.end
         var lastSlowRead: ContinuousClock.Instant?
         var lastSlowWrite: ContinuousClock.Instant?
-        let writeState = WriteWatchdogState()
-        let writeTimer = writeWatchdog(for: connection, state: writeState)
+        // Timed on the clock that stops during system sleep: sleeping is not the receiver stalling.
+        let writeStartedLock = OSAllocatedUnfairLock<SuspendingClock.Instant?>(initialState: nil)
+        let writeTimer = writeWatchdog(for: connection, writeStarted: writeStartedLock)
         defer { writeTimer.cancel() }
         while offset < endOffset {
             let readStarted = ContinuousClock.now
@@ -1532,21 +1545,21 @@ final class DLNARelay: @unchecked Sendable {
             }
             let writeStarted = ContinuousClock.now
             logSlowTransfer(.slowSourceRead, "read from source", from: readStarted, to: writeStarted, at: offset, lastLog: &lastSlowRead)
-            let hold = lock.withLock { (count: holds, active: awaitingHandoff || paused) }
-            writeState.beginWrite()
+            let hold = state.withLock { (count: $0.holds, active: $0.awaitingHandoff || $0.paused) }
+            writeStartedLock.withLock { $0 = .now }
             do {
                 try await sendRaw(data, to: connection)
             } catch {
-                writeState.endWrite()
-                lock.withLock { if paused && !stopped { droppedWhilePaused = true } }
+                writeStartedLock.withLock { $0 = nil }
+                state.withLock { if $0.paused && !$0.stopped { $0.droppedWhilePaused = true } }
                 logSlowTransfer(.receiverWriteInterrupted, "write interrupted", from: writeStarted, to: .now, at: offset,
                                 lastLog: &lastSlowWrite, heldSince: hold)
                 throw error
             }
-            writeState.endWrite()
+            writeStartedLock.withLock { $0 = nil }
             logSlowTransfer(.slowReceiverWrite, "write to receiver", from: writeStarted, to: .now, at: offset,
                             lastLog: &lastSlowWrite, heldSince: hold)
-            if offset == bytes.start { lock.withLock { sentAudio = true } }
+            if offset == bytes.start { state.withLock { $0.sentAudio = true } }
             offset += UInt64(data.count)
         }
     }
@@ -1561,10 +1574,10 @@ final class DLNARelay: @unchecked Sendable {
         let elapsed = start.duration(to: end)
         guard elapsed >= .milliseconds(750),
               lastLog.map({ $0.duration(to: end) >= .seconds(5) }) ?? true,
-              lock.withLock({
+              state.withLock({ state in
                   // A write that waited out a handoff or a pause was held on purpose, however long it took.
-                  let held = hold.map { $0.active || $0.count != holds } ?? false
-                  return !awaitingHandoff && !paused && !stopped && !held
+                  let held = hold.map { $0.active || $0.count != state.holds } ?? false
+                  return !state.awaitingHandoff && !state.paused && !state.stopped && !held
               }) else { return }
         lastLog = end
         let parts = elapsed.components
@@ -1577,19 +1590,19 @@ final class DLNARelay: @unchecked Sendable {
     /// Whether a blocked write should keep its connection: the receiver is holding the stream on purpose
     /// or was confirmed playing moments ago.
     func retainsBlockedWrite(logging: Bool = true) -> Bool {
-        let (retain, wait) = lock.withLock { () -> (Bool, String?) in
+        let (retain, wait) = state.withLock { state -> (Bool, String?) in
             var wait: String?
-            if logging, awaitingHandoff, !loggedPrefetchWait {
-                loggedPrefetchWait = true
+            if logging, state.awaitingHandoff, !state.loggedPrefetchWait {
+                state.loggedPrefetchWait = true
                 wait = "queued receiver paused reading before handoff"
-            } else if logging, paused, !awaitingHandoff, !loggedPauseWait {
-                loggedPauseWait = true
+            } else if logging, state.paused, !state.awaitingHandoff, !state.loggedPauseWait {
+                state.loggedPauseWait = true
                 wait = "receiver paused"
             }
-            let recentlyAdvancing = lastReceiverProgress.map {
+            let recentlyAdvancing = state.lastReceiverProgress.map {
                 $0.duration(to: .now) < stallLimit
             } ?? false
-            return (awaitingHandoff || paused || recentlyAdvancing, wait)
+            return (state.awaitingHandoff || state.paused || recentlyAdvancing, wait)
         }
         if let wait {
             playbackLog.notice("Stream \(self.traceID, privacy: .public) \(wait, privacy: .public); retaining the audio connection.")
@@ -1665,34 +1678,18 @@ final class DLNARelay: @unchecked Sendable {
         }
     }
 
-    private final class WriteWatchdogState: @unchecked Sendable {
-        private let lock = NSLock()
-        // Timed on the clock that stops during system sleep: sleeping is not the receiver stalling.
-        private var writeStarted: SuspendingClock.Instant?
-
-        func beginWrite() {
-            lock.withLock { writeStarted = .now }
-        }
-
-        func endWrite() {
-            lock.withLock { writeStarted = nil }
-        }
-
-        func stalled(for limit: Duration) -> Bool {
-            lock.withLock {
-                guard let writeStarted else { return false }
-                return writeStarted.duration(to: .now) >= limit
-            }
-        }
-    }
-
-    private func writeWatchdog(for connection: NWConnection, state: WriteWatchdogState) -> DispatchSourceTimer {
+    private func writeWatchdog(
+        for connection: NWConnection,
+        writeStarted: OSAllocatedUnfairLock<SuspendingClock.Instant?>
+    ) -> DispatchSourceTimer {
         let timer = DispatchSource.makeTimerSource(queue: work)
         let stallMillis = Int(stallLimit.components.seconds * 1_000 + stallLimit.components.attoseconds / 1_000_000_000_000_000)
         let tick = DispatchTimeInterval.milliseconds(max(10, stallMillis / 5))
         timer.schedule(deadline: .now() + tick, repeating: tick)
         timer.setEventHandler { [weak self, weak connection] in
-            guard let self, state.stalled(for: stallLimit) else { return }
+            guard let self else { return }
+            let stalled = writeStarted.withLock { $0.map { $0.duration(to: .now) >= stallLimit } ?? false }
+            guard stalled else { return }
             if !retainsBlockedWrite() {
                 PlaybackDiagnostics.shared.record(.receiverWriteTimedOut, stream: traceID)
                 playbackLog.notice("Stream \(self.traceID, privacy: .public) receiver write timed out during playback.")

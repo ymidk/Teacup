@@ -269,12 +269,7 @@ struct ServerTransportError: LocalizedError {
     }
 }
 
-struct UncheckedSendableBox<Value>: @unchecked Sendable {
-    let value: Value
-    init(_ value: Value) { self.value = value }
-}
-
-private final class DecodedImageBox: @unchecked Sendable {
+private final class DecodedImageBox: Sendable {
     let cgImage: CGImage
     init(_ cgImage: CGImage) { self.cgImage = cgImage }
 }

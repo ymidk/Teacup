@@ -662,7 +662,7 @@ import SwiftUI
                 if status == .failed {
                     guard self.player.currentItem === observed else { return }
                     self.dispatch(.localItemFailed(token: token))
-                } else if let info = await Self.loadAudioStreamInfo(for: UncheckedSendableBox(observed.asset)) {
+                } else if let info = await Self.loadAudioStreamInfo(for: observed.asset) {
                     guard self.macCurrentItem === observed, self.renderer == nil else { return }
                     let local = self.current?.localURL
                     let format = local == nil ? info.codec : self.sourceDetails?.format ?? info.codec
@@ -699,11 +699,10 @@ import SwiftUI
     private func configureEqualizer(for item: AVPlayerItem) {
         let gains = equalizerGains, revision = equalizerRevision
         guard equalizerEnabled, gains.contains(where: { $0 != 0 }) else { item.audioMix = nil; return }
-        let assetBox = UncheckedSendableBox(item.asset)
         Task { @MainActor in
-            guard let mix = await Self.makeEqualizerMix(for: assetBox, gains: gains),
+            guard let mix = await Self.makeEqualizerMix(for: item.asset, gains: gains),
                   equalizerRevision == revision else { return }
-            item.audioMix = mix.value
+            item.audioMix = mix
         }
     }
 
@@ -851,10 +850,8 @@ import SwiftUI
         )
     }
 
-    nonisolated private static func makeEqualizerMix(
-        for asset: UncheckedSendableBox<AVAsset>, gains: [Double]
-    ) async -> UncheckedSendableBox<AVMutableAudioMix>? {
-        guard let tracks = try? await asset.value.loadTracks(withMediaType: .audio), !tracks.isEmpty else { return nil }
+    private static func makeEqualizerMix(for asset: AVAsset, gains: [Double]) async -> AVMutableAudioMix? {
+        guard let tracks = try? await asset.loadTracks(withMediaType: .audio), !tracks.isEmpty else { return nil }
         let inputs = tracks.compactMap { track -> AVAudioMixInputParameters? in
             guard let tap = EqualizerTap(gains).makeTap() else { return nil }
             let input = AVMutableAudioMixInputParameters(track: track)
@@ -864,13 +861,11 @@ import SwiftUI
         guard !inputs.isEmpty else { return nil }
         let mix = AVMutableAudioMix()
         mix.inputParameters = inputs
-        return UncheckedSendableBox(mix)
+        return mix
     }
 
-    nonisolated private static func loadAudioStreamInfo(
-        for asset: UncheckedSendableBox<AVAsset>
-    ) async -> (codec: String?, kbps: Int?)? {
-        guard let audio = try? await asset.value.loadTracks(withMediaType: .audio).first else { return nil }
+    private static func loadAudioStreamInfo(for asset: AVAsset) async -> (codec: String?, kbps: Int?)? {
+        guard let audio = try? await asset.loadTracks(withMediaType: .audio).first else { return nil }
         let descriptions = try? await audio.load(.formatDescriptions)
         let estimatedRate = try? await audio.load(.estimatedDataRate)
         let codec = descriptions?.first.flatMap { AudioStreamDetails.codec(CMFormatDescriptionGetMediaSubType($0)) }
