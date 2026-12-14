@@ -234,6 +234,7 @@ import SwiftUI
     private var endObserver: NSObjectProtocol?
     private var itemObserver: NSKeyValueObservation?
     private var playbackObserver: NSKeyValueObservation?
+    private var rateObserver: NSKeyValueObservation?
     @Published private var audioLevels: (request: WaveformRequest, trace: AudioLevelTrace, complete: Bool)?
     private var waveformCache: [WaveformRequest: AudioLevelTrace] = [:]
     private var waveformCacheOrder: [WaveformRequest] = []
@@ -370,7 +371,7 @@ import SwiftUI
             guard renderer == nil, !playback.capabilities.relay else { return }
             macActiveToken = token
         case .pollOutput(let token): pollDLNAOutput(token: token)
-        case .checkTransferFault: checkDLNATransferFault()
+        case .checkTransferFault(let token): checkDLNATransferFault(token: token)
         case .syncNextIfNeeded: if let device = renderer, dlna.hasQueueUpdate { Task { await updateReceiverQueue(device) } }
         case .prepareNext(let entry): if playback.capabilities.relay { prepareNextCast(entry) } else { prepareMacUpcoming(entry) }
         case .clearNext: clearMacUpcoming(); dlna.clearUpcoming()
@@ -381,7 +382,10 @@ import SwiftUI
                 await self.dlna.updateQueue(on: device)
                 self.dispatch(.commandSucceeded(token: token, commandToken: cmdToken))
             }
-        case .adoptRelayHandoff(let entryID): if let armed = dlna.armed, armed.entry.id == entryID { _ = dlna.adopt(armed) }
+        case .adoptRelayHandoff(let entryID):
+            if let armed = dlna.armed, armed.entry.id == entryID, dlna.adopt(armed) {
+                lastObservedTransferFault = .distantPast
+            }
         case .setRelayPaused(let paused): dlna.relay?.setPaused(paused)
         case .noteRelayProgress: dlna.relay?.noteReceiverProgress()
         case .prewakeReceiver: if let device = renderer { dlna.scheduleWake(device) }
@@ -550,13 +554,25 @@ import SwiftUI
                                                        isActivelyPlaying: status == .playing))
             }
         }
+        rateObserver = player.observe(\.rate, options: [.new]) { [weak self] observed, _ in
+            guard observed.rate != 0 else { return }
+            Task { @MainActor in
+                guard let self, self.player === observed,
+                      self.renderer != nil || self.macCurrentItem == nil,
+                      observed.rate != 0 else { return }
+                observed.pause()
+            }
+        }
     }
 
     func stopMacOutput() {
+        player.currentItem?.cancelPendingSeeks()
         player.pause()
         clearMacUpcoming()
         itemObserver = nil
         player.removeAllItems()
+        player.replaceCurrentItem(with: nil)
+        player.pause()
         macCurrentItem = nil
         macActiveToken = nil
     }

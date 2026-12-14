@@ -289,12 +289,15 @@ extension Library {
         }
     }
 
-    func checkDLNATransferFault() {
+    func checkDLNATransferFault(token: PlaybackToken) {
         guard let relay = dlna.relay,
               let fault = PlaybackDiagnostics.shared.recentTransferFault(stream: relay.traceID,
                                                                          since: lastObservedTransferFault) else { return }
         lastObservedTransferFault = fault.time
         captureDropout(fault.trigger, at: fault.time, covering: fault.span)
+        if fault.trigger == .transferFailed {
+            dispatch(.outputTransferFailed(token: token))
+        }
     }
 
     func dropoutMark(at time: Date = .now) -> PlaybackDiagnostics.Mark? {

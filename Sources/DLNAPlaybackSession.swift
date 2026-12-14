@@ -88,6 +88,9 @@ import OSLog
     private(set) var relay: DLNARelay?
     private(set) var upcoming, armed: Upcoming?
     var interruptedPosition: Double?
+    #if TEACUP_TEST
+    var relayStallLimit: Duration = .seconds(10)
+    #endif
 
     func scheduleWake(_ device: DLNARenderer) {
         guard device.supportsDenonWake, wakeTask == nil else { return }
@@ -145,7 +148,12 @@ import OSLog
                         audio = prefetched
                     }
                 } else {
+                    #if TEACUP_TEST
+                    audio = try await DLNARelay.prepare(resource: resource, peer: device.address,
+                                                        stallLimit: self.relayStallLimit, clock: self.clock)
+                    #else
                     audio = try await DLNARelay.prepare(resource: resource, peer: device.address, clock: self.clock)
+                    #endif
                 }
                 if Task.isCancelled { audio.stop(); throw CancellationError() }
                 do {

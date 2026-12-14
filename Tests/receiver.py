@@ -17,6 +17,7 @@ from xml.sax.saxutils import escape
 SERVICE = "urn:schemas-upnp-org:service:AVTransport:1"
 DEVICE_ID = "A001AD00-ABCD-4000-8000-D00100000001"
 CANCELLATION_CASES = {"replace", "pause", "switch-output"}
+SILENT_STALL_CASES = {"silent-stall-playing", "silent-stall-timeout", "silent-stall-stopped", "silent-stall-stopped-other-uri"}
 
 
 class Renderer:
@@ -32,6 +33,49 @@ class Renderer:
         self.report_false_start = False
         self.paused = False
         self.played_old = False
+        self.frozen_position = None
+        self.stalled_state = None
+        self.stalled_uri = None
+        self.stream_sock = None
+
+    def close_stream_socket(self):
+        sock = self.stream_sock
+        self.stream_sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def open_stalled_stream(self, uri):
+        parsed = urlsplit(uri)
+        if not parsed.hostname or not parsed.port:
+            return
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16_384)
+            sock.settimeout(2.0)
+            sock.connect((parsed.hostname, parsed.port))
+            req = f"GET {parsed.path} HTTP/1.1\r\nHost: {parsed.hostname}\r\n\r\n".encode()
+            sock.sendall(req)
+            sock.recv(16_384)
+        except OSError:
+            sock.close()
+            return
+        with self.lock:
+            if self.uri != uri:
+                sock.close()
+                return
+            self.close_stream_socket()
+            self.stream_sock = sock
+
+    def freeze(self, *, state="PLAYING", clear_uri=False):
+        with self.lock:
+            pos = int(self.elapsed_seconds()) if self.started is not None else 0
+            self.frozen_position = pos
+            self.stalled_state = state
+            self.stalled_uri = "" if clear_uri else None
+            return {"position": pos}
 
     def elapsed_seconds(self):
         if self.started is None:
@@ -62,6 +106,10 @@ class Renderer:
                 self.virtual_offset = 0.0
                 self.provisional_play = False
                 self.paused = False
+                self.frozen_position = None
+                self.stalled_state = None
+                self.stalled_uri = None
+                self.close_stream_socket()
             elif action == "SetNextAVTransportURI":
                 self.next_uri = fields["NextURI"]
                 if mode in {"slow-queue-update", "slow-catalog-update", "rapid-skip-preload"} and self.next_loads == 0:
@@ -86,6 +134,18 @@ class Renderer:
                 self.virtual_offset = 0.0
                 if mode == "lost-reply" and self.plays == 1:
                     return ("sleep", 0.4), {}
+                if mode in SILENT_STALL_CASES and self.loads == 1:
+                    return ("stream-stall", self.uri), {}
+            elif action == "Seek":
+                target = fields.get("Target", "")
+                parts = target.split(":")
+                if len(parts) == 3:
+                    try:
+                        seconds = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+                        self.started = time.monotonic()
+                        self.virtual_offset = seconds
+                    except ValueError:
+                        pass
             elif action == "Pause":
                 self.paused = True
                 if mode == "slow-queue-update":
@@ -97,8 +157,14 @@ class Renderer:
                 self.stops += 1
                 self.started = None
                 self.virtual_offset = 0.0
+                self.frozen_position = None
+                self.stalled_state = None
+                self.stalled_uri = None
+                self.close_stream_socket()
             elif action == "GetTransportInfo":
                 self.polls += 1
+                if self.stalled_state is not None:
+                    return ("none", 0), {"CurrentTransportState": self.stalled_state}
                 if self.report_false_start:
                     self.report_false_start = False
                     self.paused = True
@@ -112,6 +178,10 @@ class Renderer:
                     return ("none", 0), {"CurrentTransportState": "TRANSITIONING"}
                 return ("none", 0), {"CurrentTransportState": "PLAYING" if self.started is not None or self.provisional_play else "STOPPED"}
             elif action == "GetPositionInfo":
+                if self.frozen_position is not None:
+                    elapsed = self.frozen_position
+                    uri = self.stalled_uri if self.stalled_uri is not None else self.uri
+                    return ("none", 0), {"TrackURI": uri, "RelTime": f"{elapsed // 3600:02d}:{(elapsed % 3600) // 60:02d}:{elapsed % 60:02d}", "TrackDuration": "00:00:30"}
                 elapsed = int(self.elapsed_seconds()) if self.started is not None else 0
                 if mode == "slow-position":
                     elapsed = max(0, elapsed - 4)
@@ -206,7 +276,7 @@ class DenonTelnetStub:
 
 class Fixture(BaseHTTPRequestHandler):
     denon_telnet = DenonTelnetStub()
-    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "end-clock-reset-silence", "denon-wake", "switch-loop", *CANCELLATION_CASES)}
+    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "end-clock-reset-silence", "denon-wake", "switch-loop", *CANCELLATION_CASES, *SILENT_STALL_CASES)}
 
     def log_message(self, *_):
         pass
@@ -308,6 +378,11 @@ class Fixture(BaseHTTPRequestHandler):
         elif endpoint == "stall" and mode == "stopped-handoff":
             self.renderers[mode].stall()
             self.reply("{}", "application/json")
+        elif endpoint == "freeze" and mode in SILENT_STALL_CASES:
+            qs = parse_qs(parsed.query)
+            state = qs.get("state", ["PLAYING"])[0]
+            clear_uri = qs.get("clear_uri", ["0"])[0] == "1"
+            self.reply(json.dumps(self.renderers[mode].freeze(state=state, clear_uri=clear_uri)), "application/json")
         elif endpoint == "description":
             self.reply(
                 f"<root><device><friendlyName>Test Receiver</friendlyName><UDN>uuid:{DEVICE_ID}</UDN>"
@@ -334,6 +409,8 @@ class Fixture(BaseHTTPRequestHandler):
             time.sleep(delay)
         elif wait_kind == "gate":
             self.renderers[mode].wait_gate(delay)
+        elif wait_kind == "stream-stall":
+            self.renderers[mode].open_stalled_stream(delay)
         body = "".join(f"<{key}>{escape(value)}</{key}>" for key, value in response.items())
         self.reply(
             '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>'

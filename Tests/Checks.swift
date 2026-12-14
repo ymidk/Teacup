@@ -254,6 +254,9 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("outputSwitchingIntegrationCheck") { try await outputSwitchingIntegrationCheck(origin) },
             CheckCase("dlnaLocalSilenceCheck") { try await dlnaLocalSilenceCheck(origin) },
             CheckCase("macTestAudioMutedCheck") { try await macTestAudioMutedCheck() },
+            CheckCase("dlnaSilentStallFrozenPlayingCheck") { try await dlnaSilentStallFrozenPlayingCheck(origin) },
+            CheckCase("dlnaSilentStallTransferTimeoutCheck") { try await dlnaSilentStallTransferTimeoutCheck(origin) },
+            CheckCase("dlnaSilentStallStoppedCheck") { try await dlnaSilentStallStoppedCheck(origin) },
             CheckCase(parallel: "equalizerTapSafetyCheck") { try equalizerTapSafetyCheck() },
             CheckCase(parallel: "collaborationCreditsCheck") { try collaborationCreditsCheck() },
             CheckCase(parallel: "collaborationLyricsCheck") { try await collaborationLyricsCheck() },
@@ -1489,6 +1492,163 @@ func release(_ origin: URL, route: String) async throws {
         try require(!prod.macAudioPlayer.isMuted && prod.macAudioPlayer.volume > 0,
                     "Production audioOutputEnabled path must keep AVPlayer unmuted.")
         print("Test builds mute every Library AVPlayer across Mac playback, crossfade, volume, and ReplayGain.")
+    }
+
+    struct FreezeResult: Decodable, Sendable { let position: Int }
+
+    static func freeze(_ origin: URL, route: String, state: String = "PLAYING", clearURI: Bool = false) async throws -> Int {
+        var components = URLComponents(url: origin.appendingPathComponent(route).appendingPathComponent("freeze"),
+                                       resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "clear_uri", value: clearURI ? "1" : "0")
+        ]
+        let (body, _) = try await URLSession.shared.data(from: components.url!)
+        return try JSONDecoder().decode(FreezeResult.self, from: body).position
+    }
+
+    @MainActor static func dlnaSilentStallFrozenPlayingCheck(_ origin: URL) async throws {
+        let route = "silent-stall-playing"
+        let testClock = TestClock()
+        let receiver = try await renderer(origin, route: route)
+        let library = Library(clock: testClock)
+        defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        library.files = [Track(id: flac.absoluteString, title: "Stalling Track", duration: 30)]
+        library.addDiscoveredOutput(receiver)
+        library.selectOutput(receiver)
+        library.play(library.files)
+
+        let cruising = try await drive(testClock, origin: origin, route: route) {
+            library.playing && library.position >= 6
+        }
+        try require(cruising, "Fixture cast must reach mid-track playback before freezing.")
+
+        let frozenPos = Double(try await freeze(origin, route: route, state: "PLAYING"))
+        let frozenAt = testClock.now
+        let interrupted = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(15)) {
+            !library.playing && library.notice != nil
+        }
+        let expectedNotice = "\(receiver.name) stopped at \(clock(frozenPos)). Press Play to resume."
+        try require(interrupted && !library.playing && library.playback.interruptedPosition == frozenPos
+                    && library.position == frozenPos && library.notice == expectedNotice
+                    && frozenAt.duration(to: testClock.now) <= .seconds(12),
+                    "Frozen PLAYING RelTime must interrupt at \(clock(frozenPos)) with notice; got playing=\(library.playing), pos=\(library.position), int=\(String(describing: library.playback.interruptedPosition)), notice=\(String(describing: library.notice)).")
+
+        // Subsequent frozen PLAYING polls must NOT flip Teacup back to playing.
+        _ = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(6)) { false }
+        try require(!library.playing && library.playback.interruptedPosition == frozenPos && library.notice == expectedNotice,
+                    "Continued frozen PLAYING samples must keep the session interrupted.")
+
+        // Pressing Play restarts from the interrupted position.
+        library.toggle()
+        let resumed = try await drive(testClock, origin: origin, route: route) {
+            library.playing && !library.outputBusy
+        }
+        let count = try await counts(origin, route: route)
+        try require(resumed && library.playing && library.notice == nil && library.position >= frozenPos
+                    && count.loads == 2 && count.plays == 2,
+                    "Play after silent stall must restart the track from \(clock(frozenPos)).")
+        print("Silent DLNA stall (frozen PLAYING RelTime) interrupts and resumes cleanly.")
+    }
+
+    @MainActor static func dlnaSilentStallTransferTimeoutCheck(_ origin: URL) async throws {
+        let route = "silent-stall-timeout"
+        let testClock = TestClock()
+        let receiver = try await renderer(origin, route: route)
+        let library = Library(clock: testClock)
+        library.dlna.relayStallLimit = .milliseconds(250)
+        defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        library.files = [Track(id: flac.absoluteString, title: "Timeout Track", duration: 30)]
+        library.addDiscoveredOutput(receiver)
+        library.selectOutput(receiver)
+        library.play(library.files)
+
+        let playing = try await drive(testClock, origin: origin, route: route) {
+            library.playing && library.position >= 4
+        }
+        try require(playing, "Fixture cast must be playing before simulating relay timeout.")
+        guard let traceID = library.dlna.relay?.traceID else {
+            throw CheckFailure("Expected active DLNARelay during playback.")
+        }
+
+        let beforeFreeze = Date.now
+        let frozenPos = Double(try await freeze(origin, route: route, state: "PLAYING"))
+        // Take 1 poll so lastRawPosition matches frozenPos (well below the 5-poll frozen-RelTime threshold).
+        let pollsBefore = try await counts(origin, route: route).polls
+        _ = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(2)) {
+            try await counts(origin, route: route).polls > pollsBefore
+        }
+
+        // Wait for the real DLNARelay writeWatchdog to time out and drop the stalled TCP connection.
+        let timedOut = try await waitUntil(timeout: .seconds(3)) {
+            PlaybackDiagnostics.shared.recentTransferFault(stream: traceID, since: beforeFreeze)?.trigger == .transferFailed
+        }
+        try require(timedOut, "DLNARelay writeWatchdog must record .receiverWriteTimedOut when the receiver stops reading.")
+
+        // One poll timer tick must deliver .outputTransferFailed and interrupt immediately (before 5 stalled polls).
+        let interrupted = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(2)) {
+            !library.playing && library.notice != nil
+        }
+        let expectedNotice = "\(receiver.name) stopped at \(clock(frozenPos)). Press Play to resume."
+        try require(interrupted && !library.playing && library.playback.interruptedPosition == frozenPos
+                    && library.position == frozenPos && library.notice == expectedNotice,
+                    "Relay write timeout must interrupt playback immediately at \(clock(frozenPos)); got playing=\(library.playing), pos=\(library.position), int=\(String(describing: library.playback.interruptedPosition)), notice=\(String(describing: library.notice)).")
+
+        library.toggle()
+        let resumed = try await drive(testClock, origin: origin, route: route) {
+            library.playing && !library.outputBusy
+        }
+        try require(resumed && library.playing && library.notice == nil && library.position >= frozenPos,
+                    "Play after relay write timeout must restart from \(clock(frozenPos)).")
+        print("DLNA relay write timeout interrupts playback immediately and resumes cleanly.")
+    }
+
+    @MainActor static func dlnaSilentStallStoppedCheck(_ origin: URL) async throws {
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        for (route, clearURI) in [("silent-stall-stopped", false), ("silent-stall-stopped-other-uri", true)] {
+            let testClock = TestClock()
+            let receiver = try await renderer(origin, route: route)
+            let library = Library(clock: testClock)
+            defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+            library.files = [Track(id: flac.absoluteString, title: "Stopped Track", duration: 30)]
+            library.addDiscoveredOutput(receiver)
+            library.selectOutput(receiver)
+            library.play(library.files)
+
+            let playing = try await drive(testClock, origin: origin, route: route) {
+                library.playing && library.position >= 6
+            }
+            try require(playing, "Fixture cast must reach mid-track playback for \(route).")
+            let lastRaw: Double = {
+                if case .active(let session) = library.playback.phase, let raw = session.polling?.lastRawPosition {
+                    return raw
+                }
+                return library.position
+            }()
+            let frozenPos = Double(try await freeze(origin, route: route, state: "STOPPED", clearURI: clearURI))
+            let expectedPos = clearURI ? lastRaw : max(lastRaw, frozenPos)
+
+            let interrupted = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(10)) {
+                !library.playing && library.notice != nil
+            }
+            let expectedNotice = "\(receiver.name) stopped at \(clock(expectedPos)). Press Play to resume."
+            try require(interrupted && !library.playing && library.playback.interruptedPosition == expectedPos
+                        && library.position == expectedPos && library.notice == expectedNotice,
+                        "Mid-track STOPPED (\(route)) must interrupt at \(clock(expectedPos)); got playing=\(library.playing), pos=\(library.position), int=\(String(describing: library.playback.interruptedPosition)), notice=\(String(describing: library.notice)).")
+
+            library.toggle()
+            let resumed = try await drive(testClock, origin: origin, route: route) {
+                library.playing && !library.outputBusy
+            }
+            try require(resumed && library.playing && library.notice == nil && library.position >= expectedPos,
+                        "Play after STOPPED (\(route)) must restart from \(clock(expectedPos)).")
+        }
+        print("Mid-track DLNA STOPPED (same URI and cleared URI) interrupts and resumes cleanly.")
     }
 
     static func equalizerTapSafetyCheck() throws {

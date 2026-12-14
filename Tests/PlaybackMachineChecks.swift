@@ -8,6 +8,7 @@ enum PlaybackMachineChecks {
         CheckCase(parallel: "playbackMachineFinalIntentProperty") { try finalIntentProperty() },
         CheckCase(parallel: "playbackMachineOutputSwitchProperty") { try outputSwitchSequenceProperty() },
         CheckCase(parallel: "playbackMachineMacTrackEndProperty") { try macNaturalEndProperty() },
+        CheckCase(parallel: "playbackMachineStalledPlayingProperty") { try stalledPlayingProperty() },
     ]
 
     // MARK: - Shared Helpers & Invariant Oracle
@@ -221,6 +222,7 @@ enum PlaybackMachineChecks {
         case outputStopCompleted(stale: Bool)
         case sample(staleToken: Bool, stateIdx: Int, streamIdx: Int, position: Double, sampleAgeMs: Int, hasQueueUpdate: Bool)
         case pollFailed(stale: Bool)
+        case transferFailed(stale: Bool)
         case localTick(stale: Bool, position: Double)
         case localControl(stale: Bool, playing: Bool)
         case localFailed(stale: Bool)
@@ -253,6 +255,7 @@ enum PlaybackMachineChecks {
             case .sample(let st, let si, let uri, let pos, let age, let q):
                 "sample(stale:\(st), st:\(si), uri:\(uri), pos:\(Int(pos)), age:\(age)ms, q:\(q))"
             case .pollFailed(let st): "pollFail(stale:\(st))"
+            case .transferFailed(let st): "transferFail(stale:\(st))"
             case .localTick(let st, let pos): "localTick(stale:\(st), pos:\(Int(pos)))"
             case .localControl(let st, let p): "localCtrl(stale:\(st), playing:\(p))"
             case .localFailed(let st): "localFail(stale:\(st))"
@@ -295,6 +298,7 @@ enum PlaybackMachineChecks {
                 .sample(staleToken: a.0, stateIdx: a.1, streamIdx: b.0, position: b.1, sampleAgeMs: c.0, hasQueueUpdate: c.1)
             }),
             (3, Gen.bool(trueProbability: 0.35).map { .pollFailed(stale: $0) }),
+            (3, Gen.bool(trueProbability: 0.35).map { .transferFailed(stale: $0) }),
             (4, Gen.zip(Gen.bool(trueProbability: 0.35), Gen.double(in: -2...180)).map { .localTick(stale: $0, position: $1) }),
             (3, Gen.zip(Gen.bool(trueProbability: 0.35), Gen.bool()).map { .localControl(stale: $0, playing: $1) }),
             (2, Gen.bool(trueProbability: 0.35).map { .localFailed(stale: $0) }),
@@ -416,6 +420,11 @@ enum PlaybackMachineChecks {
                 case .pollFailed(let stale):
                     isGuaranteedStale = stale
                     let ev = PlaybackEvent.outputPollFailed(token: pickToken(stale: stale))
+                    lastAdapterEvent = ev
+                    event = ev
+                case .transferFailed(let stale):
+                    isGuaranteedStale = stale
+                    let ev = PlaybackEvent.outputTransferFailed(token: pickToken(stale: stale))
                     lastAdapterEvent = ev
                     event = ev
                 case .localTick(let stale, let pos):
@@ -915,5 +924,165 @@ enum PlaybackMachineChecks {
         }
         try require(endEffects.contains { if case .stopOutput = $0 { return true }; return false },
                     "Natural track end at queue tail must emit .stopOutput.")
+    }
+
+    // MARK: - 7. Silent Receiver Stall Property (Consecutive Frozen PLAYING/TRANSITIONING Samples)
+
+    private struct StallCase: Sendable, CustomStringConvertible {
+        let position: Int
+        let useTransitioning: Bool
+        let preStallCruiseTicks: Int
+        let seekBeforeStall: Bool
+        let postInterruptPolls: Int
+
+        var description: String {
+            "pos=\(position)s, transitioning=\(useTransitioning), cruise=\(preStallCruiseTicks), seekFirst=\(seekBeforeStall), postPolls=\(postInterruptPolls)"
+        }
+    }
+
+    static func stalledPlayingProperty() throws {
+        let stallLimit = 5
+        let gen = Gen.zip(
+            Gen.int(in: 2...120),
+            Gen.bool(trueProbability: 0.3),
+            Gen.int(in: 0...2),
+            Gen.bool(trueProbability: 0.35),
+            Gen.int(in: 1...4)
+        ).map {
+            StallCase(position: $0, useTransitioning: $1, preStallCruiseTicks: $2,
+                      seekBeforeStall: $3, postInterruptPolls: $4)
+        }
+
+        try forAll("playbackMachineStalledPlayingProperty", iterations: 250, gen) { c in
+            var state = PlaybackState()
+            var now = ContinuousClock.now
+            _ = reduce(&state, .selectOutput(denonDLNA, prewake: false, hasPendingCleanup: false, playedOnPrevious: false), now: now)
+            _ = reduce(&state, .request(.catalog([catalog[1]], index: 0, openQueue: false)), now: now)
+            guard let token = state.activeToken else { throw CheckFailure("Expected starting token.") }
+
+            let startSample = DLNAPlaybackSample(state: "PLAYING", trackURI: streamA.absoluteString,
+                                                 position: Double(c.position - 1), duration: 150, sampledAt: now)
+            _ = reduce(&state, .startConfirmed(token: token, stream: streamA, sample: startSample, resumed: true), now: now)
+
+            // One advancing sample to establish steady playback (and cruising when pos >= 5).
+            now = now.advanced(by: .seconds(1))
+            let steadySample = DLNAPlaybackSample(state: "PLAYING", trackURI: streamA.absoluteString,
+                                                  position: Double(c.position), duration: 150, sampledAt: now)
+            _ = reduce(&state, .outputSampled(token: token, sample: steadySample, armedEntry: nil, armedStream: nil, hasQueueUpdate: false), now: now)
+            try require(state.isPlaying, "Advancing PLAYING sample must keep session playing.")
+
+            // Optional seek settling: frozen samples while seekIntent is active must NOT false-trigger.
+            var stallPos = Double(c.position)
+            if c.seekBeforeStall {
+                let target = Double(min(130, c.position + 10))
+                _ = reduce(&state, .seek(target), now: now)
+                if case .active(let s) = state.phase, let cmd = s.pendingCommand {
+                    _ = reduce(&state, .commandSucceeded(token: token, commandToken: cmd.token), now: now)
+                }
+                // Receiver still reporting old position during the 3s seek settling window.
+                for _ in 0..<2 {
+                    now = now.advanced(by: .seconds(1))
+                    let settling = DLNAPlaybackSample(state: "PLAYING", trackURI: streamA.absoluteString,
+                                                      position: Double(c.position), duration: 150, sampledAt: now)
+                    let fx = reduce(&state, .outputSampled(token: token, sample: settling, armedEntry: nil, armedStream: nil, hasQueueUpdate: false), now: now)
+                    try assertInvariants(state, effects: fx, context: "seek settling")
+                    try require(state.isPlaying, "Stall detector must not false-trigger while seek intent is settling.")
+                }
+                // Seek settles at target.
+                now = now.advanced(by: .seconds(1))
+                stallPos = target
+                let settled = DLNAPlaybackSample(state: "PLAYING", trackURI: streamA.absoluteString,
+                                                 position: stallPos, duration: 150, sampledAt: now)
+                _ = reduce(&state, .outputSampled(token: token, sample: settled, armedEntry: nil, armedStream: nil, hasQueueUpdate: false), now: now)
+                try require(state.isPlaying && state.expectedSeekPosition == nil, "Seek must settle while staying playing.")
+            }
+
+            // Optional cruise ticks before the receiver poll discovers the freeze.
+            for _ in 0..<c.preStallCruiseTicks {
+                now = now.advanced(by: .seconds(1))
+                _ = reduce(&state, .timerFired(.poll(token)), now: now)
+            }
+
+            // Fewer than stallLimit frozen samples followed by 1 advancing sample must NOT interrupt.
+            for _ in 0..<(stallLimit - 1) {
+                now = now.advanced(by: .seconds(1))
+                let pausedClock = DLNAPlaybackSample(state: "PLAYING", trackURI: streamA.absoluteString,
+                                                     position: stallPos, duration: 150, sampledAt: now)
+                _ = reduce(&state, .outputSampled(token: token, sample: pausedClock, armedEntry: nil, armedStream: nil, hasQueueUpdate: false), now: now)
+                try require(state.isPlaying, "Must not interrupt before \(stallLimit) consecutive stalled polls.")
+            }
+            now = now.advanced(by: .seconds(1))
+            stallPos += 1
+            let resumedClock = DLNAPlaybackSample(state: "PLAYING", trackURI: streamA.absoluteString,
+                                                  position: stallPos, duration: 150, sampledAt: now)
+            _ = reduce(&state, .outputSampled(token: token, sample: resumedClock, armedEntry: nil, armedStream: nil, hasQueueUpdate: false), now: now)
+            try require(state.isPlaying, "Advancing sample must reset the stall counter.")
+
+            // Now feed stallLimit consecutive frozen samples with no seek/transport intent pending.
+            let stalledState = c.useTransitioning ? "TRANSITIONING" : "PLAYING"
+            var interruptEffects: [PlaybackEffect] = []
+            for _ in 0..<stallLimit {
+                now = now.advanced(by: .seconds(1))
+                let frozen = DLNAPlaybackSample(state: stalledState, trackURI: streamA.absoluteString,
+                                                position: stallPos, duration: 150, sampledAt: now)
+                interruptEffects = reduce(&state, .outputSampled(token: token, sample: frozen, armedEntry: nil, armedStream: nil, hasQueueUpdate: false), now: now)
+                try assertInvariants(state, effects: interruptEffects, context: "stalled sample")
+            }
+
+            try require(!state.isPlaying && state.interruptedPosition == stallPos && state.position == stallPos,
+                        "After \(stallLimit) consecutive frozen \(stalledState) samples, session must leave .playing and enter .interrupted(at: \(stallPos)).")
+            let expectedNotice = "\(denonDLNA.name) stopped at \(clock(stallPos)). Press Play to resume."
+            let emittedNotice = interruptEffects.contains { effect in
+                if case .setNotice(expectedNotice) = effect { return true }
+                return false
+            }
+            try require(emittedNotice, "Interrupting on stall must emit notice '\(expectedNotice)'.")
+
+            // Additional frozen PLAYING samples must NOT flip the interrupted session back to .playing.
+            for _ in 0..<c.postInterruptPolls {
+                now = now.advanced(by: .seconds(3))
+                let stillFrozen = DLNAPlaybackSample(state: "PLAYING", trackURI: streamA.absoluteString,
+                                                     position: stallPos, duration: 150, sampledAt: now)
+                let postFx = reduce(&state, .outputSampled(token: token, sample: stillFrozen, armedEntry: nil, armedStream: nil, hasQueueUpdate: false), now: now)
+                try assertInvariants(state, effects: postFx, context: "post-interrupt frozen sample")
+                try require(!state.isPlaying && state.interruptedPosition == stallPos,
+                            "Frozen PLAYING sample while interrupted must not resume playing.")
+            }
+
+            // Pressing Play restarts from the exact interrupted position.
+            let restartEffects = reduce(&state, .toggle(), now: now)
+            try assertInvariants(state, effects: restartEffects, context: "restart from interrupted")
+            if case .starting(let starting) = state.phase {
+                try require(starting.resumeAt == stallPos, "Play from interrupted must resume at \(stallPos), got \(starting.resumeAt).")
+            } else {
+                throw CheckFailure("Play from interrupted must enter .starting, got \(state.phase).")
+            }
+
+            // Also verify .outputTransferFailed interrupts immediately at lastRawPosition (even while cruising)
+            // and ignores stale tokens.
+            var tfState = PlaybackState()
+            var tfNow = ContinuousClock.now
+            _ = reduce(&tfState, .selectOutput(denonDLNA, prewake: false, hasPendingCleanup: false, playedOnPrevious: false), now: tfNow)
+            _ = reduce(&tfState, .request(.catalog([catalog[1]], index: 0, openQueue: false)), now: tfNow)
+            guard let tfToken = tfState.activeToken else { throw CheckFailure("Expected starting token.") }
+            let tfStart = DLNAPlaybackSample(state: "PLAYING", trackURI: streamA.absoluteString,
+                                             position: Double(c.position - 1), duration: 150, sampledAt: tfNow)
+            _ = reduce(&tfState, .startConfirmed(token: tfToken, stream: streamA, sample: tfStart, resumed: true), now: tfNow)
+            tfNow = tfNow.advanced(by: .seconds(1))
+            let tfSteady = DLNAPlaybackSample(state: "PLAYING", trackURI: streamA.absoluteString,
+                                              position: Double(c.position), duration: 150, sampledAt: tfNow)
+            _ = reduce(&tfState, .outputSampled(token: tfToken, sample: tfSteady, armedEntry: nil, armedStream: nil, hasQueueUpdate: false), now: tfNow)
+            for _ in 0..<c.preStallCruiseTicks {
+                tfNow = tfNow.advanced(by: .seconds(1))
+                _ = reduce(&tfState, .timerFired(.poll(tfToken)), now: tfNow)
+            }
+            let staleEffects = reduce(&tfState, .outputTransferFailed(token: PlaybackToken(rawValue: 999_999)), now: tfNow)
+            try require(staleEffects.isEmpty && tfState.isPlaying, "Stale outputTransferFailed must be ignored.")
+            let tfEffects = reduce(&tfState, .outputTransferFailed(token: tfToken), now: tfNow)
+            try assertInvariants(tfState, effects: tfEffects, context: "outputTransferFailed")
+            let expectedTFPos = Double(c.position)
+            try require(!tfState.isPlaying && tfState.interruptedPosition == expectedTFPos && tfState.position == expectedTFPos,
+                        "outputTransferFailed must interrupt at last confirmed position \(expectedTFPos), not cruised \(tfState.position).")
+        }
     }
 }
