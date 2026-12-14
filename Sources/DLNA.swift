@@ -1451,7 +1451,7 @@ final class DLNARelay: @unchecked Sendable {
             return
         }
         var headers = ["Accept-Ranges": "bytes", "Content-Length": String(bytes.count)]
-        if range != nil { headers["Content-Range"] = "bytes \(bytes.start)-\(bytes.start + bytes.count - 1)/\(length)" }
+        if range != nil { headers["Content-Range"] = "bytes \(bytes.start)-\(bytes.last)/\(length)" }
         try await writeHeader(range == nil ? "200 OK" : "206 Partial Content", headers, to: connection)
         guard !head else { return }
         lock.withLock {
@@ -1460,7 +1460,7 @@ final class DLNARelay: @unchecked Sendable {
         }
         defer { lock.withLock { audioConnections -= 1 } }
         var offset = bytes.start
-        let endOffset = bytes.start + bytes.count
+        let endOffset = bytes.end
         var lastSlowRead: ContinuousClock.Instant?
         var lastSlowWrite: ContinuousClock.Instant?
         let writeState = WriteWatchdogState()
@@ -1667,25 +1667,33 @@ final class DLNARelay: @unchecked Sendable {
     }
 }
 
-struct ByteSpan {
+struct ByteSpan: Equatable, Sendable {
     let start: UInt64
     let count: UInt64
+    var last: UInt64 { start + count - 1 }
+    var end: UInt64 { start + count }
+
+    private static func decimal(_ text: Substring) -> UInt64? {
+        guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return UInt64(text)
+    }
 
     init?(range: String?, length: UInt64) {
+        guard length > 0 else { return nil }
         guard let range else { self.start = 0; self.count = length; return }
-        guard length > 0, range.hasPrefix("bytes=") else { return nil }
+        guard range.hasPrefix("bytes=") else { return nil }
         let fields = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
         guard fields.count == 2 else { return nil }
         if fields[0].isEmpty {
-            guard let suffix = UInt64(fields[1]), suffix > 0 else { return nil }
+            guard let suffix = Self.decimal(fields[1]), suffix > 0 else { return nil }
             count = min(suffix, length)
             start = length - count
         } else {
-            guard let from = UInt64(fields[0]), from < length else { return nil }
+            guard let from = Self.decimal(fields[0]), from < length else { return nil }
             let to: UInt64
             if fields[1].isEmpty { to = length - 1 }
             else {
-                guard let last = UInt64(fields[1]), last >= from else { return nil }
+                guard let last = Self.decimal(fields[1]), last >= from else { return nil }
                 to = min(last, length - 1)
             }
             start = from

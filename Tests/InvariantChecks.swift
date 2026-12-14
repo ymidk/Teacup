@@ -591,4 +591,93 @@ enum InvariantChecks {
             }
         }
     }
+
+    // MARK: - ByteSpan
+
+    static func byteSpanChecks() throws {
+        // Counterexample 4a: empty length must not construct a 0-byte ByteSpan.
+        try require(ByteSpan(range: nil, length: 0) == nil,
+                    "ByteSpan(range: nil, length: 0) must return nil so every ByteSpan is non-empty.")
+
+        // Counterexample 4b: signed range digits like '+0' or '+5' violate RFC 9110 byte-range-spec.
+        for bad in ["bytes=+0-5", "bytes=0-+5", "bytes=-+5", "bytes=+0-", "bytes= 0-5", "bytes=0-5 ",
+                    "bytes=-", "bytes=-0", "bytes=0-1,2-3", "items=0-5", "bytes=", "bytes=0--5"] {
+            try require(ByteSpan(range: bad, length: 100) == nil,
+                        "Malformed Range '\(bad)' must be rejected.")
+        }
+
+        // Exhaustive check over all lengths 0...12 and all bounded closed/open/suffix ranges.
+        func assertSpan(_ span: ByteSpan, length: UInt64, ctx: String) throws {
+            try require(span.count >= 1, "\(ctx): count must be >= 1.")
+            try require(span.start < length, "\(ctx): start must be < length.")
+            try require(span.last == span.start + span.count - 1 && span.last < length,
+                        "\(ctx): last out of bounds.")
+            try require(span.end == span.start + span.count && span.end <= length,
+                        "\(ctx): end out of bounds.")
+            let roundTripped = ByteSpan(range: "bytes=\(span.start)-\(span.last)", length: length)
+            try require(roundTripped == span, "\(ctx): explicit range round-trip mismatch.")
+        }
+
+        for length: UInt64 in 0...12 {
+            let full = ByteSpan(range: nil, length: length)
+            if length == 0 {
+                try require(full == nil, "length 0 must yield nil full span.")
+            } else {
+                guard let full else { throw CheckFailure("length \(length) must yield full span.") }
+                try require(full.start == 0 && full.count == length, "Full span mismatch for length \(length).")
+                try assertSpan(full, length: length, ctx: "full len=\(length)")
+            }
+            for suffix: UInt64 in 0...14 {
+                let s = ByteSpan(range: "bytes=-\(suffix)", length: length)
+                if length == 0 || suffix == 0 {
+                    try require(s == nil, "Suffix -\(suffix) len=\(length) must be nil.")
+                } else {
+                    guard let s else { throw CheckFailure("Suffix -\(suffix) len=\(length) must succeed.") }
+                    let expectedCount = min(suffix, length)
+                    try require(s.count == expectedCount && s.start == length - expectedCount,
+                                "Suffix -\(suffix) len=\(length) wrong bounds.")
+                    try assertSpan(s, length: length, ctx: "suffix -\(suffix) len=\(length)")
+                }
+            }
+            for from: UInt64 in 0...14 {
+                let open = ByteSpan(range: "bytes=\(from)-", length: length)
+                if from >= length {
+                    try require(open == nil, "Open \(from)- len=\(length) must be nil.")
+                } else {
+                    guard let open else { throw CheckFailure("Open \(from)- len=\(length) must succeed.") }
+                    try require(open.start == from && open.end == length, "Open \(from)- len=\(length) wrong bounds.")
+                    try assertSpan(open, length: length, ctx: "open \(from)- len=\(length)")
+                }
+                for to: UInt64 in 0...14 {
+                    let closed = ByteSpan(range: "bytes=\(from)-\(to)", length: length)
+                    if from >= length || to < from {
+                        try require(closed == nil, "Closed \(from)-\(to) len=\(length) must be nil.")
+                    } else {
+                        guard let closed else { throw CheckFailure("Closed \(from)-\(to) len=\(length) must succeed.") }
+                        let expectedEnd = min(to, length - 1) + 1
+                        try require(closed.start == from && closed.end == expectedEnd,
+                                    "Closed \(from)-\(to) len=\(length) wrong bounds.")
+                        try assertSpan(closed, length: length, ctx: "closed \(from)-\(to) len=\(length)")
+                    }
+                }
+            }
+        }
+
+        // UInt64.max overflow safety checks.
+        let maxLen = UInt64.max
+        guard let maxFull = ByteSpan(range: nil, length: maxLen),
+              let maxOpen = ByteSpan(range: "bytes=0-", length: maxLen),
+              let maxClosed = ByteSpan(range: "bytes=0-\(maxLen)", length: maxLen),
+              let maxSuffix = ByteSpan(range: "bytes=-\(maxLen)", length: maxLen),
+              let maxTail = ByteSpan(range: "bytes=\(maxLen - 1)-\(maxLen)", length: maxLen) else {
+            throw CheckFailure("UInt64.max ByteSpan boundary cases must succeed without overflow.")
+        }
+        try require(maxFull == maxOpen && maxFull == maxClosed && maxFull == maxSuffix
+                    && maxFull.start == 0 && maxFull.count == maxLen && maxFull.last == maxLen - 1 && maxFull.end == maxLen,
+                    "UInt64.max full span bounds mismatch.")
+        try require(maxTail.start == maxLen - 1 && maxTail.count == 1 && maxTail.last == maxLen - 1 && maxTail.end == maxLen,
+                    "UInt64.max single-byte tail span bounds mismatch.")
+        try require(ByteSpan(range: "bytes=\(maxLen)-", length: maxLen) == nil,
+                    "from == UInt64.max must be out of range.")
+    }
 }
