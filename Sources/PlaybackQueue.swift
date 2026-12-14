@@ -17,11 +17,10 @@ struct PlaybackQueue: Codable, Sendable {
     }
 
     private(set) var entries: [Entry] = []
-    private(set) var currentID: UUID?
-    private var cachedCurrentIndex: Int?
-    var currentIndex: Int? { cachedCurrentIndex }
-    var firstUpcoming: Int { cachedCurrentIndex.map { $0 + 1 } ?? 0 }
-    var current: Entry? { cachedCurrentIndex.map { entries[$0] } }
+    private(set) var currentIndex: Int?
+    var currentID: UUID? { currentIndex.map { entries[$0].id } }
+    var firstUpcoming: Int { currentIndex.map { $0 + 1 } ?? 0 }
+    var current: Entry? { currentIndex.map { entries[$0] } }
 
     enum CodingKeys: String, CodingKey { case entries, currentID }
 
@@ -29,42 +28,55 @@ struct PlaybackQueue: Codable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        var seen = Set<UUID>()
         entries = try container.decode([Entry].self, forKey: .entries)
-        currentID = try container.decodeIfPresent(UUID.self, forKey: .currentID)
-        cachedCurrentIndex = currentID.flatMap { id in entries.firstIndex { $0.id == id } }
+            .filter { seen.insert($0.id).inserted }
+        let decodedID = try container.decodeIfPresent(UUID.self, forKey: .currentID)
+        currentIndex = decodedID.flatMap { id in entries.firstIndex { $0.id == id } }
     }
 
-    private mutating func refreshCurrentIndex() {
-        cachedCurrentIndex = currentID.flatMap(index(of:))
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(entries, forKey: .entries)
+        try container.encodeIfPresent(currentID, forKey: .currentID)
     }
 
     func index(of id: UUID) -> Int? { entries.firstIndex { $0.id == id } }
 
     func next(repeatMode: RepeatMode, automatic: Bool, skipping offset: Int = 0, autoplay: [Entry]) -> Entry? {
+        guard offset >= 0 else { return nil }
         if automatic && repeatMode == .one { return current }
-        let upcoming = firstUpcoming + offset
-        if entries.indices.contains(upcoming) { return entries[upcoming] }
-        if repeatMode == .all, !entries.isEmpty { return entries[upcoming % entries.count] }
+        let (upcoming, overflow) = firstUpcoming.addingReportingOverflow(offset)
+        if !overflow, entries.indices.contains(upcoming) { return entries[upcoming] }
+        if repeatMode == .all, !entries.isEmpty {
+            let count = entries.count
+            return entries[((firstUpcoming % count) + (offset % count)) % count]
+        }
+        guard !overflow else { return nil }
         let suggestion = upcoming - entries.count
         return repeatMode == .off && autoplay.indices.contains(suggestion) ? autoplay[suggestion] : nil
     }
 
-    mutating func replace(with tracks: [Track], startingAt index: Int, shuffle: Bool) {
+    @discardableResult
+    mutating func replace(with tracks: [Track], startingAt index: Int, shuffle: Bool) -> Bool {
+        guard tracks.indices.contains(index) else { return false }
         entries = tracks.map { Entry(track: $0) }
-        currentID = entries[index].id
-        cachedCurrentIndex = index
+        currentIndex = index
         if shuffle { shuffleUpcoming() }
+        return true
     }
 
     mutating func insert(_ new: [Entry], next: Bool) {
-        entries.insert(contentsOf: new, at: next ? firstUpcoming : entries.count)
+        var seen = Set(entries.map(\.id))
+        let unique = new.filter { seen.insert($0.id).inserted }
+        guard !unique.isEmpty else { return }
+        entries.insert(contentsOf: unique, at: next ? firstUpcoming : entries.count)
     }
 
     @discardableResult
     mutating func select(_ id: UUID) -> Bool {
         guard let idx = index(of: id) else { return false }
-        currentID = id
-        cachedCurrentIndex = idx
+        currentIndex = idx
         return true
     }
 
@@ -73,8 +85,10 @@ struct PlaybackQueue: Codable, Sendable {
         let boundary = firstUpcoming
         guard let source = index(of: id), source >= boundary else { return false }
         if let offset {
-            let destination = source + offset
-            guard destination >= boundary, entries.indices.contains(destination), destination != source else { return false }
+            let (destination, overflow) = source.addingReportingOverflow(offset)
+            guard !overflow, destination >= boundary, entries.indices.contains(destination), destination != source else {
+                return false
+            }
             entries.insert(entries.remove(at: source), at: destination)
         } else {
             entries.remove(at: source)
@@ -110,10 +124,10 @@ struct PlaybackQueue: Codable, Sendable {
     }
 
     mutating func removeUnavailable(_ available: (Track) -> Bool) {
+        let activeID = currentID
         var seen = Set<UUID>()
         entries = entries.filter { available($0.track) && seen.insert($0.id).inserted }
-        refreshCurrentIndex()
-        if cachedCurrentIndex == nil { currentID = nil }
+        currentIndex = activeID.flatMap(index(of:))
     }
 }
 
