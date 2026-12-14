@@ -49,6 +49,10 @@ struct Track: Codable, Identifiable, Sendable {
         guard id.hasPrefix("file:") else { return nil }
         return URL(string: id)
     }
+
+    var creditedArtists: [CreditedArtist] {
+        ArtistCredits.resolve(artists: artists, display: artist, artistId: artistId)
+    }
 }
 
 struct AudioStreamDetails: Sendable {
@@ -115,6 +119,9 @@ struct Album: Decodable, Identifiable, Hashable, Sendable {
 
     var hasReleaseType: Bool { releaseTypes?.isEmpty == false }
     var isAlbum: Bool { releaseTypes?.contains { $0.localizedCaseInsensitiveCompare("album") == .orderedSame } == true }
+    var creditedArtists: [CreditedArtist] {
+        ArtistCredits.resolve(artists: artists, display: artist, artistId: artistId)
+    }
 
     enum ArtistSection: String, CaseIterable, Identifiable {
         case album = "Albums", ep = "EPs", single = "Singles", featured = "Featured On"
@@ -154,6 +161,146 @@ struct Artist: Codable, Identifiable, Hashable, Sendable {
     let coverArt: String?
     let albumCount: Int?
     let musicBrainzId: String?
+}
+
+struct CreditedArtist: Equatable, Hashable, Identifiable, Sendable {
+    let artistID: String?
+    let name: String
+    let catalogID: UUID?
+
+    var id: String { "\(artistID ?? "")|\(name)" }
+
+    init(artistID: String? = nil, name: String, catalogID: UUID? = nil) {
+        let trimmedID = artistID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.artistID = trimmedID?.isEmpty == false ? trimmedID : nil
+        self.name = name
+        self.catalogID = catalogID
+    }
+}
+
+enum ArtistCredits {
+    /// Resolves individual credited artists from an OpenSubsonic `artists` array when present,
+    /// otherwise splits combined display strings (e.g. `"GENER8ION; Yung Lean"`, `"A feat. B"`)
+    /// without breaking single-ID artist names such as `"Simon & Garfunkel"`.
+    static func resolve(artists: [Artist]?, display: String?, artistId: String?) -> [CreditedArtist] {
+        let trimmedID = artistId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validID = trimmedID?.isEmpty == false ? trimmedID : nil
+        let trimmedDisplay = display?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validDisplay = trimmedDisplay?.isEmpty == false ? trimmedDisplay : nil
+
+        if let artists, !artists.isEmpty {
+            let cleaned = artists.compactMap { artist -> Artist? in
+                let name = artist.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { return nil }
+                return Artist(
+                    id: artist.id.trimmingCharacters(in: .whitespacesAndNewlines),
+                    name: name,
+                    coverArt: artist.coverArt,
+                    albumCount: artist.albumCount,
+                    musicBrainzId: artist.musicBrainzId
+                )
+            }
+            if cleaned.count > 1 {
+                return deduplicated(cleaned.map {
+                    CreditedArtist(artistID: $0.id, name: $0.name,
+                                   catalogID: $0.musicBrainzId.flatMap(UUID.init(uuidString:)))
+                })
+            }
+            if let only = cleaned.first {
+                // If a single `artists` entry contains an unambiguous multi-artist delimiter (e.g. ";"),
+                // split it so each collaborator is navigable.
+                let entryPieces = splitDisplay(only.name, allowAmbiguous: false)
+                if entryPieces.count > 1 {
+                    return deduplicated(entryPieces.map { CreditedArtist(artistID: nil, name: $0) })
+                }
+                // If the server only placed the primary artist in `artists` while `display` lists
+                // additional collaborators via ";" or "feat.", preserve the primary ID and map the rest.
+                if let validDisplay {
+                    let displayPieces = splitDisplay(validDisplay, allowAmbiguous: false)
+                    if displayPieces.count > 1 {
+                        let primaryNorm = ReleaseCatalog.normalizedName(only.name)
+                        return deduplicated(displayPieces.map { piece in
+                            if ReleaseCatalog.normalizedName(piece) == primaryNorm {
+                                return CreditedArtist(artistID: only.id, name: piece,
+                                                      catalogID: only.musicBrainzId.flatMap(UUID.init(uuidString:)))
+                            }
+                            return CreditedArtist(artistID: nil, name: piece)
+                        })
+                    }
+                }
+                return [CreditedArtist(artistID: only.id, name: only.name,
+                                       catalogID: only.musicBrainzId.flatMap(UUID.init(uuidString:)))]
+            }
+        }
+
+        guard let validDisplay else { return [] }
+        let pieces = splitDisplay(validDisplay, allowAmbiguous: validID == nil)
+        if pieces.count > 1 {
+            return deduplicated(pieces.map { CreditedArtist(artistID: nil, name: $0) })
+        }
+        return [CreditedArtist(artistID: validID, name: validDisplay)]
+    }
+
+    static func splitDisplay(_ raw: String, allowAmbiguous: Bool) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        // 1. Always split on semicolons (standard multi-artist delimiter, e.g. "GENER8ION; Yung Lean").
+        var segments = trimmed.components(separatedBy: ";")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let hadSemicolon = segments.count > 1
+
+        // 2. Always split on explicit featuring markers ("feat.", "feat", "ft.", "ft", "featuring").
+        let featPattern = #"(?i)\s*[\(\[]?\s*(?:\b(?:feat|ft)\b\.?|\bfeaturing\b)\s+"#
+        var hadFeat = false
+        if let regex = try? NSRegularExpression(pattern: featPattern) {
+            segments = segments.flatMap { segment -> [String] in
+                let ns = segment as NSString
+                let matches = regex.matches(in: segment, range: NSRange(location: 0, length: ns.length))
+                guard !matches.isEmpty else { return [segment] }
+                hadFeat = true
+                var parts: [String] = []
+                var cursor = 0
+                for match in matches {
+                    if match.range.location > cursor {
+                        parts.append(ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor)))
+                    }
+                    cursor = match.range.location + match.range.length
+                }
+                if cursor < ns.length {
+                    parts.append(ns.substring(from: cursor))
+                }
+                let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "()[]"))
+                return parts.map { $0.trimmingCharacters(in: trimSet) }.filter { !$0.isEmpty }
+            }
+        }
+
+        let splitAmbiguous: (String) -> [String] = { text in
+            text.components(separatedBy: ",")
+                .flatMap { $0.components(separatedBy: " & ") }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+
+        // 3. Only split on ambiguous separators (", ", " & ") when there is no single artist ID
+        //    (or for featured guests following "feat." / "ft." when not semicolon-delimited).
+        if allowAmbiguous {
+            segments = segments.flatMap(splitAmbiguous)
+        } else if hadFeat && !hadSemicolon && segments.count > 1 {
+            segments = [segments[0]] + segments.dropFirst().flatMap(splitAmbiguous)
+        }
+
+        return segments
+    }
+
+    private static func deduplicated(_ items: [CreditedArtist]) -> [CreditedArtist] {
+        var seen = Set<String>()
+        return items.filter { item in
+            let key = item.artistID.map { "id:\($0)" } ?? "name:\(ReleaseCatalog.normalizedName(item.name))"
+            return seen.insert(key).inserted
+        }
+    }
 }
 
 struct MusicPlaylist: Decodable, Identifiable, Hashable, Sendable {

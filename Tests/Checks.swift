@@ -254,6 +254,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("outputSwitchingIntegrationCheck") { try await outputSwitchingIntegrationCheck(origin) },
             CheckCase("dlnaLocalSilenceCheck") { try await dlnaLocalSilenceCheck(origin) },
             CheckCase(parallel: "equalizerTapSafetyCheck") { try equalizerTapSafetyCheck() },
+            CheckCase(parallel: "collaborationCreditsCheck") { try collaborationCreditsCheck() },
             CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
             CheckCase(parallel: "bufferedWaveformCheck", lane: "waveform") { try await bufferedWaveformCheck(origin) },
             CheckCase("denonWakeCheck") { try await denonWakeCheck(origin) },
@@ -1513,6 +1514,66 @@ func release(_ origin: URL, route: String) async throws {
         _ = runProcess(tap: resetTap, samples: &zeroBuf, frames: 2,
                        flags: kMTAudioProcessingTapFlag_EndOfStream, initialOutCount: 0)
         try require(zeroBuf.allSatisfy { $0 == 0 }, "Zero-frame EOF buffer must stay silent.")
+    }
+
+    static func collaborationCreditsCheck() throws {
+        // 1. OpenSubsonic `artists` array decoded on Track & Album maps each artist with its own ID.
+        let trackJSON = """
+        {
+          "id": "storm-2",
+          "title": "STORM II",
+          "artist": "GENER8ION; Yung Lean",
+          "artistId": "ar-gen",
+          "album": "STORM",
+          "albumId": "al-storm",
+          "artists": [
+            {"id": "ar-gen", "name": "GENER8ION"},
+            {"id": "ar-lean", "name": "Yung Lean"}
+          ]
+        }
+        """
+        let decodedTrack = try JSONDecoder().decode(Track.self, from: Data(trackJSON.utf8))
+        let trackCredits = decodedTrack.creditedArtists
+        try require(trackCredits.map(\.name) == ["GENER8ION", "Yung Lean"]
+                    && trackCredits.map(\.artistID) == ["ar-gen", "ar-lean"],
+                    "Track with OpenSubsonic artists array must map each credited artist with its ID (got \(trackCredits)).")
+
+        let stubAlbum = Album(stubFrom: decodedTrack)
+        try require(stubAlbum?.creditedArtists == trackCredits,
+                    "Album stub from Track must preserve individual credited artists.")
+
+        // 2. Combined `;` display string without `artists` array splits into separate navigable credits.
+        let semicolonOnly = Track(id: "s1", title: "STORM II", artist: "GENER8ION; Yung Lean", artistId: "ar-combined")
+        let semicolonCredits = semicolonOnly.creditedArtists
+        try require(semicolonCredits.map(\.name) == ["GENER8ION", "Yung Lean"]
+                    && semicolonCredits.allSatisfy { $0.artistID == nil },
+                    "Combined semicolon artist string must split into separate credits without reusing the combined ID.")
+
+        // 3. Single artist in `artists` array while `artist` has additional semicolon collaborator preserves primary ID.
+        let partialArtists = Track(
+            id: "s2", title: "STORM II", artist: "GENER8ION; Yung Lean", artistId: "ar-gen",
+            artists: [Artist(id: "ar-gen", name: "GENER8ION", coverArt: nil, albumCount: nil, musicBrainzId: nil)]
+        )
+        let partialCredits = partialArtists.creditedArtists
+        try require(partialCredits.map(\.name) == ["GENER8ION", "Yung Lean"]
+                    && partialCredits.map(\.artistID) == ["ar-gen", nil],
+                    "Partial artists array + semicolon display must preserve primary ID and include collaborator.")
+
+        // 4. Single-ID artist name containing `&` ("Simon & Garfunkel") must NOT be split!
+        let duo = Track(id: "sg1", title: "The Sound of Silence", artist: "Simon & Garfunkel", artistId: "ar-sg")
+        let duoCredits = duo.creditedArtists
+        try require(duoCredits.count == 1 && duoCredits[0].name == "Simon & Garfunkel" && duoCredits[0].artistID == "ar-sg",
+                    "Single-ID duo name like 'Simon & Garfunkel' must not be split (got \(duoCredits)).")
+
+        // 5. Explicit `feat.` splits guests while preserving a duo name before `feat.`.
+        let featured = Track(id: "f1", title: "Guest Track", artist: "Simon & Garfunkel feat. Pharrell & Nile", artistId: "ar-sg")
+        try require(featured.creditedArtists.map(\.name) == ["Simon & Garfunkel", "Pharrell", "Nile"],
+                    "Explicit feat. must split featured collaborators cleanly (got \(featured.creditedArtists)).")
+
+        // 6. Unlinked display list (no artistId) splits on `,` and ` & `.
+        let unlinked = Track(id: "u1", title: "Collab", artist: "GENER8ION, Yung Lean & 070 Shake", artistId: nil)
+        try require(unlinked.creditedArtists.map(\.name) == ["GENER8ION", "Yung Lean", "070 Shake"],
+                    "Unlinked multi-artist list must split on commas and ampersands (got \(unlinked.creditedArtists)).")
     }
 
     static func bufferedWaveformCheck(_ origin: URL) async throws {

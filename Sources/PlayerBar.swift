@@ -380,8 +380,8 @@ struct AirPlayPicker: NSViewRepresentable {
                         MovingCover(id: song.coverArt, server: library.server, playing: library.playing && motionVisible, size: size)
                             .frame(width: size, height: size).shadow(color: .black.opacity(0.38), radius: 18, y: 8)
                         Text(song.title).font(.system(size: 29, weight: .bold)).lineLimit(2).padding(.top, 9)
-                        if let artist = song.artist {
-                            ArtistCredit(library: library, name: artist, id: song.artistId, beforeOpening: close).font(.title3.weight(.medium))
+                        if !song.creditedArtists.isEmpty {
+                            ArtistCreditList(library: library, credits: song.creditedArtists, beforeOpening: close).font(.title3.weight(.medium))
                         }
                         if let album = song.album {
                             if let stubAlbum = Album(stubFrom: song) {

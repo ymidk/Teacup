@@ -181,6 +181,25 @@ struct RecordArt: View {
     }
 }
 
+@MainActor struct ArtistCreditList: View {
+    let library: Library
+    let credits: [CreditedArtist]
+    var separator = ", "
+    var beforeOpening: () -> Void = {}
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(Array(credits.enumerated()), id: \.element.id) { index, credit in
+                if index > 0 {
+                    Text(separator).foregroundStyle(mutedText).lineLimit(1)
+                }
+                ArtistCredit(library: library, name: credit.name, id: credit.artistID,
+                             catalogID: credit.catalogID, beforeOpening: beforeOpening)
+            }
+        }
+    }
+}
+
 struct AudioLevelTrace: Sendable {
     static let samplesPerSecond = 40.0
     static let maximumDuration = 1_200.0

@@ -709,13 +709,11 @@ import SwiftUI
                     albumCreditLinks(album).font(.caption)
                 } else if let release = item.catalog {
                     MediaCard(title: item.title, cover: nil, server: library.server, release: item, externalURL: release.url)
-                    HStack(spacing: 5) {
-                        ForEach(release.credits ?? [], id: \.artist.id) { credit in
-                            ArtistCredit(library: library, name: credit.name ?? credit.artist.name,
-                                         catalogID: credit.artist.id)
-                        }
+                    let releaseCredits = (release.credits ?? []).map {
+                        CreditedArtist(name: $0.name ?? $0.artist.name, catalogID: $0.artist.id)
                     }
-                    .font(.caption)
+                    ArtistCreditList(library: library, credits: releaseCredits)
+                        .font(.caption)
                 }
                 if let date = item.date.label { Text(date).font(.caption).foregroundStyle(mutedText).lineLimit(1) }
             }
@@ -797,35 +795,22 @@ import SwiftUI
     }
 
     private func albumCredits(_ album: Album) -> some View {
-        let explicit = !detailArtists.isEmpty ? detailArtists : album.artists ?? []
-        let credits = explicit.isEmpty ? [detailArtist, album.artistId.flatMap { id in
-            album.artist.map { Artist(id: id, name: $0, coverArt: nil, albumCount: nil, musicBrainzId: nil) }
-        }].compactMap { $0 }.prefix(1) : explicit.prefix(explicit.count)
-        return HStack(spacing: 8) {
+        let artists = !detailArtists.isEmpty ? detailArtists : album.artists
+        let display = detailArtist?.name ?? album.artist
+        let id = detailArtist?.id ?? album.artistId
+        let credits = ArtistCredits.resolve(artists: artists, display: display, artistId: id)
+        return Group {
             if credits.isEmpty {
-                if album.artist == nil { Text("Unknown artist").foregroundStyle(mutedText) }
-                albumCreditLinks(album)
+                Text("Unknown artist").foregroundStyle(mutedText)
             } else {
-                ForEach(credits) { artist in
-                    ArtistCredit(library: library, name: artist.name, id: artist.id,
-                                 catalogID: artist.musicBrainzId.flatMap(UUID.init(uuidString:)))
-                }
+                ArtistCreditList(library: library, credits: credits)
             }
         }
         .font(.title3)
     }
 
     private func albumCreditLinks(_ album: Album) -> some View {
-        HStack(spacing: 5) {
-            if let artists = album.artists, !artists.isEmpty {
-                ForEach(artists) { artist in
-                    ArtistCredit(library: library, name: artist.name, id: artist.id,
-                                 catalogID: artist.musicBrainzId.flatMap(UUID.init(uuidString:)))
-                }
-            } else if let artist = album.artist {
-                ArtistCredit(library: library, name: artist, id: album.artistId)
-            }
-        }
+        ArtistCreditList(library: library, credits: album.creditedArtists)
     }
 
     private func detailHeader<Body: View>(title: String, spacing: CGFloat = 9, shadow: Bool = false,
@@ -978,10 +963,20 @@ import SwiftUI
         collectionMenuItems("Album") { shuffle, queueOnly in
             Task { await playAlbum(album, shuffle: shuffle, queueOnly: queueOnly) }
         }
-        if let artist = album.artist {
+        let credits = album.creditedArtists
+        if credits.count == 1, let only = credits.first {
             Divider()
             Button("Go to Artist") {
-                library.navigate(.artist(Artist(id: album.artistId ?? artist, name: artist, coverArt: nil, albumCount: nil, musicBrainzId: nil)))
+                Task { await library.openArtist(only.name, id: only.artistID, catalogID: only.catalogID) }
+            }
+        } else if credits.count > 1 {
+            Divider()
+            Menu("Go to Artist") {
+                ForEach(credits) { credit in
+                    Button(credit.name) {
+                        Task { await library.openArtist(credit.name, id: credit.artistID, catalogID: credit.catalogID) }
+                    }
+                }
             }
         }
     }
@@ -1058,8 +1053,8 @@ import SwiftUI
                         if showsArtwork, let name = track.album {
                             Text(name).font(.caption).foregroundStyle(mutedText).lineLimit(1)
                         } else if showsArtist ?? !numbered {
-                            if let artist = track.artist {
-                                ArtistCredit(library: library, name: artist, id: track.artistId).font(.caption)
+                            if !track.creditedArtists.isEmpty {
+                                ArtistCreditList(library: library, credits: track.creditedArtists).font(.caption)
                             } else if let album = track.album {
                                 Text(album).font(.caption).foregroundStyle(mutedText).lineLimit(1)
                             }
@@ -1113,17 +1108,25 @@ import SwiftUI
                             }
                             Button("Clear Rating") { Task { await library.setRating(track, to: 0) } }
                         }
-                        if track.albumId != nil || track.artistId != nil {
+                        let trackCredits = track.creditedArtists
+                        if track.albumId != nil || !trackCredits.isEmpty {
                             Divider()
                             if let stubAlbum = Album(stubFrom: track) {
                                 Button("Go to Album") {
                                     library.navigate(.album(stubAlbum))
                                 }
                             }
-                            if let artistID = track.artistId, let artistName = track.artist {
+                            if trackCredits.count == 1, let only = trackCredits.first {
                                 Button("Go to Artist") {
-                                    library.navigate(.artist(Artist(id: artistID, name: artistName, coverArt: nil,
-                                                                    albumCount: nil, musicBrainzId: nil)))
+                                    Task { await library.openArtist(only.name, id: only.artistID, catalogID: only.catalogID) }
+                                }
+                            } else if trackCredits.count > 1 {
+                                Menu("Go to Artist") {
+                                    ForEach(trackCredits) { credit in
+                                        Button(credit.name) {
+                                            Task { await library.openArtist(credit.name, id: credit.artistID, catalogID: credit.catalogID) }
+                                        }
+                                    }
                                 }
                             }
                         }
