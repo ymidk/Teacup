@@ -266,28 +266,58 @@ struct AirPlayPicker: NSViewRepresentable {
     }
 }
 
-@MainActor private struct PlayerSymbolButton: View {
-    let symbol, label: String
-    let active: Bool
-    var width: CGFloat = 30
-    var activeColor: Color = selection
-    var inactiveColor: Color = textColor
-    var isToggle = false
-    let action: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+@MainActor struct PlaybackScrubber: View {
+    @ObservedObject var library: Library
+    let expanded: Bool
+    var details: String? = nil
+    var detailsHelp = ""
+    var showsDetails = false
+    @State private var movingPlayhead = false
+    @State private var playhead = 0.0
 
     var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 15, weight: .medium))
-                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: symbol)
-                .frame(width: width, height: 32).foregroundStyle(active ? activeColor : inactiveColor)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: active).contentShape(Rectangle())
+        let smoothing = library.playing ? (library.playback.capabilities.needsPolling ? 0.88 : 0.20) : 0
+        PlaybackPositionReader(clock: library.playbackPosition) { position in
+            if expanded {
+                VStack(spacing: 4) {
+                    slider(position: position, smoothing: smoothing)
+                    HStack {
+                        Text(clock(movingPlayhead ? playhead : position))
+                        Spacer(minLength: 8)
+                        if library.preparingCast {
+                            Text("Preparing audio…")
+                        } else if showsDetails, let details {
+                            Text(library.streamDetails?.text == nil ? "Source \(details)" : details)
+                                .font(.system(size: 10.5, weight: .medium)).padding(.horizontal, 8).padding(.vertical, 2)
+                                .background(.white.opacity(0.08), in: Capsule()).lineLimit(1).help(detailsHelp)
+                        }
+                        Spacer(minLength: 8)
+                        Text(clock(library.length > 0 ? library.length : nil))
+                    }
+                    .font(.caption.monospacedDigit()).foregroundStyle(mutedText)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Text(clock(movingPlayhead ? playhead : position)).frame(width: 44, alignment: .trailing)
+                    slider(position: position, smoothing: smoothing)
+                    Text(clock(library.length > 0 ? library.length : nil)).frame(width: 44, alignment: .leading)
+                }
+                .font(.caption.monospacedDigit()).foregroundStyle(mutedText)
+            }
         }
-        .buttonStyle(SubtleButton())
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(isToggle && active ? .isSelected : [])
-        .modifier(ControlTooltip(label: label))
+        .onChange(of: library.playbackQueue.currentID) { movingPlayhead = false }
+    }
+
+    private func slider(position: Double, smoothing: Double) -> some View {
+        AccentSlider(value: Binding(
+            get: { movingPlayhead ? playhead : position },
+            set: { if movingPlayhead { playhead = $0 } else { library.seek($0) } }
+        ), range: 0...max(library.length, 1), label: "Playback Position", step: 1, smoothing: smoothing) { editing in
+            if editing { playhead = library.position } else { library.seek(playhead) }
+            movingPlayhead = editing
+        }
+        .id(library.current?.id)
+        .disabled(library.length <= 0 || (library.outputBusy && !library.outputCommandQuiet))
     }
 }
 
@@ -305,8 +335,8 @@ struct AirPlayPicker: NSViewRepresentable {
     }
 
     private func modeButton(_ symbol: String, _ label: String, active: Bool, action: @escaping () -> Void) -> some View {
-        PlayerSymbolButton(symbol: symbol, label: label, active: active, width: 34,
-                           activeColor: textColor, inactiveColor: mutedText, isToggle: true, action: action)
+        SymbolButton(symbol: symbol, label: label, active: active, width: 34,
+                     activeColor: textColor, inactiveColor: mutedText, isToggle: true, tooltip: .bottom, action: action)
     }
 }
 
@@ -334,8 +364,6 @@ struct AirPlayPicker: NSViewRepresentable {
     @State private var loading = false
     @State private var lyricsError = false
     @State private var lyricsRetry = 0
-    @State private var movingPlayhead = false
-    @State private var playhead = 0.0
     @State private var choosingOutput = false
     @State private var choosingPlaylist = false
     @State private var playlistFeedback: String?
@@ -374,7 +402,10 @@ struct AirPlayPicker: NSViewRepresentable {
                         case .equalizer: EqualizerPanel(library: library).frame(maxHeight: .infinity)
                         case .controls: Spacer(minLength: 0)
                         }
-                        progress(song)
+                        let details = library.streamDetails?.text ?? library.sourceDetails?.text
+                        PlaybackScrubber(library: library, expanded: true, details: details,
+                                         detailsHelp: showsDetails && details != nil ? audioDetails(song) : "",
+                                         showsDetails: showsDetails)
                         PlayerTransport(library: library, expanded: true)
                         if showsVolume {
                             HStack(spacing: 10) {
@@ -408,7 +439,7 @@ struct AirPlayPicker: NSViewRepresentable {
             }
         }
         .frame(maxWidth: 1120, maxHeight: 780).onExitCommand(perform: close)
-        .onChange(of: library.current?.id) { movingPlayhead = false; playlistFeedback = nil }
+        .onChange(of: library.current?.id) { playlistFeedback = nil }
         .task(id: LyricsRequest(songID: panel == .lyrics ? library.current?.id : nil, retry: lyricsRetry)) {
             lyricsResult = nil; lyricsError = false; loading = false
             guard panel == .lyrics, let song = library.current else { return }
@@ -445,7 +476,7 @@ struct AirPlayPicker: NSViewRepresentable {
                     icon(selectedOutput.symbol, "Audio Output: \(selectedOutput.name)") { choosingOutput.toggle() }
                         .popover(isPresented: $choosingOutput) { outputPicker { choosingOutput = false } }
                 }
-                Menu {
+                IconMenu(label: "Player Options", width: 30, height: 32, font: .system(size: 15, weight: .medium), tooltip: true) {
                     Button("Add to Playlist…") { choosingPlaylist = true }.disabled(!canSave)
                     Button("New Playlist…") { newPlaylist(song) }.disabled(!canSave)
                     Button("Song Radio") { library.startRadio(song) }.disabled(!canSave || !library.canRequestPlayback)
@@ -464,12 +495,7 @@ struct AirPlayPicker: NSViewRepresentable {
                         Toggle("Output Button", isOn: $showsOutput)
                         Toggle("Artwork Backdrop", isOn: $showsArtworkBackdrop)
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle").font(.system(size: 15, weight: .medium))
-                        .frame(width: 30, height: 32).contentShape(Rectangle())
                 }
-                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).modifier(ButtonFeedback()).fixedSize()
-                .accessibilityLabel("Player Options").modifier(ControlTooltip(label: "Player Options"))
                 .popover(isPresented: $choosingPlaylist) {
                     PlaylistChooser(library: library, song: song) { name in
                         playlistFeedback = "Added to \(name)"; choosingPlaylist = false
@@ -479,58 +505,18 @@ struct AirPlayPicker: NSViewRepresentable {
             }
             if let playlistFeedback { Text(playlistFeedback).font(.caption).foregroundStyle(mutedText) }
             if let notice = library.notice {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange).padding(.top, 2)
-                    Text(notice).font(.caption).foregroundStyle(textColor).fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    icon("xmark", "Dismiss Message") { library.notice = nil }
-                }
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(surface.opacity(0.9), in: RoundedRectangle(cornerRadius: 10))
+                NoticeBanner(message: notice) { library.notice = nil }
             }
         }
     }
 
     private func icon(_ symbol: String, _ label: String, active: Bool = false, action: @escaping () -> Void) -> some View {
-        PlayerSymbolButton(symbol: symbol, label: label, active: active, action: action)
+        SymbolButton(symbol: symbol, label: label, active: active, tooltip: .bottom, action: action)
     }
 
     private func toggle(_ selection: Panel) {
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
             panelRaw = (panel == selection ? Panel.controls : selection).rawValue
-        }
-    }
-
-    private func progress(_ song: Track) -> some View {
-        let details = library.streamDetails?.text ?? library.sourceDetails?.text
-        let helpText = showsDetails && details != nil ? audioDetails(song) : ""
-        let smoothing = library.playing ? (library.playback.capabilities.needsPolling ? 0.88 : 0.20) : 0
-        return PlaybackPositionReader(clock: library.playbackPosition) { position in
-            VStack(spacing: 4) {
-                AccentSlider(value: Binding(
-                    get: { movingPlayhead ? playhead : position },
-                    set: { if movingPlayhead { playhead = $0 } else { library.seek($0) } }
-                ), range: 0...max(library.length, 1), label: "Playback Position", step: 1, smoothing: smoothing) { editing in
-                    if editing { playhead = library.position } else { library.seek(playhead) }
-                    movingPlayhead = editing
-                }
-                .id(song.id)
-                .disabled(library.length <= 0 || (library.outputBusy && !library.outputCommandQuiet))
-                HStack {
-                    Text(clock(movingPlayhead ? playhead : position))
-                    Spacer(minLength: 8)
-                    if library.preparingCast {
-                        Text("Preparing audio…")
-                    } else if showsDetails, let details {
-                        Text(library.streamDetails?.text == nil ? "Source \(details)" : details)
-                            .font(.system(size: 10.5, weight: .medium)).padding(.horizontal, 8).padding(.vertical, 2)
-                            .background(.white.opacity(0.08), in: Capsule()).lineLimit(1).help(helpText)
-                    }
-                    Spacer(minLength: 8)
-                    Text(clock(library.length > 0 ? library.length : nil))
-                }
-                .font(.caption.monospacedDigit()).foregroundStyle(mutedText)
-            }
         }
     }
 

@@ -250,20 +250,13 @@ extension Server {
                             Text(track.title)
                             Spacer()
                             if let artist = track.artist { Text(artist).foregroundStyle(.secondary) }
-                            Button {
+                            SymbolButton(symbol: "xmark", label: "Remove \(track.title)",
+                                         font: .caption2.weight(.semibold), width: 22, height: 22,
+                                         inactiveColor: .secondary, helpText: "Remove from playlist") {
                                 guard self.draft?.songs.indices.contains(idx) == true else { return }
                                 self.draft?.songs.remove(at: idx)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 22, height: 22)
-                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(SubtleButton())
                             .disabled(saving)
-                            .accessibilityLabel("Remove \(track.title)")
-                            .help("Remove from playlist")
                         }
                         .lineLimit(1)
                         .padding(.horizontal, 10)

@@ -30,8 +30,6 @@ import UniformTypeIdentifiers
     @State private var namingPlaylist = false
     @State private var playlistName = ""
     @State private var playlistDraft: [Track] = []
-    @State private var movingPlayhead = false
-    @State private var playhead = 0.0
     @FocusState private var queueFocus: QueueFocus?
 
     private var libraryMotionVisible: Bool {
@@ -79,31 +77,10 @@ import UniformTypeIdentifiers
         }
         .overlay(alignment: .bottomTrailing) {
             if let notice = library.notice {
-                let shape = RoundedRectangle(cornerRadius: 14)
-                HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text(notice)
-                        .font(.callout)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button { library.notice = nil } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.semibold))
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(SubtleButton())
-                    .accessibilityLabel("Dismiss notice")
-                    .help("Dismiss")
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .frame(maxWidth: 420, alignment: .leading)
-                .frostedSurface(in: shape, shade: chrome.opacity(0.68))
-                .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
-                .padding(.trailing, library.showQueue ? queueWidth + 28 : 18)
-                .padding(.bottom, playerClearance + 10)
-                .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+                NoticeBanner(message: notice, floating: true) { library.notice = nil }
+                    .padding(.trailing, library.showQueue ? queueWidth + 28 : 18)
+                    .padding(.bottom, playerClearance + 10)
+                    .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
         .overlay(alignment: .bottom) {
@@ -219,7 +196,6 @@ import UniformTypeIdentifiers
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             library.savePlaybackCheckpoint()
         }
-        .onChange(of: library.playbackQueue.currentID) { movingPlayhead = false }
         .task(id: waveformAnalysisRequest) {
             if let request = waveformAnalysisRequest {
                 await library.prepareAudioLevels(for: request)
@@ -447,16 +423,9 @@ import UniformTypeIdentifiers
     }
 
     private func chevron(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 13, weight: .medium))
-                .frame(width: 44, height: 36)
-                .contentShape(Rectangle())
-        }
         // Rounded to follow the ends of the pill these sit in.
-        .buttonStyle(SubtleButton(highlight: AnyShape(Capsule().inset(by: 3))))
-        .accessibilityLabel(label)
-        .help(label)
+        SymbolButton(symbol: symbol, label: label, font: .system(size: 13, weight: .medium),
+                     width: 44, height: 36, highlight: AnyShape(Capsule().inset(by: 3)), action: action)
     }
 
     private let queueWidth: CGFloat = 298
@@ -499,19 +468,17 @@ import UniformTypeIdentifiers
                     .help("Clear Up Next")
                 }
                 if !library.savableQueue.isEmpty {
-                    Button {
+                    SymbolButton(symbol: "text.badge.plus", label: "Save Queue as Playlist",
+                                 font: .body, width: 34, height: 32, tooltip: .bottomTrailing) {
                         playlistDraft = library.savableQueue
                         playlistName = ""
                         namingPlaylist = true
-                    } label: {
-                        Image(systemName: "text.badge.plus").frame(width: 34, height: 32)
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(SubtleButton())
-                    .accessibilityLabel("Save Queue as Playlist")
-                    .modifier(ControlTooltip(label: "Save Queue as Playlist", alignment: .bottomTrailing))
                 }
-                if !expanded && library.showQueue { closeQueueButton(close) }
+                if !expanded && library.showQueue {
+                    SymbolButton(symbol: "xmark", label: "Close Queue", font: .body,
+                                 width: 34, height: 32, tooltip: .bottomTrailing, action: close)
+                }
             }
             .zIndex(1)
             ScrollViewReader { scroll in
@@ -556,15 +523,7 @@ import UniformTypeIdentifiers
                             }
                             .padding(.top, 4)
                         } else if library.queue.isEmpty && recent.isEmpty {
-                            VStack(spacing: 8) {
-                                Image(systemName: "music.note")
-                                    .font(.title2)
-                                Text("Queue is empty")
-                                    .font(.callout)
-                            }
-                            .foregroundStyle(mutedText)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 34)
+                            EmptyState(title: "Queue is empty", icon: "music.note", card: false)
                         }
                     }
                 }
@@ -642,15 +601,6 @@ import UniformTypeIdentifiers
         }
     }
 
-    private func closeQueueButton(_ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: "xmark").frame(width: 34, height: 32).contentShape(Rectangle())
-        }
-        .buttonStyle(SubtleButton())
-        .accessibilityLabel("Close Queue")
-        .modifier(ControlTooltip(label: "Close Queue", alignment: .bottomTrailing))
-    }
-
     private func queueTrackRow(_ track: Track, focus: QueueFocus, current: Bool = false, played: Bool = false,
                                onRemove: (() -> Void)? = nil, play: @escaping () -> Void) -> some View {
         let action = current && library.playing ? "Pause" : "Play"
@@ -720,14 +670,9 @@ import UniformTypeIdentifiers
             HStack {
                 Text("Audio Output").font(.headline)
                 Spacer()
-                Button { Task { await library.scanOutputs() } } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .frame(width: 26, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(SubtleButton())
-                .accessibilityLabel("Scan for DLNA Devices")
-                .disabled(library.scanningOutputs)
+                SymbolButton(symbol: "arrow.clockwise", label: "Scan for DLNA Devices",
+                             font: .body, width: 26, height: 24) { Task { await library.scanOutputs() } }
+                    .disabled(library.scanningOutputs)
             }
             outputRow(macOutput.name, systemImage: macOutput.symbol, destination: nil, close: close)
             if library.renderer == nil {
@@ -830,60 +775,21 @@ import UniformTypeIdentifiers
             .frame(minWidth: 178, maxWidth: 260, alignment: .leading)
             VStack(spacing: 5) {
                 PlayerTransport(library: library, expanded: false)
-                PlaybackPositionReader(clock: library.playbackPosition) { position in
-                    HStack(spacing: 8) {
-                        Text(clock(movingPlayhead ? playhead : position))
-                            .frame(width: 44, alignment: .trailing)
-                        AccentSlider(value: Binding(
-                            get: { movingPlayhead ? playhead : position },
-                            set: { value in
-                                if movingPlayhead { playhead = value }
-                                else { library.seek(value) }
-                            }
-                        ), range: 0...max(library.length, 1), label: "Playback Position", step: 1,
-                           smoothing: library.playing ? (library.renderer == nil ? 0.20 : 0.88) : 0) { editing in
-                            if editing { playhead = library.position }
-                            else { library.seek(playhead) }
-                            movingPlayhead = editing
-                        }
-                        .id(library.current?.id)
-                        .disabled(library.length <= 0 || (library.outputBusy && !library.outputCommandQuiet))
-                        Text(clock(library.length > 0 ? library.length : nil))
-                            .frame(width: 44, alignment: .leading)
-                    }
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(mutedText)
+                PlaybackScrubber(library: library, expanded: false)
             }
             .frame(maxWidth: .infinity)
             HStack(spacing: 14) {
-                Button { openPlayer(openingLyrics: true) } label: {
-                    Image(systemName: "quote.bubble")
-                        .font(.system(size: 15, weight: .medium))
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
+                SymbolButton(symbol: "quote.bubble", label: "Lyrics", width: 36, height: 36) {
+                    openPlayer(openingLyrics: true)
                 }
-                .buttonStyle(SubtleButton())
-                .accessibilityLabel("Lyrics")
-                .help("Lyrics")
                 .disabled(library.current == nil)
                 HStack(spacing: 8) {
                     PlayerVolume(library: library).frame(width: 62)
-                    Button {
+                    SymbolButton(symbol: selectedOutput.symbol, label: "Audio Output: \(selectedOutput.name)",
+                                 active: library.renderer != nil, width: 36, height: 36,
+                                 helpText: library.restoringOutput ? "Restoring audio output…" : selectedOutput.name) {
                         choosingOutput.toggle()
-                    } label: {
-                        Image(systemName: selectedOutput.symbol)
-                            .font(.system(size: 15, weight: .medium))
-                            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                            .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: selectedOutput.symbol)
-                            .frame(width: 36, height: 36)
-                            .foregroundStyle(library.renderer == nil ? textColor : selection)
-                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: library.renderer != nil)
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(SubtleButton())
-                    .accessibilityLabel("Audio Output: \(selectedOutput.name)")
-                    .help(library.restoringOutput ? "Restoring audio output…" : selectedOutput.name)
                     .popover(isPresented: $choosingOutput, arrowEdge: .top) { outputPicker { choosingOutput = false } }
                 }
                 .frame(width: 106)
@@ -1137,26 +1043,9 @@ enum AlphabeticalIndex {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 9) {
-                Image(systemName: "magnifyingglass").foregroundStyle(mutedText)
-                    .accessibilityHidden(true)
-                TextField("Search \(title.lowercased())", text: $query)
-                    .textFieldStyle(.plain)
-                if !query.isEmpty {
-                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(SubtleButton())
-                        .accessibilityLabel("Clear Search")
-                }
-            }
-            .padding(10)
-            .background(surface, in: RoundedRectangle(cornerRadius: 9))
+            SearchBar(placeholder: "Search \(title.lowercased())", text: $query)
 
-            if let failure {
-                HStack {
-                    Label(failure, systemImage: "exclamationmark.circle")
-                    Button("Retry", action: retry).buttonStyle(SubtleButton())
-                }
-            }
+            if let failure { FailureBanner(message: failure, retry: retry) }
             if loading {
                 ProgressView(items.isEmpty ? "Loading \(title.lowercased())…" : "Loading more \(title.lowercased())…")
                     .controlSize(.small)
@@ -1289,51 +1178,5 @@ enum AlphabeticalIndex {
         ordered = sections.flatMap(\.items)
         letters = Set(groups.keys)
         filterRevision += 1
-    }
-}
-
-@MainActor struct AlbumCard: View {
-    let album: Album
-    let server: Server?
-    let canPlay: Bool
-    let onOpen: () -> Void
-    let onPlay: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ZStack(alignment: .bottomTrailing) {
-                Button(action: onOpen) {
-                    RecordArt(id: album.coverArt, server: server, zoomsOnHover: true)
-                        .aspectRatio(1, contentMode: .fit)
-                }
-                .buttonStyle(.plain)
-                .help(album.name)
-                if hovered && canPlay {
-                    Button(action: onPlay) {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
-                            .background(selection, in: Circle())
-                            .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
-                    }
-                    .buttonStyle(SubtleButton(highlight: AnyShape(Circle())))
-                    .padding(8)
-                    .accessibilityLabel("Play \(album.name)")
-                    .help("Play \(album.name)")
-                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
-                }
-            }
-            .onHover { hovered = $0 }
-            Button(action: onOpen) {
-                Text(album.name).font(.callout.weight(.semibold)).foregroundStyle(textColor).lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(TextLinkButton())
-            .help(album.name)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
     }
 }

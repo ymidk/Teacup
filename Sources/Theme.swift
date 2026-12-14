@@ -745,6 +745,344 @@ extension View {
     }
 }
 
+@MainActor struct SymbolButton: View {
+    let symbol: String
+    let label: String
+    var active = false
+    var font: Font = .system(size: 15, weight: .medium)
+    var width: CGFloat = 30
+    var height: CGFloat = 32
+    var activeColor: Color = selection
+    var inactiveColor: Color = textColor
+    var highlight: AnyShape? = nil
+    var isToggle = false
+    var tooltip: Alignment? = nil
+    var helpText: String? = nil
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let base = Button(action: action) {
+            Image(systemName: symbol)
+                .font(font)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: symbol)
+                .frame(width: width, height: height)
+                .foregroundStyle(active ? activeColor : inactiveColor)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: active)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(SubtleButton(highlight: highlight))
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(isToggle && active ? .isSelected : [])
+
+        if let tooltip {
+            base.modifier(ControlTooltip(label: label, alignment: tooltip))
+        } else {
+            base.help(helpText ?? label)
+        }
+    }
+}
+
+@MainActor struct IconMenu<Content: View>: View {
+    var symbol = "ellipsis.circle"
+    let label: String
+    var width: CGFloat = 36
+    var height: CGFloat = 26
+    var font: Font? = nil
+    var tooltip = false
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let menu = Menu(content: content) {
+            Image(systemName: symbol)
+                .font(font)
+                .frame(width: width, height: height)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .modifier(ButtonFeedback())
+        .accessibilityLabel(label)
+
+        if tooltip {
+            menu.modifier(ControlTooltip(label: label))
+        } else {
+            menu.help(label)
+        }
+    }
+}
+
+@MainActor struct SearchBar: View {
+    let placeholder: String
+    @Binding var text: String
+    var searching = false
+    var focus: FocusState<Bool>.Binding? = nil
+    var onSubmit: (() -> Void)? = nil
+    var onClear: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "magnifyingglass").foregroundStyle(mutedText).accessibilityHidden(true)
+            field
+            if searching {
+                ProgressView().controlSize(.small).accessibilityLabel("Searching")
+            }
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                    onClear?()
+                } label: { Image(systemName: "xmark.circle.fill") }
+                .buttonStyle(SubtleButton())
+                .accessibilityLabel("Clear Search")
+                .help("Clear Search")
+            }
+        }
+        .padding(10)
+        .background(surface, in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    @ViewBuilder private var field: some View {
+        let base = TextField(placeholder, text: $text).textFieldStyle(.plain)
+        if let focus {
+            base.focused(focus).onSubmit { onSubmit?() }
+        } else {
+            base
+        }
+    }
+}
+
+@MainActor struct NoticeBanner: View {
+    let message: String
+    var floating = false
+    let dismiss: () -> Void
+
+    var body: some View {
+        let content = HStack(alignment: floating ? .center : .top, spacing: floating ? 10 : 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(floating ? .body : .caption)
+                .foregroundStyle(.orange)
+                .padding(.top, floating ? 0 : 2)
+            Text(message)
+                .font(floating ? .callout : .caption)
+                .foregroundStyle(textColor)
+                .fixedSize(horizontal: false, vertical: true)
+            if !floating { Spacer() }
+            SymbolButton(symbol: "xmark", label: floating ? "Dismiss notice" : "Dismiss Message",
+                         font: floating ? .caption.weight(.semibold) : .system(size: 15, weight: .medium),
+                         width: floating ? 24 : 30, height: floating ? 24 : 32,
+                         tooltip: floating ? nil : .bottom, helpText: "Dismiss", action: dismiss)
+        }
+        if floating {
+            content
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: 420, alignment: .leading)
+                .frostedSurface(in: RoundedRectangle(cornerRadius: 14), shade: chrome.opacity(0.68))
+                .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+        } else {
+            content
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(surface.opacity(0.9), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+}
+
+@MainActor struct FailureBanner: View {
+    let message: String
+    var tinted = false
+    var retry: (() -> Void)? = nil
+
+    var body: some View {
+        HStack {
+            Label(message, systemImage: "exclamationmark.circle").font(.callout)
+            if tinted { Spacer() }
+            if let retry {
+                Button("Retry", action: retry).buttonStyle(SubtleButton())
+            }
+        }
+        .padding(tinted ? 12 : 0)
+        .background(tinted ? selection.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+@MainActor struct SectionHeader<Trailing: View>: View {
+    let title: String
+    @ViewBuilder let trailing: () -> Trailing
+
+    init(_ title: String, @ViewBuilder trailing: @escaping () -> Trailing) {
+        self.title = title
+        self.trailing = trailing
+    }
+
+    init(_ title: String) where Trailing == EmptyView {
+        self.title = title
+        self.trailing = { EmptyView() }
+    }
+
+    var body: some View {
+        HStack(alignment: .center) {
+            Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            Spacer()
+            trailing()
+        }
+    }
+}
+
+@MainActor struct ChevronRow: View {
+    let title: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(mutedText).accessibilityHidden(true)
+            }
+            .padding(9)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SubtleButton(row: true))
+    }
+}
+
+@MainActor struct ArtworkRow: View {
+    let title: String
+    let subtitle: String?
+    let cover: String?
+    let server: Server?
+    var artSize: CGFloat = 42
+    var pixels = 120
+    var card = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: card ? 10 : 12) {
+                RecordArt(id: cover, server: server, pixels: pixels, zoomsOnHover: true)
+                    .frame(width: artSize, height: artSize)
+                VStack(alignment: .leading, spacing: card ? 4 : 3) {
+                    Text(title).font(.callout.weight(.semibold)).lineLimit(1)
+                    if let subtitle { Text(subtitle).font(.caption).foregroundStyle(mutedText).lineLimit(1) }
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(mutedText).accessibilityHidden(true)
+            }
+            .padding(card ? 8 : 7)
+            .contentShape(Rectangle())
+            .background(card ? surface : .clear, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(SubtleButton(row: true))
+    }
+}
+
+@MainActor struct EmptyState: View {
+    let title: String
+    var text: String? = nil
+    let icon: String
+    var card = true
+
+    var body: some View {
+        if card {
+            VStack(alignment: .leading, spacing: 8) {
+                Image(systemName: icon).font(.title2).foregroundStyle(selection).accessibilityHidden(true)
+                Text(title).font(.headline)
+                if let text { Text(text).foregroundStyle(mutedText) }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(surface, in: RoundedRectangle(cornerRadius: 10))
+        } else {
+            VStack(spacing: 8) {
+                Image(systemName: icon).font(.title2).accessibilityHidden(true)
+                Text(title).font(.callout)
+            }
+            .foregroundStyle(mutedText)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 34)
+        }
+    }
+}
+
+@MainActor struct MediaCard: View {
+    let title: String
+    let cover: String?
+    let server: Server?
+    var release: HomeRelease? = nil
+    var externalURL: URL? = nil
+    var canPlay = false
+    var onOpen: (() -> Void)? = nil
+    var onPlay: (() -> Void)? = nil
+    @State private var hovered = false
+
+    var body: some View {
+        Group {
+            if let externalURL {
+                Link(destination: externalURL) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        artwork
+                            .overlay(alignment: .topTrailing) {
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(5)
+                                    .background(.black.opacity(0.65), in: Circle())
+                                    .padding(7)
+                                    .accessibilityHidden(true)
+                            }
+                        Text(title).font(.callout.weight(.semibold)).foregroundStyle(textColor).lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(TextLinkButton())
+                .help("View \(title) on MusicBrainz (opens in browser)")
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Button { onOpen?() } label: { artwork }
+                            .buttonStyle(.plain)
+                            .help(title)
+                        if hovered && canPlay, let onPlay {
+                            Button(action: onPlay) {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .background(selection, in: Circle())
+                                    .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                            }
+                            .buttonStyle(SubtleButton(highlight: AnyShape(Circle())))
+                            .padding(8)
+                            .accessibilityLabel("Play \(title)")
+                            .help("Play \(title)")
+                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                        }
+                    }
+                    .onHover { hovered = $0 }
+                    Button { onOpen?() } label: {
+                        Text(title).font(.callout.weight(.semibold)).foregroundStyle(textColor).lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(TextLinkButton())
+                    .help(title)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+        }
+    }
+
+    private var artwork: some View {
+        RecordArt(id: cover, server: server, release: release, zoomsOnHover: true)
+            .aspectRatio(1, contentMode: .fit)
+    }
+}
+
 struct MacOutput: Equatable {
     let name: String
     let symbol: String

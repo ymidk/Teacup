@@ -140,11 +140,11 @@ import SwiftUI
                 case .page(.artists):
                     indexed(artists, name: \.name) { section, _, _ in
                         ForEach(section) { artist in
-                            Button { library.navigate(.artist(artist)) } label: {
-                                indexRow(title: artist.name, subtitle: artist.albumCount.map { "\($0) \($0 == 1 ? "album" : "albums")" },
-                                         cover: artist.coverArt)
+                            ArtworkRow(title: artist.name,
+                                       subtitle: artist.albumCount.map { "\($0) \($0 == 1 ? "album" : "albums")" },
+                                       cover: artist.coverArt, server: library.server) {
+                                library.navigate(.artist(artist))
                             }
-                            .buttonStyle(SubtleButton(row: true))
                         }
                     }
                 case .page(.albums):
@@ -250,41 +250,19 @@ import SwiftUI
                             loading: loadingPage, failure: failure, retry: { Task { await refresh() } }, rows: rows)
     }
 
-    private func indexRow(title: String, subtitle: String?, cover: String?) -> some View {
-        HStack(spacing: 12) {
-            RecordArt(id: cover, server: library.server, pixels: 120, zoomsOnHover: true)
-                .frame(width: 42, height: 42)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.callout.weight(.semibold)).lineLimit(1)
-                if let subtitle { Text(subtitle).font(.caption).foregroundStyle(mutedText).lineLimit(1) }
-            }
-            Spacer()
-            Image(systemName: "chevron.right").font(.caption).foregroundStyle(mutedText).accessibilityHidden(true)
-        }
-        .padding(7)
-        .contentShape(Rectangle())
-    }
-
     private var standardPageScroll: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 23) {
                 if let failure {
-                    HStack {
-                        Label(failure, systemImage: "exclamationmark.circle")
-                            .font(.callout)
-                        Spacer()
-                        if route != .page(.settings) {
-                            Button("Retry") { Task { await refresh() } }.buttonStyle(SubtleButton())
-                        }
-                    }
-                    .padding(12)
-                    .background(selection.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                    FailureBanner(message: failure, tinted: true,
+                                  retry: route == .page(.settings) ? nil : { Task { await refresh() } })
                 }
                 if route.needsServer && library.server == nil {
                     if library.restoring {
                         serverConnectionButton
                     } else {
-                        empty("Connect your library", text: "Browse your music from a Navidrome or Subsonic server.", icon: "externaldrive")
+                        EmptyState(title: "Connect your library",
+                                   text: "Browse your music from a Navidrome or Subsonic server.", icon: "externaldrive")
                         serverConnectionButton
                     }
                 } else {
@@ -306,21 +284,17 @@ import SwiftUI
             if library.server == nil {
                 disconnectedLibrary
             } else if albums.isEmpty && !loadingPage && failure == nil {
-                empty("No albums yet", text: nil, icon: "square.stack")
+                EmptyState(title: "No albums yet", icon: "square.stack")
                 Button("Browse Albums") { library.navigate(.page(.albums)) }.buttonStyle(SubtleButton(framed: true))
             }
             if !recentAlbums.isEmpty {
-                HStack(alignment: .center) {
-                    groupHeading("Recently Played", destination: .history)
-                    Spacer()
+                SectionHeader("Recently Played") {
+                    seeAll(.page(.history))
                     let remoteSeeds = library.history.prefix(6).filter { $0.localURL == nil }
                     if !remoteSeeds.isEmpty {
                         Button {
                             if let seed = remoteSeeds.randomElement() { library.startRadio(seed) }
-                        } label: {
-                            Label("Discovery Mix", systemImage: "sparkles")
-                                .font(.callout)
-                        }
+                        } label: { Label("Discovery Mix", systemImage: "sparkles").font(.callout) }
                         .buttonStyle(SubtleButton(framed: true))
                         .disabled(!library.canRequestPlayback)
                     }
@@ -328,21 +302,17 @@ import SwiftUI
                 albumGrid(recentAlbums)
             }
             if !albums.isEmpty {
-                groupHeading("Recently Added", destination: .albums)
+                SectionHeader("Recently Added") { seeAll(.page(.albums)) }
                 albumGrid(albums)
             } else if loadingPage && library.server != nil {
                 ProgressView("Loading library…").controlSize(.small)
             }
             if library.server != nil { newReleases(preview: true) }
             if library.server != nil {
-                HStack(alignment: .center) {
-                    groupHeading("Playlists", destination: .playlists)
-                    Spacer()
-                    Button(action: buildPlaylist) {
-                        Label("Build Playlist…", systemImage: "plus")
-                            .font(.callout)
-                    }
-                    .buttonStyle(SubtleButton(framed: true))
+                SectionHeader("Playlists") {
+                    seeAll(.page(.playlists))
+                    Button(action: buildPlaylist) { Label("Build Playlist…", systemImage: "plus").font(.callout) }
+                        .buttonStyle(SubtleButton(framed: true))
                 }
                 if homePlaylistError {
                     Button("Retry Playlists") { homePlaylistRetry += 1 }.buttonStyle(SubtleButton())
@@ -352,40 +322,22 @@ import SwiftUI
                 }
             }
             if !library.files.isEmpty {
-                groupHeading("Local Files", destination: .files)
+                SectionHeader("Local Files") { seeAll(.page(.files)) }
                 tracks(Array(library.files.prefix(5)))
             }
         case .newReleases:
             newReleases(preview: false)
         case .page(.search):
-            HStack(spacing: 9) {
-                Image(systemName: "magnifyingglass").foregroundStyle(mutedText).accessibilityHidden(true)
-                TextField("Song, artist, or album", text: $library.searchText)
-                    .textFieldStyle(.plain)
-                    .focused($searchFocused)
-                    .task(id: active ? library.searchFocusRequest : nil) {
-                        guard active else { return }
-                        do { try await library.appClock.sleep(for: .milliseconds(45)) }
-                        catch { return }
-                        searchFocused = true
-                    }
-                    .onSubmit { submitSearch() }
-                if library.server != nil && !searchQuery.isEmpty && resultsQuery != searchQuery && failure == nil {
-                    ProgressView().controlSize(.small).accessibilityLabel("Searching")
+            SearchBar(placeholder: "Song, artist, or album", text: $library.searchText,
+                      searching: library.server != nil && !searchQuery.isEmpty && resultsQuery != searchQuery && failure == nil,
+                      focus: $searchFocused, onSubmit: submitSearch, onClear: { searchFocused = true })
+                .defaultFocus($searchFocused, true)
+                .task(id: active ? library.searchFocusRequest : nil) {
+                    guard active else { return }
+                    do { try await library.appClock.sleep(for: .milliseconds(45)) }
+                    catch { return }
+                    searchFocused = true
                 }
-                if !library.searchText.isEmpty {
-                    Button {
-                        library.searchText = ""
-                        searchFocused = true
-                    } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(SubtleButton())
-                    .accessibilityLabel("Clear Search")
-                    .help("Clear Search")
-                }
-            }
-            .defaultFocus($searchFocused, true)
-            .padding(10)
-            .background(surface, in: RoundedRectangle(cornerRadius: 9))
             if searchQuery.isEmpty {
                 Text(library.server == nil ? "Search your local files." : "Search your local files and connected server.")
                     .foregroundStyle(mutedText)
@@ -398,7 +350,7 @@ import SwiftUI
                 if !albums.isEmpty { Text("Albums").font(.title3.bold()); albumGrid(albums) }
                 if !songs.isEmpty { Text("Server Tracks").font(.title3.bold()); tracks(songs) }
                 if resultsQuery == searchQuery && matches.isEmpty && songs.isEmpty && artists.isEmpty && albums.isEmpty && failure == nil {
-                    empty("No matches", text: "Try another song, artist, or album.", icon: "magnifyingglass")
+                    EmptyState(title: "No matches", text: "Try another song, artist, or album.", icon: "magnifyingglass")
                 } else if resultsQuery != searchQuery && matches.isEmpty && songs.isEmpty && artists.isEmpty && albums.isEmpty && library.server != nil && failure == nil {
                     ProgressView("Searching…").controlSize(.small)
                 }
@@ -406,23 +358,14 @@ import SwiftUI
         case .page(.artists), .page(.albums), .page(.songs):
             EmptyView()
         case .page(.decades):
-            if decades.isEmpty && !loadingPage && failure == nil { empty("No albums with a year", text: nil, icon: "calendar") }
+            if decades.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No albums with a year", icon: "calendar") }
             LazyVStack(alignment: .leading, spacing: 6) {
                 ForEach(decades, id: \.self) { year in
-                    Button { library.navigate(.decade(year)) } label: {
-                        HStack {
-                            Text(String(year) + "s")
-                            Spacer()
-                            Image(systemName: "chevron.right").foregroundStyle(mutedText)
-                        }
-                        .padding(9)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(SubtleButton(row: true))
+                    ChevronRow(title: "\(year)s") { library.navigate(.decade(year)) }
                 }
             }
         case .decade:
-            if albums.isEmpty && !loadingPage && failure == nil { empty("No albums in this decade", text: nil, icon: "calendar") }
+            if albums.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No albums in this decade", icon: "calendar") }
             albumGrid(albums)
             loadMore
         case .page(.browse):
@@ -430,7 +373,7 @@ import SwiftUI
                 library.navigate(.page($0))
             }
         case .page(.folders):
-            if directories.isEmpty && !loadingPage && failure == nil { empty("No folders", text: nil, icon: "folder") }
+            if directories.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No folders", icon: "folder") }
             collectionLinks(directories, title: \.name) {
                 library.navigate(.directory(id: $0.id, title: $0.name))
             }
@@ -438,13 +381,13 @@ import SwiftUI
             collectionLinks(folderEntries, title: \.title) {
                 library.navigate(.directory(id: $0.id, title: $0.title))
             }
-            if folderEntries.isEmpty && songs.isEmpty && !loadingPage && failure == nil { empty("This folder is empty", text: nil, icon: "folder") }
+            if folderEntries.isEmpty && songs.isEmpty && !loadingPage && failure == nil { EmptyState(title: "This folder is empty", icon: "folder") }
             if !songs.isEmpty {
                 Button("Queue Songs") { library.enqueue(songs) }
                 tracks(songs)
             }
         case .page(.genres):
-            if genres.isEmpty && !loadingPage && failure == nil { empty("No genres", text: nil, icon: "guitars") }
+            if genres.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No genres", icon: "guitars") }
             collectionLinks(genres, title: \.value) { library.navigate(.genre($0)) }
         case .genre:
             Picker("Browse Genre", selection: $genreShowsSongs) {
@@ -456,68 +399,42 @@ import SwiftUI
             .frame(maxWidth: 220, alignment: .leading)
             .disabled(busy)
             if genreShowsSongs {
-                if songs.isEmpty && !loadingPage && failure == nil { empty("No songs in this genre", text: nil, icon: "music.note") }
+                if songs.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No songs in this genre", icon: "music.note") }
                 tracks(songs)
             } else {
-                if albums.isEmpty && !loadingPage && failure == nil { empty("No albums in this genre", text: nil, icon: "square.stack") }
+                if albums.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No albums in this genre", icon: "square.stack") }
                 albumGrid(albums)
             }
             loadMore
         case .page(.playlists):
             Button(action: buildPlaylist) { Label("Build Playlist…", systemImage: "plus") }
                 .buttonStyle(SubtleButton(prominent: true, framed: true))
-            if playlists.isEmpty && !loadingPage && failure == nil { empty("No playlists", text: "Save a queue to create one.", icon: "music.note.list") }
+            if playlists.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No playlists", text: "Save a queue to create one.", icon: "music.note.list") }
             LazyVStack(alignment: .leading, spacing: 4) {
                 ForEach(playlists) { playlist in
-                    Button { library.navigate(.playlist(playlist)) } label: {
-                        HStack {
-                            Text(playlist.name)
-                            Spacer()
-                            Image(systemName: "chevron.right").foregroundStyle(mutedText)
-                        }
-                        .padding(9)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(SubtleButton(row: true))
-                    .contextMenu { playlistContextMenu(playlist) }
+                    ChevronRow(title: playlist.name) { library.navigate(.playlist(playlist)) }
+                        .contextMenu { playlistContextMenu(playlist) }
                 }
             }
         case .playlist(let playlist):
-            pageTitle(playlist.name)
-            HStack(spacing: 10) {
-                Button { library.play(songs) } label: { Label("Play Playlist", systemImage: "play.fill") }
-                    .buttonStyle(SubtleButton(prominent: true, framed: true))
-                    .disabled(!library.canRequestPlayback)
-                Button { library.shuffle(songs) } label: { Label("Shuffle", systemImage: "shuffle") }
-                    .buttonStyle(SubtleButton(framed: true))
-                    .disabled(!library.canRequestPlayback)
-                Menu {
-                    Button("Queue Songs") { library.enqueue(songs) }
-                } label: {
-                    Image(systemName: "ellipsis.circle").frame(width: 36, height: 26).contentShape(Rectangle())
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .modifier(ButtonFeedback())
-                .accessibilityLabel("Playlist Actions")
-                .help("Playlist Actions")
+            Text(playlist.name).font(.system(size: 34, weight: .bold, design: .rounded)).accessibilityAddTraits(.isHeader)
+            collectionActions(playLabel: "Play Playlist", shuffleLabel: "Shuffle", menuLabel: "Playlist Actions",
+                              playDisabled: !library.canRequestPlayback, disabled: songs.isEmpty,
+                              onPlay: { library.play(songs) }, onShuffle: { library.shuffle(songs) }) {
+                Button("Queue Songs") { library.enqueue(songs) }
             }
-            .controlSize(.large)
-            .disabled(songs.isEmpty)
-            if songs.isEmpty && !loadingPage && failure == nil { empty("This playlist is empty", text: nil, icon: "music.note.list") }
+            if songs.isEmpty && !loadingPage && failure == nil { EmptyState(title: "This playlist is empty", icon: "music.note.list") }
             tracks(songs, numbered: true, showsArtist: true)
         case .page(.favorites):
             let favorites = songs.filter { library.favoriteOverrides[$0.id] != false }
-            if favorites.isEmpty && !loadingPage && failure == nil { empty("No favorite songs", text: nil, icon: "heart") }
+            if favorites.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No favorite songs", icon: "heart") }
             tracks(favorites)
         case .page(.history):
-            if library.history.isEmpty { empty("No listening history", text: "Songs you play in Teacup will appear here.", icon: "clock.arrow.circlepath") }
+            if library.history.isEmpty { EmptyState(title: "No listening history", text: "Songs you play in Teacup will appear here.", icon: "clock.arrow.circlepath") }
             tracks(library.history)
         case .page(.files):
             if library.files.isEmpty {
-                empty("Your local library is empty", text: "Add audio files from this Mac to start listening.", icon: "folder")
+                EmptyState(title: "Your local library is empty", text: "Add audio files from this Mac to start listening.", icon: "folder")
             } else { tracks(library.files) }
         case .page(.settings):
             VStack(alignment: .leading, spacing: 28) {
@@ -546,50 +463,27 @@ import SwiftUI
             if loadingPage && songs.isEmpty {
                 ProgressView("Loading tracks…").controlSize(.small)
             } else if songs.isEmpty && failure == nil {
-                empty("No tracks in this album", text: nil, icon: "music.note")
+                EmptyState(title: "No tracks in this album", icon: "music.note")
             }
             tracks(songs, numbered: true)
         case .artist(let reference):
             let artist = detailArtist ?? reference
-            VStack(alignment: .leading, spacing: 10) {
-                Text(artist.name)
-                    .font(.system(size: 42, weight: .bold, design: .rounded))
-                    .accessibilityAddTraits(.isHeader)
-                    .lineLimit(3)
+            let actionsDisabled = albums.isEmpty || artistAction != nil || !library.canRequestPlayback
+            detailHeader(title: artist.name, spacing: 10, shadow: true) {
                 if let count = artist.albumCount {
-                    Text("\(count) \(count == 1 ? "album" : "albums")")
-                        .font(.callout)
-                        .foregroundStyle(mutedText)
+                    Text("\(count) \(count == 1 ? "album" : "albums")").font(.callout).foregroundStyle(mutedText)
                 }
                 HStack(spacing: 10) {
-                    Button { artistAction = .play } label: { Label("Play Artist", systemImage: "play.fill") }
-                        .buttonStyle(SubtleButton(prominent: true, framed: true))
-                        .disabled(albums.isEmpty || artistAction != nil || !library.canRequestPlayback)
-                    Button { artistAction = .shuffle } label: { Label("Shuffle Artist", systemImage: "shuffle") }
-                        .buttonStyle(SubtleButton(framed: true))
-                        .disabled(albums.isEmpty || artistAction != nil || !library.canRequestPlayback)
-                    Menu {
+                    collectionActions(playLabel: "Play Artist", shuffleLabel: "Shuffle Artist", menuLabel: "Artist Actions",
+                                      playDisabled: actionsDisabled, menuDisabled: actionsDisabled, large: false,
+                                      onPlay: { artistAction = .play }, onShuffle: { artistAction = .shuffle }) {
                         Button("Start Artist Radio") { artistAction = .radio }
-                    } label: {
-                        Image(systemName: "ellipsis.circle").frame(width: 36, height: 26).contentShape(Rectangle())
                     }
-                    .menuStyle(.button)
-                    .buttonStyle(.plain)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .modifier(ButtonFeedback())
-                    .accessibilityLabel("Artist Actions")
-                    .help("Artist Actions")
-                    .disabled(albums.isEmpty || artistAction != nil || !library.canRequestPlayback)
                     if artistAction != nil {
                         ProgressView().controlSize(.small).accessibilityLabel("Loading artist catalog")
                     }
                 }
             }
-            .foregroundStyle(textColor)
-            .shadow(color: .black.opacity(0.62), radius: 5, y: 1)
-            .frame(maxWidth: 550, minHeight: 262, alignment: .bottomLeading)
-            .frame(maxWidth: .infinity, alignment: .leading)
             artistSongSection("Top Songs", songs: topArtistSongs)
             artistNewReleases
             artistDiscography(artist)
@@ -606,7 +500,7 @@ import SwiftUI
 
     @ViewBuilder private func artistSongSection(_ title: String, songs: [Track]) -> some View {
         if !songs.isEmpty {
-            Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            SectionHeader(title)
             tracks(songs, numbered: true, showsArtwork: true)
         }
     }
@@ -615,9 +509,7 @@ import SwiftUI
         let sections = Dictionary(grouping: albums + featuredArtistAlbums) { $0.section(for: artist) }
         ForEach(Album.ArtistSection.allCases) { section in
             if let entries = sections[section], !entries.isEmpty {
-                HStack {
-                    Text(section.rawValue).font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                    Spacer()
+                SectionHeader(section.rawValue) {
                     if section == .album {
                         Button("Queue Songs") { artistAction = .queue }.disabled(artistAction != nil)
                     }
@@ -630,13 +522,13 @@ import SwiftUI
             }
         }
         if albums.isEmpty && featuredArtistAlbums.isEmpty && !loadingPage && failure == nil {
-            empty("No releases in your library", text: nil, icon: "square.stack")
+            EmptyState(title: "No releases in your library", icon: "square.stack")
         }
     }
 
     @ViewBuilder private var artistSimilarSection: some View {
         if !similarArtists.isEmpty {
-            Text("Similar Artists").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            SectionHeader("Similar Artists")
             if similarFromGenres {
                 Text("Based on shared genres").font(.caption).foregroundStyle(mutedText)
             }
@@ -762,12 +654,10 @@ import SwiftUI
                     }
                     ProgressView().controlSize(.small).accessibilityLabel("Checking new releases")
                 } else {
-                    Button {
+                    SymbolButton(symbol: "arrow.clockwise", label: "Refresh New Releases",
+                                 font: .body, width: 26, height: 24) {
                         Task { await library.loadHomeReleases(refresh: true) }
-                    } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(SubtleButton())
-                    .accessibilityLabel("Refresh New Releases")
-                    .help("Refresh New Releases")
+                    }
                 }
             }
             releaseGrid(preview ? Array(library.homeReleases.prefix(12)) : library.homeReleases)
@@ -782,23 +672,18 @@ import SwiftUI
 
     private var artistNewReleases: some View {
         let saved: [HomeRelease]
-        if case .artist(let artist) = route {
-            saved = HomeRelease.saved(for: detailArtist ?? artist, in: library.homeReleases)
-        } else {
-            saved = []
-        }
         let owned: [Album]
         if case .artist(let artist) = route {
-            owned = albums.filter { $0.section(for: detailArtist ?? artist) == .album }
+            let resolved = detailArtist ?? artist
+            saved = HomeRelease.saved(for: resolved, in: library.homeReleases)
+            owned = albums.filter { $0.section(for: resolved) == .album }
         } else {
-            owned = []
+            saved = []; owned = []
         }
-        let visible: [HomeRelease]
-        if case .releases(let items) = releaseCatalog {
-            visible = HomeRelease.refreshed(items, saved: saved, albums: owned)
-        } else {
-            visible = HomeRelease.refreshed(saved.compactMap(\.catalog), saved: saved, albums: owned)
-        }
+        let catalog: [ArtistRelease]
+        if case .releases(let items) = releaseCatalog { catalog = items }
+        else { catalog = saved.compactMap(\.catalog) }
+        let visible = HomeRelease.refreshed(catalog, saved: saved, albums: owned)
         return Group {
             if !visible.isEmpty {
                 VStack(alignment: .leading, spacing: 12) {
@@ -818,27 +703,12 @@ import SwiftUI
         coverGrid(items) { item in
             VStack(alignment: .leading, spacing: 6) {
                 if let album = item.album {
-                    Button { library.navigate(.album(album)) } label: { releaseTile(item) }
-                        .buttonStyle(TextLinkButton())
+                    MediaCard(title: item.title, cover: album.coverArt, server: library.server, release: item,
+                              onOpen: { library.navigate(.album(album)) })
                         .modifier(PrefetchAlbumOnHover(server: library.server, albumID: album.id))
-                        .help(item.title)
                     albumCreditLinks(album).font(.caption)
                 } else if let release = item.catalog {
-                    Link(destination: release.url) {
-                        releaseTile(item)
-                            .overlay(alignment: .topTrailing) {
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .padding(5)
-                                    .background(.black.opacity(0.65), in: Circle())
-                                    .padding(7)
-                                    .accessibilityHidden(true)
-                            }
-                    }
-                        // Underlines its title on hover, like the tiles for albums already in the library.
-                        .buttonStyle(TextLinkButton())
-                        .help("View \(item.title) on MusicBrainz (opens in browser)")
+                    MediaCard(title: item.title, cover: nil, server: library.server, release: item, externalURL: release.url)
                     HStack(spacing: 5) {
                         ForEach(release.credits ?? [], id: \.artist.id) { credit in
                             ArtistCredit(library: library, name: credit.name ?? credit.artist.name,
@@ -851,10 +721,6 @@ import SwiftUI
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-    }
-
-    private func releaseTile(_ release: HomeRelease) -> some View {
-        albumTile(title: release.title, cover: release.album?.coverArt, release: release)
     }
 
     private func loadArtistTopSongs() async {
@@ -962,62 +828,59 @@ import SwiftUI
         }
     }
 
-    private func albumTitle(_ album: Album) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text(album.name)
-                .foregroundStyle(textColor)
+    private func detailHeader<Body: View>(title: String, spacing: CGFloat = 9, shadow: Bool = false,
+                                          @ViewBuilder content: () -> Body) -> some View {
+        VStack(alignment: .leading, spacing: spacing) {
+            Text(title)
                 .font(.system(size: 42, weight: .bold, design: .rounded))
                 .accessibilityAddTraits(.isHeader)
                 .lineLimit(3)
-            albumCredits(album)
-            let facts = [album.year.map { String($0) },
-                         songs.isEmpty ? nil : "\(songs.count) \(songs.count == 1 ? "song" : "songs")"].compactMap { $0 }
-            if !facts.isEmpty {
-                Text(facts.joined(separator: " · "))
-                    .font(.callout).foregroundStyle(mutedText)
-            }
-            HStack(spacing: 10) {
-                Button { library.play(songs) } label: { Label("Play Album", systemImage: "play.fill") }
-                    .buttonStyle(SubtleButton(prominent: true, framed: true))
-                    .disabled(!library.canRequestPlayback)
-                Button { library.shuffle(songs) } label: { Label("Shuffle", systemImage: "shuffle") }
-                    .buttonStyle(SubtleButton(framed: true))
-                    .disabled(!library.canRequestPlayback)
-                Menu {
-                    Button("Queue Songs") { library.enqueue(songs) }
-                    Button("Start Album Radio") {
-                        if let seed = songs.randomElement() { library.startRadio(seed) }
-                    }
-                    .disabled(!library.canRequestPlayback)
-                } label: {
-                    Image(systemName: "ellipsis.circle").frame(width: 36, height: 26).contentShape(Rectangle())
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .modifier(ButtonFeedback())
-                .accessibilityLabel("Album Actions")
-                .help("Album Actions")
-            }
-            .controlSize(.large)
-            .disabled(songs.isEmpty)
-            .padding(.top, 6)
+            content()
         }
         .foregroundStyle(textColor)
+        .shadow(color: shadow ? .black.opacity(0.62) : .clear, radius: shadow ? 5 : 0, y: shadow ? 1 : 0)
         .frame(maxWidth: 550, minHeight: 262, alignment: .bottomLeading)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func pageTitle(_ title: String) -> some View {
-        Text(title).font(.system(size: 34, weight: .bold, design: .rounded)).accessibilityAddTraits(.isHeader)
+    private func collectionActions<MenuContent: View>(
+        playLabel: String, shuffleLabel: String, menuLabel: String,
+        playDisabled: Bool, menuDisabled: Bool = false, disabled: Bool = false, large: Bool = true,
+        onPlay: @escaping () -> Void, onShuffle: @escaping () -> Void,
+        @ViewBuilder menu: @escaping () -> MenuContent
+    ) -> some View {
+        HStack(spacing: 10) {
+            Button(action: onPlay) { Label(playLabel, systemImage: "play.fill") }
+                .buttonStyle(SubtleButton(prominent: true, framed: true))
+                .disabled(playDisabled)
+            Button(action: onShuffle) { Label(shuffleLabel, systemImage: "shuffle") }
+                .buttonStyle(SubtleButton(framed: true))
+                .disabled(playDisabled)
+            IconMenu(label: menuLabel, content: menu)
+                .disabled(menuDisabled)
+        }
+        .controlSize(large ? .large : .regular)
+        .disabled(disabled)
     }
 
-    private func groupHeading(_ title: String, destination: Library.Page) -> some View {
-        HStack {
-            Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            Spacer()
-            seeAll(.page(destination))
+    private func albumTitle(_ album: Album) -> some View {
+        detailHeader(title: album.name) {
+            albumCredits(album)
+            let facts = [album.year.map { String($0) },
+                         songs.isEmpty ? nil : "\(songs.count) \(songs.count == 1 ? "song" : "songs")"].compactMap { $0 }
+            if !facts.isEmpty {
+                Text(facts.joined(separator: " · ")).font(.callout).foregroundStyle(mutedText)
+            }
+            collectionActions(playLabel: "Play Album", shuffleLabel: "Shuffle", menuLabel: "Album Actions",
+                              playDisabled: !library.canRequestPlayback, disabled: songs.isEmpty,
+                              onPlay: { library.play(songs) }, onShuffle: { library.shuffle(songs) }) {
+                Button("Queue Songs") { library.enqueue(songs) }
+                Button("Start Album Radio") {
+                    if let seed = songs.randomElement() { library.startRadio(seed) }
+                }
+                .disabled(!library.canRequestPlayback)
+            }
+            .padding(.top, 6)
         }
     }
 
@@ -1025,17 +888,6 @@ import SwiftUI
         Button("See All") { library.navigate(destination) }
             .buttonStyle(SubtleButton())
             .accessibilityLabel("See all \(destination.title)")
-    }
-
-    private func empty(_ title: String, text: String?, icon: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Image(systemName: icon).font(.title2).foregroundStyle(selection).accessibilityHidden(true)
-            Text(title).font(.headline)
-            if let text { Text(text).foregroundStyle(mutedText) }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(surface, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var disconnectedLibrary: some View {
@@ -1069,16 +921,7 @@ import SwiftUI
                                                      open: @escaping (Item) -> Void) -> some View {
         LazyVStack(alignment: .leading, spacing: 5) {
             ForEach(items) { item in
-                Button { open(item) } label: {
-                    HStack {
-                        Text(item[keyPath: title])
-                        Spacer()
-                        Image(systemName: "chevron.right").foregroundStyle(mutedText)
-                    }
-                    .padding(9)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(SubtleButton(row: true))
+                ChevronRow(title: item[keyPath: title]) { open(item) }
             }
         }
     }
@@ -1091,20 +934,11 @@ import SwiftUI
         }
     }
 
-    private func albumTile(title: String, cover: String?, release: HomeRelease? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            RecordArt(id: cover, server: library.server, release: release, zoomsOnHover: true)
-                .aspectRatio(1, contentMode: .fit)
-            Text(title).font(.callout.weight(.semibold)).foregroundStyle(textColor).lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-    }
-
     private func albumGrid(_ items: [Album]) -> some View {
         coverGrid(items) { album in
             VStack(alignment: .leading, spacing: 6) {
-                AlbumCard(album: album, server: library.server, canPlay: library.canRequestPlayback,
+                MediaCard(title: album.name, cover: album.coverArt, server: library.server,
+                          canPlay: library.canRequestPlayback,
                           onOpen: { library.navigate(.album(album)) },
                           onPlay: { Task { await playAlbum(album, shuffle: false) } })
                     .modifier(PrefetchAlbumOnHover(server: library.server, albumID: album.id))
@@ -1115,30 +949,35 @@ import SwiftUI
         }
     }
 
-    private func playAlbum(_ album: Album, shuffle: Bool, queueOnly: Bool = false) async {
-        guard let server = library.server else { return }
-        guard let songs = try? await AlbumDetailCache.shared.detail(on: server, id: album.id)?.song?.filter({ $0.isVideo != true }),
-              !songs.isEmpty else { return }
+    private func dispatchCollection(_ rawSongs: [Track]?, shuffle: Bool, queueOnly: Bool) {
+        guard let songs = rawSongs?.filter({ $0.isVideo != true }), !songs.isEmpty else { return }
         if queueOnly { library.enqueue(songs) }
         else if shuffle { library.shuffle(songs) }
         else { library.play(songs) }
+    }
+
+    private func playAlbum(_ album: Album, shuffle: Bool, queueOnly: Bool = false) async {
+        guard let server = library.server else { return }
+        let songs = try? await AlbumDetailCache.shared.detail(on: server, id: album.id)?.song
+        dispatchCollection(songs, shuffle: shuffle, queueOnly: queueOnly)
     }
 
     private func playPlaylist(_ playlist: MusicPlaylist, shuffle: Bool, queueOnly: Bool = false) async {
         guard let server = library.server else { return }
-        guard let songs = try? await server.request("getPlaylist", ["id": playlist.id]).playlist?.entry?.filter({ $0.isVideo != true }),
-              !songs.isEmpty else { return }
-        if queueOnly { library.enqueue(songs) }
-        else if shuffle { library.shuffle(songs) }
-        else { library.play(songs) }
+        let songs = try? await server.request("getPlaylist", ["id": playlist.id]).playlist?.entry
+        dispatchCollection(songs, shuffle: shuffle, queueOnly: queueOnly)
+    }
+
+    @ViewBuilder private func collectionMenuItems(_ kind: String, perform: @escaping (Bool, Bool) -> Void) -> some View {
+        Button("Play \(kind)") { perform(false, false) }.disabled(!library.canRequestPlayback)
+        Button("Shuffle \(kind)") { perform(true, false) }.disabled(!library.canRequestPlayback)
+        Button("Add to Queue") { perform(false, true) }
     }
 
     @ViewBuilder private func albumContextMenu(_ album: Album) -> some View {
-        Button("Play Album") { Task { await playAlbum(album, shuffle: false) } }
-            .disabled(!library.canRequestPlayback)
-        Button("Shuffle Album") { Task { await playAlbum(album, shuffle: true) } }
-            .disabled(!library.canRequestPlayback)
-        Button("Add to Queue") { Task { await playAlbum(album, shuffle: false, queueOnly: true) } }
+        collectionMenuItems("Album") { shuffle, queueOnly in
+            Task { await playAlbum(album, shuffle: shuffle, queueOnly: queueOnly) }
+        }
         if let artist = album.artist {
             Divider()
             Button("Go to Artist") {
@@ -1148,34 +987,19 @@ import SwiftUI
     }
 
     @ViewBuilder private func playlistContextMenu(_ playlist: MusicPlaylist) -> some View {
-        Button("Play Playlist") { Task { await playPlaylist(playlist, shuffle: false) } }
-            .disabled(!library.canRequestPlayback)
-        Button("Shuffle Playlist") { Task { await playPlaylist(playlist, shuffle: true) } }
-            .disabled(!library.canRequestPlayback)
-        Button("Add to Queue") { Task { await playPlaylist(playlist, shuffle: false, queueOnly: true) } }
+        collectionMenuItems("Playlist") { shuffle, queueOnly in
+            Task { await playPlaylist(playlist, shuffle: shuffle, queueOnly: queueOnly) }
+        }
     }
 
     private var artistList: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 15, alignment: .topLeading)], alignment: .leading, spacing: 12) {
             ForEach(artists) { artist in
-                Button { library.navigate(.artist(artist)) } label: {
-                    HStack(spacing: 10) {
-                        RecordArt(id: artist.coverArt, server: library.server, zoomsOnHover: true).frame(width: 45, height: 45)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(artist.name).font(.callout.weight(.semibold)).lineLimit(1)
-                            if let count = artist.albumCount {
-                                Text("\(count) \(count == 1 ? "album" : "albums")")
-                                    .font(.caption).foregroundStyle(mutedText)
-                            }
-                        }
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(mutedText)
-                    }
-                    .padding(8)
-                    .contentShape(Rectangle())
-                    .background(surface, in: RoundedRectangle(cornerRadius: 8))
+                ArtworkRow(title: artist.name,
+                           subtitle: artist.albumCount.map { "\($0) \($0 == 1 ? "album" : "albums")" },
+                           cover: artist.coverArt, server: library.server, artSize: 45, pixels: 360, card: true) {
+                    library.navigate(.artist(artist))
                 }
-                .buttonStyle(SubtleButton(row: true))
             }
         }
     }
@@ -1470,6 +1294,13 @@ import SwiftUI
         }
     }
 
+    private func appendPage<Item: Identifiable>(_ rows: [Item], to target: inout [Item]) {
+        let known = Set(target.map(\.id))
+        target.append(contentsOf: rows.filter { !known.contains($0.id) })
+        offset += rows.count
+        more = rows.count == batch
+    }
+
     private func loadPage(more append: Bool) async {
         guard !busy else { return }
         failure = nil
@@ -1563,11 +1394,7 @@ import SwiftUI
                     "type": "byYear", "fromYear": String(year + 9), "toYear": String(year),
                     "size": String(batch), "offset": String(offset)
                 ])
-                let rows = reply.albumList2?.album ?? []
-                let known = Set(albums.map(\.id))
-                albums.append(contentsOf: rows.filter { !known.contains($0.id) })
-                offset += rows.count
-                more = rows.count == batch
+                appendPage(reply.albumList2?.album ?? [], to: &albums)
             case .page(.folders):
                 directories = try await server.request("getIndexes").indexes?.index?.flatMap(\.artist) ?? []
             case .directory(let id, _):
@@ -1580,18 +1407,10 @@ import SwiftUI
                 let page = ["genre": genre.value, "offset": String(offset)]
                 if genreShowsSongs {
                     let reply = try await server.request("getSongsByGenre", page.merging(["count": String(batch)]) { _, new in new })
-                    let rows = reply.songsByGenre?.song ?? []
-                    let known = Set(songs.map(\.id))
-                    songs.append(contentsOf: rows.filter { !known.contains($0.id) })
-                    offset += rows.count
-                    more = rows.count == batch
+                    appendPage(reply.songsByGenre?.song ?? [], to: &songs)
                 } else {
                     let reply = try await server.request("getAlbumList2", page.merging(["type": "byGenre", "size": String(batch)]) { _, new in new })
-                    let rows = reply.albumList2?.album ?? []
-                    let known = Set(albums.map(\.id))
-                    albums.append(contentsOf: rows.filter { !known.contains($0.id) })
-                    offset += rows.count
-                    more = rows.count == batch
+                    appendPage(reply.albumList2?.album ?? [], to: &albums)
                 }
             case .page(.favorites):
                 songs = try await server.request("getStarred2").starred2?.song ?? []
