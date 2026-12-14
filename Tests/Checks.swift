@@ -241,6 +241,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("releaseResumeCheck") { try await releaseResumeCheck(origin) },
             CheckCase("invariantPlaybackQueueChecks") { try InvariantChecks.playbackQueueChecks() },
             CheckCase("invariantReleaseDateChecks") { try InvariantChecks.releaseDateChecks() },
+            CheckCase("invariantListenTrackerChecks") { try InvariantChecks.listenTrackerChecks() },
         ]
         let argFilter = CommandLine.arguments.dropFirst(3).first { !$0.isEmpty }
         let envFilter = ProcessInfo.processInfo.environment["TEACUP_CHECKS"].flatMap { $0.isEmpty ? nil : $0 }

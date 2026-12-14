@@ -479,4 +479,116 @@ enum InvariantChecks {
         try require(ReleaseDate("2026-06-15").isRecent(asOf: referenceNow), "Today must be recent.")
         try require(!ReleaseDate("2026-06-16").isRecent(asOf: referenceNow), "Future date must not be recent.")
     }
+
+    // MARK: - ListenTracker
+
+    static func listenTrackerChecks() throws {
+        // Counterexample 3a: negative positions must not accumulate listening time.
+        var neg = ListenTracker()
+        _ = neg.advance(to: -5, length: 60, playing: true)
+        _ = neg.advance(to: 0, length: 60, playing: true)
+        try require(neg.listened == 0, "Negative positions must not contribute to listened (got \(neg.listened)).")
+
+        // Counterexample 3b: NaN position must not poison lastPosition and drop the next valid step.
+        var nanCase = ListenTracker()
+        _ = nanCase.advance(to: 10, length: 60, playing: true)
+        _ = nanCase.advance(to: .nan, length: 60, playing: true)
+        _ = nanCase.advance(to: 12, length: 60, playing: true)
+        try require(nanCase.listened == 2, "A NaN sample must be ignored without poisoning lastPosition (got \(nanCase.listened)).")
+
+        // Exact boundary checks: 30s ineligible, 30.1s eligible, 5.0s step accepted, 5.001s step ignored,
+        // unknown duration (length <= 0) requires 240s, long duration caps at 240s.
+        for shortLen in [0.1, 15.0, 29.9, 30.0] {
+            var tracker = ListenTracker()
+            let fired = (0...400).contains { tracker.advance(to: Double($0), length: shortLen, playing: true) }
+            try require(!fired && !tracker.isSubmitted, "Length \(shortLen)s must never scrobble.")
+        }
+        do {
+            var exact = ListenTracker()
+            _ = exact.advance(to: 0, length: 60, playing: true)
+            _ = exact.advance(to: 5.0, length: 60, playing: true)
+            _ = exact.advance(to: 10.001, length: 60, playing: true) // step 5.001 > 5, ignored
+            try require(abs(exact.listened - 5.0) < 1e-9, "Step == 5.0 must count; step > 5.0 must not.")
+        }
+        do {
+            var unknownLen = ListenTracker()
+            let firedAt = (0...300).filter { unknownLen.advance(to: Double($0), length: 0, playing: true) }
+            try require(firedAt == [240] && unknownLen.isSubmitted, "Unknown duration must submit once at 240s.")
+        }
+        do {
+            var nanLen = ListenTracker()
+            let fired = (0...300).contains { nanLen.advance(to: Double($0), length: .nan, playing: true) }
+            try require(!fired && !nanLen.isSubmitted, "NaN length must never submit.")
+        }
+
+        // Seeded randomized property check: 500 playback traces of up to 120 samples each.
+        let seed: UInt64 = 0x51A7_B003_2026_0003
+        var rng = SplitMix64(seed: seed)
+        let candidateLengths: [Double] = [-5, 0, 10, 30, 30.5, 60, 120, 480, 900, .nan, .infinity]
+        for trial in 0..<500 {
+            var tracker = ListenTracker()
+            var modelListened = 0.0
+            var modelLast: Double?
+            var modelSubmitted = false
+            var submissions = 0
+            let baseLength = candidateLengths[rng.nextInt(in: 0...(candidateLengths.count - 1))]
+            var pos = 0.0
+            let steps = rng.nextInt(in: 20...120)
+            for step in 0..<steps {
+                let ctx = "seed=\(seed) trial=\(trial) step=\(step)"
+                let playing = rng.nextInt(in: 0...4) != 0 // 80% playing
+                let len = rng.nextInt(in: 0...19) == 0
+                    ? candidateLengths[rng.nextInt(in: 0...(candidateLengths.count - 1))]
+                    : baseLength
+                let sample: Double
+                switch rng.nextInt(in: 0...9) {
+                case 0...5:
+                    pos += rng.nextDouble(in: 0.1...5.0)
+                    sample = pos
+                case 6:
+                    pos += rng.nextDouble(in: 5.1...60.0) // forward seek
+                    sample = pos
+                case 7:
+                    pos = max(0, pos - rng.nextDouble(in: 0.5...30.0)) // backward seek
+                    sample = pos
+                case 8:
+                    sample = pos // duplicate position
+                default:
+                    let glitches: [Double] = [-10, -0.01, .nan, .infinity, -.infinity]
+                    sample = glitches[rng.nextInt(in: 0...(glitches.count - 1))]
+                }
+
+                let prevListened = tracker.listened
+                let submittedNow = tracker.advance(to: sample, length: len, playing: playing)
+
+                // Reference model check.
+                var expectedSubmit = false
+                if !modelSubmitted && sample.isFinite && sample >= 0 {
+                    if playing, let prev = modelLast {
+                        let delta = sample - prev
+                        if delta > 0 && delta <= 5 { modelListened += delta }
+                    }
+                    let eligible = !len.isNaN && (len <= 0 || len > 30)
+                    let threshold = len > 0 ? min(len / 2, 240) : 240
+                    if playing && modelLast != nil && eligible && modelListened >= threshold {
+                        modelSubmitted = true
+                        expectedSubmit = true
+                    }
+                    modelLast = sample
+                }
+
+                if submittedNow { submissions += 1 }
+                try require(submittedNow == expectedSubmit, "\(ctx): submit mismatch (got \(submittedNow), expected \(expectedSubmit)).")
+                try require(submissions <= 1, "\(ctx): submitted more than once.")
+                try require(tracker.isSubmitted == modelSubmitted, "\(ctx): isSubmitted mismatch.")
+                try require(tracker.listened.isFinite && tracker.listened >= 0, "\(ctx): listened must be finite and non-negative.")
+                try require(tracker.listened >= prevListened, "\(ctx): listened must be monotonically non-decreasing.")
+                try require(abs(tracker.listened - modelListened) < 1e-9, "\(ctx): listened diverged from model.")
+                if submittedNow {
+                    try require(playing, "\(ctx): must never submit while paused.")
+                    try require(!len.isNaN && (len <= 0 || len > 30), "\(ctx): submitted for ineligible length \(len).")
+                }
+            }
+        }
+    }
 }
