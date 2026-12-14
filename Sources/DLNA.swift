@@ -94,7 +94,7 @@ struct DLNAError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-struct DLNAPlaybackSample {
+struct DLNAPlaybackSample: Sendable {
     struct PriorPosition: Sendable {
         let position: Double
         let sampledAt: ContinuousClock.Instant
