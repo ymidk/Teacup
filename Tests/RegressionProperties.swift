@@ -1086,8 +1086,7 @@ private enum DeferredReqStep: Sendable, CustomStringConvertible {
         library.toggle()
 
         // Simulate an in-flight receiver queue update / command deferring user requests.
-        library.deferringPlaybackRequests = true
-        library.outputBusy = true
+        let syncToken = library.beginDeferredSyncForTesting()
         try require(library.canRequestPlayback, "canRequestPlayback must stay true while deferringPlaybackRequests is true")
 
         var expectedTargetTrackTitle: String?
@@ -1116,7 +1115,7 @@ private enum DeferredReqStep: Sendable, CustomStringConvertible {
             try require(library.pendingPlaybackRequest != nil, "Deferred request must be captured in pendingPlaybackRequest")
         }
 
-        library.finishDeferredReceiverCommand()
+        library.finishDeferredSyncForTesting(syncToken)
         try require(!library.deferringPlaybackRequests && !library.outputBusy && library.pendingPlaybackRequest == nil,
                     "finishDeferredReceiverCommand must clear deferral flags and consume pending request")
         if let expectedTargetTrackTitle {
@@ -1802,7 +1801,6 @@ private struct SeekSettlingCase: Sendable, CustomStringConvertible {
         defer { library.monitorVolume(nil) }
         library.addDiscoveredOutput(receiver)
         library.selectOutput(receiver)
-        library.playing = true // Makes volumeMonitor poll every 3s
 
         let ready = try await waitUntil(timeout: .seconds(2)) {
             library.receiverVolumeRange != nil && library.receiverVolume != nil && clock.nextDeadline != nil
