@@ -38,20 +38,11 @@ import SwiftUI
         var id: Self { self }
         var icon: String {
             switch self {
-            case .home: "house"
-            case .search: "magnifyingglass"
-            case .artists: "person.2"
-            case .albums: "square.stack"
-            case .songs: "music.note"
-            case .genres: "guitars"
-            case .playlists: "music.note.list"
-            case .favorites: "heart"
-            case .history: "clock.arrow.circlepath"
-            case .decades: "calendar"
-            case .folders: "folder.fill"
-            case .browse: "square.grid.2x2"
-            case .files: "folder"
-            case .settings: "gearshape"
+            case .home: "house"; case .search: "magnifyingglass"; case .artists: "person.2"
+            case .albums: "square.stack"; case .songs: "music.note"; case .genres: "guitars"
+            case .playlists: "music.note.list"; case .favorites: "heart"; case .history: "clock.arrow.circlepath"
+            case .decades: "calendar"; case .folders: "folder.fill"; case .browse: "square.grid.2x2"
+            case .files: "folder"; case .settings: "gearshape"
             }
         }
     }
@@ -66,35 +57,22 @@ import SwiftUI
 
         var key: Key {
             switch self {
-            case .page(let page): .page(page)
-            case .album(let album): .album(album.id)
-            case .artist(let artist): .artist(artist.id)
-            case .playlist(let playlist): .playlist(playlist.id)
-            case .genre(let genre): .genre(genre.id)
-            case .decade(let year): .decade(year)
-            case .directory(let id, _): .directory(id)
-            case .newReleases: .newReleases
+            case .page(let p): .page(p); case .album(let a): .album(a.id); case .artist(let a): .artist(a.id)
+            case .playlist(let p): .playlist(p.id); case .genre(let g): .genre(g.id)
+            case .decade(let y): .decade(y); case .directory(let id, _): .directory(id); case .newReleases: .newReleases
             }
         }
 
         var title: String {
             switch self {
-            case .page(let page): page.rawValue
-            case .album(let album): album.name
-            case .artist(let artist): artist.name
-            case .playlist(let playlist): playlist.name
-            case .genre(let genre): genre.value
-            case .decade(let year): "\(year)s"
-            case .directory(_, let title): title
-            case .newReleases: "New Releases"
+            case .page(let p): p.rawValue; case .album(let a): a.name; case .artist(let a): a.name
+            case .playlist(let p): p.name; case .genre(let g): g.value
+            case .decade(let y): "\(y)s"; case .directory(_, let t): t; case .newReleases: "New Releases"
             }
         }
 
         var needsServer: Bool {
-            switch self {
-            case .page(.home), .page(.search), .page(.files), .page(.settings), .page(.browse): false
-            default: true
-            }
+            switch self { case .page(.home), .page(.search), .page(.files), .page(.settings), .page(.browse): false; default: true }
         }
     }
 
@@ -166,28 +144,15 @@ import SwiftUI
     var length: Double { playback.length }
     var shuffleEnabled: Bool { playback.shuffleEnabled }
     var autoplayTracks: [RelatedTrack] { playback.autoplayTracks }
-    var listenTracker: ListenTracker {
-        if case .active(let session) = playback.phase { return session.listenTracker }
-        return ListenTracker()
-    }
-    var repeatMode: RepeatMode {
-        get { playback.repeatMode }
-        set { dispatch(.setRepeatMode(newValue)) }
-    }
+    var listenTracker: ListenTracker { if case .active(let s) = playback.phase { s.listenTracker } else { ListenTracker() } }
+    var repeatMode: RepeatMode { get { playback.repeatMode } set { dispatch(.setRepeatMode(newValue)) } }
     var autoplayEnabled: Bool {
         get { playback.autoplayEnabled }
-        set {
-            UserDefaults.standard.set(newValue, forKey: "autoplay-enabled")
-            dispatch(.setAutoplayEnabled(newValue))
-        }
+        set { UserDefaults.standard.set(newValue, forKey: "autoplay-enabled"); dispatch(.setAutoplayEnabled(newValue)) }
     }
-    var sleepResumeLimit: Duration {
-        get { playback.sleepResumeLimit }
-        set { playback.sleepResumeLimit = newValue }
-    }
+    var sleepResumeLimit: Duration { get { playback.sleepResumeLimit } set { playback.sleepResumeLimit = newValue } }
     var autoplayPreview: ArraySlice<RelatedTrack> {
-        guard repeatMode == .off else { return [] }
-        return autoplayTracks.prefix(max(0, 10 - (queue.count - firstUpcoming)))
+        repeatMode == .off ? autoplayTracks.prefix(max(0, 10 - (queue.count - firstUpcoming))) : []
     }
     var canStartPlayback: Bool { playback.canStartPlayback(restoringOutput: restoringOutput) }
     var canSelectOutput: Bool { playback.canSelectOutput }
@@ -196,10 +161,7 @@ import SwiftUI
 
     @Published var volume = 0.8 { didSet { updateMacVolume() } }
     @Published var replayGainEnabled = UserDefaults.standard.bool(forKey: "mac-replay-gain") {
-        didSet {
-            UserDefaults.standard.set(replayGainEnabled, forKey: "mac-replay-gain")
-            updateMacVolume()
-        }
+        didSet { UserDefaults.standard.set(replayGainEnabled, forKey: "mac-replay-gain"); updateMacVolume() }
     }
     @Published var reportsPlays: Bool = UserDefaults.standard.object(forKey: "report-plays") as? Bool ?? true {
         didSet { UserDefaults.standard.set(reportsPlays, forKey: "report-plays") }
@@ -208,15 +170,11 @@ import SwiftUI
     @Published var macTransition = MacTransition(rawValue: UserDefaults.standard.string(forKey: "mac-transition") ?? "") ?? .gapless {
         didSet {
             UserDefaults.standard.set(macTransition.rawValue, forKey: "mac-transition")
-            clearMacUpcoming()
-            prepareMacUpcoming(playback.nextEntry(automatic: true))
+            clearMacUpcoming(); prepareMacUpcoming(playback.nextEntry(automatic: true))
         }
     }
     @Published var equalizerEnabled = UserDefaults.standard.bool(forKey: "equalizer-enabled") {
-        didSet {
-            UserDefaults.standard.set(equalizerEnabled, forKey: "equalizer-enabled")
-            applyEqualizer()
-        }
+        didSet { UserDefaults.standard.set(equalizerEnabled, forKey: "equalizer-enabled"); applyEqualizer() }
     }
     @Published var equalizerGains: [Double] = {
         let gains = UserDefaults.standard.array(forKey: "equalizer-bands") as? [Double] ?? []
@@ -359,38 +317,14 @@ import SwiftUI
 
     // MARK: - Playback State Machine Dispatch & Effect Execution
 
-    private struct PlaybackUISnapshot: Equatable {
-        let queueIDs: [UUID]
-        let currentID: UUID?
-        let playing, preparingCast, outputBusy, outputCommandQuiet: Bool
-        let length: Double
-        let repeatMode: RepeatMode
-        let shuffleEnabled, autoplayEnabled, canAdvance: Bool
-        let autoplayIDs: [UUID]
-        let outputID: String
-    }
-
-    private func uiSnapshot() -> PlaybackUISnapshot {
-        PlaybackUISnapshot(
-            queueIDs: playback.queue.entries.map(\.id), currentID: playback.queue.currentID,
-            playing: playback.isPlaying, preparingCast: playback.isPreparingCast,
-            outputBusy: playback.isOutputBusy, outputCommandQuiet: playback.isOutputCommandQuiet,
-            length: playback.length, repeatMode: playback.repeatMode,
-            shuffleEnabled: playback.shuffleEnabled, autoplayEnabled: playback.autoplayEnabled,
-            canAdvance: canAdvance, autoplayIDs: playback.autoplayTracks.map(\.entry.id),
-            outputID: playback.output.id
-        )
-    }
-
     func dispatch(_ event: PlaybackEvent) {
-        let before = uiSnapshot()
+        let before = playback.uiState(restoringOutput: restoringOutput)
         let env = PlaybackEnvironment(
-            canPlay: { [weak self] track in self?.playableURL(for: track) != nil },
-            hasServer: server != nil,
-            restoringOutput: restoringOutput
+            canPlay: { [weak self] in self?.playableURL(for: $0) != nil },
+            hasServer: server != nil, restoringOutput: restoringOutput
         )
         let effects = reduce(&playback, event, now: appClock.now, env: env)
-        if uiSnapshot() != before { objectWillChange.send() }
+        if playback.uiState(restoringOutput: restoringOutput) != before { objectWillChange.send() }
         if playbackPosition.seconds != playback.position { playbackPosition.seconds = playback.position }
         if dlna.relay != nil { dlna.interruptedPosition = playback.interruptedPosition }
         for effect in effects { perform(effect) }
@@ -399,63 +333,40 @@ import SwiftUI
     private func perform(_ effect: PlaybackEffect) {
         switch effect {
         case .startOutput(let token, let entry, let resumeAt, let autoplay, let seekToken):
-            if playback.capabilities.relay {
-                startDLNAOutput(token: token, entry: entry, resumeAt: resumeAt)
-            } else if let url = playableURL(for: entry.track) {
-                startMacOutput(url, token: token, at: resumeAt, autoplay: autoplay, seekToken: seekToken)
-            }
-        case .cancelStart:
-            _ = dlna.cancelStart()
-        case .stopOutput:
-            stopMacOutput()
-            stopRelay()
-        case .awaitOutputStop(let token, let stopPreviousDevice):
-            let previous = previousRendererForStop
-            previousRendererForStop = nil
+            if playback.capabilities.relay { startDLNAOutput(token: token, entry: entry, resumeAt: resumeAt) }
+            else if let url = playableURL(for: entry.track) { startMacOutput(url, token: token, at: resumeAt, autoplay: autoplay, seekToken: seekToken) }
+        case .cancelStart: _ = dlna.cancelStart()
+        case .stopOutput: stopMacOutput(); stopRelay()
+        case .awaitOutputStop(let token, let stopPrevious):
+            let previous = previousRendererForStop; previousRendererForStop = nil
             Task { [weak self] in
                 guard let self else { return }
                 await self.dlna.whenIdle()
-                if stopPreviousDevice, let previous { _ = try? await previous.call("Stop") }
+                if stopPrevious, let previous { _ = try? await previous.call("Stop") }
                 self.dispatch(.outputStopCompleted(token: token))
             }
-        case .sendOutputCommand(let token, let commandToken, let action):
-            sendDLNACommand(token: token, commandToken: commandToken, action: action)
-        case .pauseLocal:
-            player.pause(); macUpcoming?.overlap?.pause()
-        case .resumeLocal:
-            player.play()
-            if fadeBeginning != nil { macUpcoming?.overlap?.play() }
-        case .seekLocal(let token, let seekToken, let target):
-            seekMacOutput(token: token, seekToken: seekToken, target: target)
-        case .bindLocalToken(let token):
-            macActiveToken = token
-        case .pollOutput(let token):
-            pollDLNAOutput(token: token)
-        case .checkTransferFault:
-            checkDLNATransferFault()
-        case .syncNextIfNeeded:
-            if let device = renderer, dlna.hasQueueUpdate { Task { await updateReceiverQueue(device) } }
-        case .prepareNext(let entry):
-            if playback.capabilities.relay { prepareNextCast(entry) } else { prepareMacUpcoming(entry) }
-        case .clearNext:
-            clearMacUpcoming(); dlna.clearUpcoming()
-        case .syncNextOnOutput(let token, let commandToken):
+        case .sendOutputCommand(let token, let cmdToken, let action): sendDLNACommand(token: token, commandToken: cmdToken, action: action)
+        case .pauseLocal: player.pause(); macUpcoming?.overlap?.pause()
+        case .resumeLocal: player.play(); if fadeBeginning != nil { macUpcoming?.overlap?.play() }
+        case .seekLocal(let token, let seekToken, let target): seekMacOutput(token: token, seekToken: seekToken, target: target)
+        case .bindLocalToken(let token): macActiveToken = token
+        case .pollOutput(let token): pollDLNAOutput(token: token)
+        case .checkTransferFault: checkDLNATransferFault()
+        case .syncNextIfNeeded: if let device = renderer, dlna.hasQueueUpdate { Task { await updateReceiverQueue(device) } }
+        case .prepareNext(let entry): if playback.capabilities.relay { prepareNextCast(entry) } else { prepareMacUpcoming(entry) }
+        case .clearNext: clearMacUpcoming(); dlna.clearUpcoming()
+        case .syncNextOnOutput(let token, let cmdToken):
             guard let device = renderer else { return }
             Task { [weak self] in
                 guard let self else { return }
                 await self.dlna.updateQueue(on: device)
-                self.dispatch(.commandSucceeded(token: token, commandToken: commandToken))
+                self.dispatch(.commandSucceeded(token: token, commandToken: cmdToken))
             }
-        case .adoptRelayHandoff(let entryID):
-            if let armed = dlna.armed, armed.entry.id == entryID { _ = dlna.adopt(armed) }
-        case .setRelayPaused(let paused):
-            dlna.relay?.setPaused(paused)
-        case .noteRelayProgress:
-            dlna.relay?.noteReceiverProgress()
-        case .prewakeReceiver:
-            if let device = renderer { dlna.scheduleWake(device) }
-        case .resetWake:
-            dlna.resetWake()
+        case .adoptRelayHandoff(let entryID): if let armed = dlna.armed, armed.entry.id == entryID { _ = dlna.adopt(armed) }
+        case .setRelayPaused(let paused): dlna.relay?.setPaused(paused)
+        case .noteRelayProgress: dlna.relay?.noteReceiverProgress()
+        case .prewakeReceiver: if let device = renderer { dlna.scheduleWake(device) }
+        case .resetWake: dlna.resetWake()
         case .scheduleTimer(let id, let delay):
             timers[id]?.cancel()
             timers[id] = Task { [weak self, appClock] in
@@ -464,39 +375,24 @@ import SwiftUI
                 self.timers[id] = nil
                 self.dispatch(.timerFired(id))
             }
-        case .cancelTimer(let id):
-            timers[id]?.cancel(); timers[id] = nil
-        case .scheduleSleepResume(let token):
-            scheduleSleepResume(token: token)
-        case .cancelSleepResume:
-            sleepResumeTask?.cancel(); sleepResumeTask = nil
-        case .updateWakeLock(let held):
-            dlna.wakeLock.update(casting: held)
-        case .syncIndicator(let pos, let at, let advancing, let easing):
-            playbackPosition.syncIndicator(to: pos, at: at, advancing: advancing, easing: easing)
-        case .saveCheckpoint(let force):
-            savePlaybackCheckpoint(force: force)
-        case .recordListening(let track):
-            recordListening(track)
-        case .scrobbleListen(let track):
-            reportPlay(track, submission: true)
+        case .cancelTimer(let id): timers[id]?.cancel(); timers[id] = nil
+        case .scheduleSleepResume(let token): scheduleSleepResume(token: token)
+        case .cancelSleepResume: sleepResumeTask?.cancel(); sleepResumeTask = nil
+        case .updateWakeLock(let held): dlna.wakeLock.update(casting: held)
+        case .syncIndicator(let pos, let at, let advancing, let easing): playbackPosition.syncIndicator(to: pos, at: at, advancing: advancing, easing: easing)
+        case .saveCheckpoint(let force): savePlaybackCheckpoint(force: force)
+        case .recordListening(let track): recordListening(track)
+        case .scrobbleListen(let track): reportPlay(track, submission: true)
         case .recordSampleDiagnostic(let sample, let expected, let onArmed):
             PlaybackDiagnostics.shared.record(.receiverSample, stream: onArmed ? dlna.armed?.relay?.traceID : dlna.relay?.traceID,
                                               sample: sample, expected: expected)
-        case .recordPollFailedDiagnostic:
-            PlaybackDiagnostics.shared.record(.receiverPollFailed, stream: dlna.relay?.traceID)
-        case .captureDropout(let trigger):
-            captureDropout(trigger)
-        case .setNotice(let message):
-            notice = message
-        case .clearNoticeIfMatching(let message):
-            if notice == message { notice = nil }
-        case .openQueue:
-            showQueue = true
-        case .prepareAutoplay:
-            prepareAutoplay()
-        case .resetAutoplay:
-            resetAutoplayTask()
+        case .recordPollFailedDiagnostic: PlaybackDiagnostics.shared.record(.receiverPollFailed, stream: dlna.relay?.traceID)
+        case .captureDropout(let trigger): captureDropout(trigger)
+        case .setNotice(let message): notice = message
+        case .clearNoticeIfMatching(let message): if notice == message { notice = nil }
+        case .openQueue: showQueue = true
+        case .prepareAutoplay: prepareAutoplay()
+        case .resetAutoplay: resetAutoplayTask()
         }
     }
 
@@ -638,51 +534,34 @@ import SwiftUI
     }
 
     private func stopMacOutput() {
-        clearMacUpcoming()
-        player.pause()
-        player.removeAllItems()
-        macCurrentItem = nil
-        macActiveToken = nil
+        clearMacUpcoming(); player.pause(); player.removeAllItems(); macCurrentItem = nil; macActiveToken = nil
+    }
+
+    private func performMacSeek(to target: Double, token: PlaybackToken, seekToken: PlaybackToken) {
+        let tolerance = CMTime(seconds: 0.05, preferredTimescale: 600)
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.dispatch(.localSeekCompleted(token: token, seekToken: seekToken, position: self.player.currentTime().seconds))
+            }
+        }
     }
 
     private func startMacOutput(_ url: URL, token: PlaybackToken, at time: Double, autoplay: Bool, seekToken: PlaybackToken?) {
-        clearMacUpcoming()
-        macActiveToken = token
-        updateMacVolume()
+        clearMacUpcoming(); macActiveToken = token; updateMacVolume()
         let item = AVPlayerItem(url: url)
-        configureEqualizer(for: item)
-        macCurrentItem = item
-        observeMacItem(item, token: token)
-        player.removeAllItems()
-        player.insert(item, after: nil)
-        if time > 0, let seekToken {
-            let tolerance = CMTime(seconds: 0.05, preferredTimescale: 600)
-            player.seek(to: CMTime(seconds: time, preferredTimescale: 600),
-                        toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.dispatch(.localSeekCompleted(token: token, seekToken: seekToken, position: self.player.currentTime().seconds))
-                }
-            }
-        }
+        configureEqualizer(for: item); macCurrentItem = item; observeMacItem(item, token: token)
+        player.removeAllItems(); player.insert(item, after: nil)
+        if time > 0, let seekToken { performMacSeek(to: time, token: token, seekToken: seekToken) }
         if autoplay { player.play() } else { player.pause() }
     }
 
     private func seekMacOutput(token: PlaybackToken, seekToken: PlaybackToken, target: Double) {
         let midCrossfade = fadeBeginning != nil
         if midCrossfade { clearMacUpcoming() }
-        if macCurrentItem != nil {
-            let tolerance = CMTime(seconds: 0.05, preferredTimescale: 600)
-            player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
-                        toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.dispatch(.localSeekCompleted(token: token, seekToken: seekToken, position: self.player.currentTime().seconds))
-                }
-            }
-        } else {
-            dispatch(.localSeekCompleted(token: token, seekToken: seekToken, position: target))
-        }
+        if macCurrentItem != nil { performMacSeek(to: target, token: token, seekToken: seekToken) }
+        else { dispatch(.localSeekCompleted(token: token, seekToken: seekToken, position: target)) }
         if midCrossfade { prepareMacUpcoming(playback.nextEntry(automatic: true)) }
     }
 
@@ -703,37 +582,26 @@ import SwiftUI
 
     func clearMacUpcoming() {
         if let pending = macUpcoming {
-            if let overlap = pending.overlap {
-                overlap.pause(); overlap.removeAllItems()
-            } else if player.currentItem !== pending.item {
-                player.remove(pending.item)
-            }
+            if let overlap = pending.overlap { overlap.pause(); overlap.removeAllItems() }
+            else if player.currentItem !== pending.item { player.remove(pending.item) }
         }
-        macUpcoming = nil
-        fadeBeginning = nil
-        player.actionAtItemEnd = .pause
-        updateMacVolume()
+        macUpcoming = nil; fadeBeginning = nil; player.actionAtItemEnd = .pause; updateMacVolume()
     }
 
     private func prepareMacUpcoming(_ next: PlaybackQueue.Entry?) {
-        guard renderer == nil, let macCurrentItem, player.currentItem === macCurrentItem,
-              macTransition != .standard else { return }
+        guard renderer == nil, let macCurrentItem, player.currentItem === macCurrentItem, macTransition != .standard else { return }
         let crossfade = macTransition == .crossfade && !player.isExternalPlaybackActive
-        if let next, let pending = macUpcoming, pending.entry.id == next.id,
-           (pending.overlap != nil) == crossfade { return }
+        if let next, let pending = macUpcoming, pending.entry.id == next.id, (pending.overlap != nil) == crossfade { return }
         clearMacUpcoming()
         guard let next, let url = playableURL(for: next.track) else { return }
         let item = AVPlayerItem(url: url)
         configureEqualizer(for: item)
         if crossfade {
             let overlap = AVQueuePlayer(items: [item])
-            overlap.actionAtItemEnd = .pause
-            overlap.allowsExternalPlayback = false
-            overlap.volume = 0
+            overlap.actionAtItemEnd = .pause; overlap.allowsExternalPlayback = false; overlap.volume = 0
             macUpcoming = MacUpcoming(entry: next, item: item, overlap: overlap)
         } else if player.canInsert(item, after: player.currentItem) {
-            player.insert(item, after: player.currentItem)
-            player.actionAtItemEnd = .advance
+            player.insert(item, after: player.currentItem); player.actionAtItemEnd = .advance
             macUpcoming = MacUpcoming(entry: next, item: item, overlap: nil)
         }
     }
@@ -1352,33 +1220,22 @@ import SwiftUI
 
     #if TEACUP_TEST
     func beginDeferredSyncForTesting() -> PlaybackToken {
-        let token = playback.allocateToken()
-        dispatch(.beginSyncNext(commandToken: token))
-        return token
+        let token = playback.allocateToken(); dispatch(.beginSyncNext(commandToken: token)); return token
     }
-
-    func finishDeferredSyncForTesting(_ token: PlaybackToken) {
-        dispatch(.finishSyncNext(commandToken: token))
-    }
-
+    func finishDeferredSyncForTesting(_ token: PlaybackToken) { dispatch(.finishSyncNext(commandToken: token)) }
     func activateStartedDLNAForTesting(_ started: DLNAPlaybackSession.Started, length: Double) {
         guard let entry = playback.queue.current else { return }
         let token = playback.allocateToken()
         playback.phase = .starting(.init(token: token, entry: entry, resumeAt: 0, length: length, waking: false))
         dlna.wakeLock.update(casting: playback.holdsWakeLock)
         dispatch(.startConfirmed(token: token, stream: started.stream, sample: started.sample, resumed: started.resumed))
-        if case .active(var session) = playback.phase {
-            session.length = length
-            playback.phase = .active(session)
-        }
+        if case .active(var s) = playback.phase { s.length = length; playback.phase = .active(s) }
     }
-
     @discardableResult
     func advanceListenTrackerForTesting(to position: Double, length: Double, playing: Bool) -> Bool {
-        guard case .active(var session) = playback.phase else { return false }
-        let submitted = session.listenTracker.advance(to: position, length: length, playing: playing)
-        playback.phase = .active(session)
-        return submitted
+        guard case .active(var s) = playback.phase else { return false }
+        let submitted = s.listenTracker.advance(to: position, length: length, playing: playing)
+        playback.phase = .active(s); return submitted
     }
     #endif
 }

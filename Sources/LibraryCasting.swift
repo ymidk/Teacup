@@ -75,17 +75,14 @@ extension Library {
 
         let defaults = UserDefaults.standard
         var known = defaults.dictionary(forKey: Self.knownOutputKey) as? [String: String] ?? [:]
-        if let preferredOutput, let address = defaults.url(forKey: Self.selectedOutputAddressKey) {
-            known[preferredOutput] = address.absoluteString
-        }
+        if let preferredOutput, let address = defaults.url(forKey: Self.selectedOutputAddressKey) { known[preferredOutput] = address.absoluteString }
         if let renderer { known[renderer.rememberedID] = renderer.descriptionURL.absoluteString }
         let started = appClock.now
         await withTaskGroup(of: DLNARenderer?.self) { group in
             for (id, address) in known {
                 guard let url = URL(string: address) else { continue }
                 group.addTask {
-                    guard let device = await DLNARenderer.reconnect(url, expectedID: id),
-                          await device.isSelectable() else { return nil }
+                    guard let device = await DLNARenderer.reconnect(url, expectedID: id), await device.isSelectable() else { return nil }
                     return device
                 }
             }
@@ -97,18 +94,13 @@ extension Library {
                 }
             }
         }
-
         guard !Task.isCancelled, !preparingCast else { return }
         lastOutputScan = appClock.now
         if reuseRecent && !discoverNew && !outputs.isEmpty { return }
         do {
-            _ = try await DLNARenderer.discover { [weak self] device in
-                await self?.verifyDiscoveredOutput(device)
-            }
+            _ = try await DLNARenderer.discover { [weak self] in await self?.verifyDiscoveredOutput($0) }
             if !Task.isCancelled { lastOutputScan = appClock.now }
-        } catch {
-            if !Task.isCancelled { outputError = error.localizedDescription }
-        }
+        } catch { if !Task.isCancelled { outputError = error.localizedDescription } }
     }
 
     func verifyDiscoveredOutput(_ device: DLNARenderer) async {
@@ -181,12 +173,10 @@ extension Library {
             guard let range = try? await device.volumeRange(), !Task.isCancelled else { return }
             receiverVolumeRange = range
             if let first = await firstVolume, !Task.isCancelled {
-                confirmedReceiverVolume = first
-                receiverVolume = range.fraction(for: first)
+                confirmedReceiverVolume = first; receiverVolume = range.fraction(for: first)
             }
             while !Task.isCancelled {
-                do { try await appClock.sleep(for: .seconds(playing ? 3 : 8)) }
-                catch { return }
+                do { try await appClock.sleep(for: .seconds(playing ? 3 : 8)) } catch { return }
                 let lastConfirmed = confirmedReceiverVolume
                 if volumeWriter == nil, receiverVolumeSettlingUntil.map({ appClock.now >= $0 }) ?? true,
                    let value = try? await device.volume(), !Task.isCancelled,
@@ -201,19 +191,16 @@ extension Library {
     }
 
     func changeReceiverVolume(_ fraction: Double) {
-        guard let device = renderer, let range = receiverVolumeRange, confirmedReceiverVolume != nil,
-              fraction.isFinite else { return }
+        guard let device = renderer, let range = receiverVolumeRange, confirmedReceiverVolume != nil, fraction.isFinite else { return }
         let value = range.value(at: fraction)
         guard receiverVolume != range.fraction(for: value) else { return }
-        receiverVolume = range.fraction(for: value)
-        pendingReceiverVolume = value
+        receiverVolume = range.fraction(for: value); pendingReceiverVolume = value
         receiverVolumeSettlingUntil = appClock.now.advanced(by: .seconds(2))
         guard volumeWriter == nil else { return }
         volumeWriter = Task {
             defer { if !Task.isCancelled { volumeWriter = nil } }
             while !Task.isCancelled {
-                do { try await appClock.sleep(for: .milliseconds(110)) }
-                catch { return }
+                do { try await appClock.sleep(for: .milliseconds(110)) } catch { return }
                 guard let next = pendingReceiverVolume else { return }
                 pendingReceiverVolume = nil
                 do {
@@ -234,23 +221,14 @@ extension Library {
     }
 
     func castResource(_ song: Track, fallback: URL? = nil) -> DLNAResource? {
-        let source: URL?
-        if let local = song.localURL {
-            guard files.contains(where: { $0.id == song.id }) else { return nil }
-            source = local
-        } else {
-            source = server?.url("stream", ["id": song.id, "format": "raw"]) ?? fallback
-        }
-        guard let source else { return nil }
-        return DLNAResource(source: source, contentType: song.contentType, suffix: song.suffix)
+        let source = song.localURL.flatMap { files.contains(where: { $0.id == song.id }) ? $0 : nil }
+            ?? (song.localURL == nil ? server?.url("stream", ["id": song.id, "format": "raw"]) ?? fallback : nil)
+        return source.map { DLNAResource(source: $0, contentType: song.contentType, suffix: song.suffix) }
     }
 
     func prepareNextCast(_ next: PlaybackQueue.Entry?) {
         guard let renderer, dlna.relay != nil else { return }
-        guard let next, let resource = castResource(next.track) else {
-            dlna.clearUpcoming()
-            return
-        }
+        guard let next, let resource = castResource(next.track) else { dlna.clearUpcoming(); return }
         dlna.prepareUpcoming(next, resource: resource, device: renderer)
     }
 
@@ -352,19 +330,13 @@ extension Library {
 
     func markDropout(directory: URL? = nil) async {
         guard canMarkDropout, let mark = dropoutMark() else { return }
-        capturingDropout = true
-        defer { capturingDropout = false }
+        capturingDropout = true; defer { capturingDropout = false }
         do {
             try await appClock.sleep(for: .seconds(3))
             let report = PlaybackDiagnostics.shared.report(for: mark)
-            let file = try await Task.detached(priority: .utility) {
-                try PlaybackDiagnostics.save(report, to: directory)
-            }.value
+            let file = try await Task.detached(priority: .utility) { try PlaybackDiagnostics.save(report, to: directory) }.value
             dropoutCapture = .success(file)
-        } catch is CancellationError {
-            return
-        } catch {
-            dropoutCapture = .failure(error)
-        }
+        } catch is CancellationError { return }
+        catch { dropoutCapture = .failure(error) }
     }
 }

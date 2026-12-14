@@ -81,16 +81,12 @@ import OSLog
     }
 
     private var startTask: Task<Void, Never>?
-    private var startToken = 0
     private var cleanup: Task<Void, Never>?
-    private var cleanupToken = 0
     private var wakeTask: Task<ContinuousClock.Instant?, Never>?
-    private var wakeToken = 0
-    private var wakeStarted: ContinuousClock.Instant?
-    private var lastConfirmedAwake: ContinuousClock.Instant?
+    private var startToken = 0, cleanupToken = 0, wakeToken = 0
+    private var wakeStarted, lastConfirmedAwake: ContinuousClock.Instant?
     private(set) var relay: DLNARelay?
-    private(set) var upcoming: Upcoming?
-    private(set) var armed: Upcoming?
+    private(set) var upcoming, armed: Upcoming?
     var interruptedPosition: Double?
 
     func scheduleWake(_ device: DLNARenderer) {
@@ -100,26 +96,21 @@ import OSLog
         wakeTask = Task { [weak self, clock] in
             let started = await device.wakeDenonIfInStandby(clock: clock)
             guard !Task.isCancelled, let self, self.wakeToken == token else { return started }
-            self.wakeTask = nil
-            self.wakeStarted = started
+            self.wakeTask = nil; self.wakeStarted = started
             if started == nil { self.lastConfirmedAwake = clock.now }
             return started
         }
     }
 
     func resetWake() {
-        wakeToken += 1
-        wakeTask?.cancel(); wakeTask = nil
-        wakeStarted = nil; lastConfirmedAwake = nil
+        wakeToken += 1; wakeTask?.cancel(); wakeTask = nil; wakeStarted = nil; lastConfirmedAwake = nil
     }
 
     @discardableResult
     func cancelStart() -> Bool {
         guard let task = startTask else { return false }
-        let token = startToken
-        startToken += 1
-        task.cancel(); startTask = nil
-        cleanup = task; cleanupToken = token
+        let token = startToken; startToken += 1
+        task.cancel(); startTask = nil; cleanup = task; cleanupToken = token
         stopTransport()
         playbackLog.notice("Cancelled pending DLNA playback.")
         return true
