@@ -221,19 +221,19 @@ import UniformTypeIdentifiers
             guard route == .page(.home), active, library.server != nil else { return }
             repeat {
                 while busy && !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(25))
+                    try? await library.appClock.sleep(for: .milliseconds(25))
                 }
                 guard !Task.isCancelled else { return }
                 await refreshRecentlyAdded()
                 guard windowActive else { return }
-                do { try await Task.sleep(for: .seconds(60)) }
+                do { try await library.appClock.sleep(for: .seconds(60)) }
                 catch { return }
             } while !Task.isCancelled
         }
         .task(id: pageLoadKey) {
             guard route != .page(.search), route != .page(.home) else { return }
             while busy && !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(25))
+                try? await library.appClock.sleep(for: .milliseconds(25))
             }
             if !Task.isCancelled { await loadPage(more: false) }
         }
@@ -374,7 +374,7 @@ import UniformTypeIdentifiers
                     .focused($searchFocused)
                     .task(id: active ? library.searchFocusRequest : nil) {
                         guard active else { return }
-                        do { try await Task.sleep(for: .milliseconds(45)) }
+                        do { try await library.appClock.sleep(for: .milliseconds(45)) }
                         catch { return }
                         searchFocused = true
                     }
@@ -1420,7 +1420,7 @@ import UniformTypeIdentifiers
             return
         }
         do {
-            if !submitNow { try await Task.sleep(for: .milliseconds(250)) }
+            if !submitNow { try await library.appClock.sleep(for: .milliseconds(250)) }
             let reply = try await server.request("search3", [
                 "query": query, "artistCount": "12", "albumCount": "12", "songCount": "60"
             ])

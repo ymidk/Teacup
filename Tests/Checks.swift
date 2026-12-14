@@ -1,69 +1,279 @@
 import Darwin
 import Foundation
 import MediaPlayer
+import os
 
 struct CheckFailure: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
 }
 
+struct CheckTimeout: LocalizedError {
+    let name: String
+    let timeout: Duration
+    var errorDescription: String? { "Check '\(name)' timed out after \(timeout)." }
+}
+
+struct CheckCase {
+    let name: String
+    let timeout: Duration
+    let run: @MainActor () async throws -> Void
+
+    init(_ name: String, timeout: Duration = .seconds(15), _ run: @escaping @MainActor () async throws -> Void) {
+        self.name = name
+        self.timeout = timeout
+        self.run = run
+    }
+}
+
 func require(_ condition: Bool, _ message: String) throws {
     if !condition { throw CheckFailure(message) }
 }
 
+@MainActor private final class OutcomeBox<T> {
+    var result: Result<T, Error>?
+}
+
+func durationMillis(_ duration: Duration) -> Int64 {
+    duration.components.seconds * 1_000 + duration.components.attoseconds / 1_000_000_000_000_000
+}
+
+func tick(_ origin: URL, route: String, milliseconds: Int64) async throws {
+    guard milliseconds > 0 else { return }
+    let url = origin.appendingPathComponent(route).appendingPathComponent("tick")
+    var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+    parts.queryItems = [URLQueryItem(name: "ms", value: String(milliseconds))]
+    _ = try await URLSession.shared.data(from: parts.url!)
+}
+
+func release(_ origin: URL, route: String) async throws {
+    _ = try await URLSession.shared.data(from: origin.appendingPathComponent(route).appendingPathComponent("release"))
+}
+
+/// Polls an I/O-bound condition with a short real-time interval until true or deadline expires.
+@MainActor func waitUntil(
+    timeout: Duration = .seconds(5),
+    interval: Duration = .milliseconds(5),
+    _ condition: @MainActor () async throws -> Bool
+) async throws -> Bool {
+    let deadline = ContinuousClock.now.advanced(by: timeout)
+    while ContinuousClock.now < deadline {
+        if try await condition() { return true }
+        try await ContinuousClock().sleep(for: interval)
+    }
+    return try await condition()
+}
+
+/// Drives `clock` (and optionally ticks a fixture renderer route by the same virtual delta before waking sleepers)
+/// until `condition` becomes true, `maxVirtual` elapses, or a real-time safety timeout expires.
+@MainActor func drive(
+    _ clock: TestClock,
+    origin: URL? = nil,
+    route: String? = nil,
+    maxVirtual: Duration? = nil,
+    timeout: Duration = .seconds(8),
+    until condition: @MainActor () async throws -> Bool
+) async throws -> Bool {
+    let wallDeadline = ContinuousClock.now.advanced(by: timeout)
+    let virtualDeadline = maxVirtual.map { clock.now.advanced(by: $0) }
+    while ContinuousClock.now < wallDeadline {
+        if try await condition() { return true }
+        if let virtualDeadline, clock.now >= virtualDeadline { return false }
+        if let next = clock.nextDeadline {
+            let target = virtualDeadline.map { min(next, $0) } ?? next
+            let delta = clock.now.duration(to: target)
+            if let origin, let route, delta > .zero {
+                try await tick(origin, route: route, milliseconds: max(1, durationMillis(delta)))
+            }
+            await clock.advance(to: target)
+        } else {
+            // Waiting on real local I/O rather than a clock sleep.
+            try await ContinuousClock().sleep(for: .milliseconds(2))
+        }
+    }
+    return try await condition()
+}
+
+@MainActor func driveTask<T>(
+    _ clock: TestClock,
+    origin: URL? = nil,
+    route: String? = nil,
+    timeout: Duration = .seconds(8),
+    _ operation: @escaping @MainActor () async throws -> T
+) async throws -> T {
+    let box = OutcomeBox<T>()
+    let task = Task { @MainActor in
+        do {
+            box.result = .success(try await operation())
+        } catch {
+            box.result = .failure(error)
+        }
+    }
+    defer { task.cancel() }
+    let completed = try await drive(clock, origin: origin, route: route, timeout: timeout) {
+        box.result != nil
+    }
+    guard completed, let result = box.result else {
+        task.cancel()
+        throw CheckFailure("Timed out driving async operation.")
+    }
+    return try result.get()
+}
+
+@MainActor func testClockChecks() async throws {
+    let clock = TestClock()
+    let start = clock.now
+    var order: [Int] = []
+    let slow = Task { @MainActor in
+        try await clock.sleep(for: .seconds(5))
+        order.append(2)
+    }
+    let fast = Task { @MainActor in
+        try await clock.sleep(for: .seconds(1))
+        order.append(1)
+    }
+    let cancelled = Task { @MainActor in
+        do {
+            try await clock.sleep(for: .seconds(10))
+            return false
+        } catch is CancellationError {
+            return true
+        }
+    }
+    try await clock.waitForSleepers(3)
+    cancelled.cancel()
+    let wasCancelled = try await cancelled.value
+    try require(wasCancelled && clock.sleeperCount == 2, "Cancelling a TestClock sleep must wake immediately with CancellationError.")
+    await clock.advance(by: .seconds(6))
+    try await fast.value
+    try await slow.value
+    try require(order == [1, 2] && start.duration(to: clock.now) == .seconds(6),
+                "TestClock must wake sleepers in chronological order and advance now accurately.")
+}
+
 @MainActor func castWakeLockChecks() async throws {
-    let lock = CastWakeLock(grace: .milliseconds(150))
+    let clock = TestClock()
+    let lock = CastWakeLock(grace: .milliseconds(150), clock: clock)
     try require(!lock.isHeld, "The Mac should be free to sleep before a cast starts.")
     lock.update(casting: true)
     try require(lock.isHeld, "A cast should keep the Mac awake.")
     lock.update(casting: false)
-    try await Task.sleep(for: .milliseconds(50))
+    try await clock.waitForSleepers()
+    await clock.advance(by: .milliseconds(50))
     try require(lock.isHeld, "The gap between cast tracks should not release the Mac.")
     lock.update(casting: true)
-    try await Task.sleep(for: .milliseconds(250))
+    await clock.advance(by: .milliseconds(250))
     try require(lock.isHeld, "Resuming a cast should cancel the pending release.")
     lock.update(casting: false)
-    try await Task.sleep(for: .milliseconds(400))
+    try await clock.waitForSleepers()
+    await clock.advance(by: .milliseconds(150))
     try require(!lock.isHeld, "A stopped cast should let the Mac sleep again.")
 }
 
 @main struct Checks {
+    @MainActor static func runWithTimeout(_ check: CheckCase) async throws {
+        let work = Task { @MainActor in
+            try await check.run()
+        }
+        let settled = OSAllocatedUnfairLock(initialState: false)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let finish: @Sendable (Result<Void, Error>) -> Void = { result in
+                let shouldResume = settled.withLock { done -> Bool in
+                    if done { return false }
+                    done = true
+                    return true
+                }
+                if shouldResume { continuation.resume(with: result) }
+            }
+            let timer = Task {
+                do {
+                    try await ContinuousClock().sleep(for: check.timeout)
+                    work.cancel()
+                    finish(.failure(CheckTimeout(name: check.name, timeout: check.timeout)))
+                } catch {}
+            }
+            Task {
+                do {
+                    try await work.value
+                    timer.cancel()
+                    finish(.success(()))
+                } catch {
+                    timer.cancel()
+                    finish(.failure(error))
+                }
+            }
+        }
+    }
+
     @MainActor static func main() async {
         // Show each result as it happens, even when the output is piped to a file or CI log.
         setvbuf(stdout, nil, _IOLBF, 0)
-        do {
-            let origin = URL(string: CommandLine.arguments[1])!
-            try connectionChecks()
-            try metadataChecks()
-            try automaticDropoutChecks()
-            try await castWakeLockChecks()
-            try await listeningChecks(origin)
-            try autoplayChecks()
-            try await autoplayLibraryCheck(origin)
-            try await relayChecks()
-            try await relayHandoffBackpressureCheck(origin)
-            try await recoveryChecks(origin)
-            try await replacementCheck(origin)
-            try await handoffCheck(origin, playing: true)
-            try await handoffCheck(origin, playing: false)
-            try await falseStartCheck(origin)
-            try await slowPositionCheck(origin)
-            try await slowTransitionCheck(origin)
-            try await sleepPauseCheck(origin)
-            try await cruisePollingCheck(origin)
-            try await queueSelectionCheck(origin)
-            try await rapidSkipCheck(origin)
-            try await catalogShuffleCheck(origin)
-            try await endClockResetCheck(origin)
-            try await pausedQueueRestoreCheck(origin)
-            try await macPlaybackRetryCheck(origin)
-            try await waveformCheck(origin)
-            try await bufferedWaveformCheck(origin)
-            try await denonWakeCheck(origin)
-            try await releaseResumeCheck(origin)
-            print("All Teacup checks passed.")
-        } catch {
-            print("FAIL:", error.localizedDescription)
+        let origin = URL(string: CommandLine.arguments[1])!
+        let checks: [CheckCase] = [
+            CheckCase("testClockChecks") { try await testClockChecks() },
+            CheckCase("connectionChecks") { try connectionChecks() },
+            CheckCase("metadataChecks") { try metadataChecks() },
+            CheckCase("automaticDropoutChecks") { try automaticDropoutChecks() },
+            CheckCase("castWakeLockChecks") { try await castWakeLockChecks() },
+            CheckCase("listeningChecks") { try await listeningChecks(origin) },
+            CheckCase("autoplayChecks") { try autoplayChecks() },
+            CheckCase("autoplayLibraryCheck") { try await autoplayLibraryCheck(origin) },
+            CheckCase("relayChecks") { try await relayChecks() },
+            CheckCase("relayHandoffBackpressureCheck") { try await relayHandoffBackpressureCheck(origin) },
+            CheckCase("recoveryChecks") { try await recoveryChecks(origin) },
+            CheckCase("replacementCheck") { try await replacementCheck(origin) },
+            CheckCase("handoffCheck(playing: true)") { try await handoffCheck(origin, playing: true) },
+            CheckCase("handoffCheck(playing: false)") { try await handoffCheck(origin, playing: false) },
+            CheckCase("falseStartCheck") { try await falseStartCheck(origin) },
+            CheckCase("slowPositionCheck") { try await slowPositionCheck(origin) },
+            CheckCase("slowTransitionCheck") { try await slowTransitionCheck(origin) },
+            CheckCase("sleepPauseCheck") { try await sleepPauseCheck(origin) },
+            CheckCase("cruisePollingCheck") { try await cruisePollingCheck(origin) },
+            CheckCase("queueSelectionCheck") { try await queueSelectionCheck(origin) },
+            CheckCase("rapidSkipCheck") { try await rapidSkipCheck(origin) },
+            CheckCase("catalogShuffleCheck") { try await catalogShuffleCheck(origin) },
+            CheckCase("endClockResetCheck") { try await endClockResetCheck(origin) },
+            CheckCase("pausedQueueRestoreCheck") { try await pausedQueueRestoreCheck(origin) },
+            CheckCase("macPlaybackRetryCheck") { try await macPlaybackRetryCheck(origin) },
+            CheckCase("waveformCheck") { try await waveformCheck(origin) },
+            CheckCase("bufferedWaveformCheck") { try await bufferedWaveformCheck(origin) },
+            CheckCase("denonWakeCheck") { try await denonWakeCheck(origin) },
+            CheckCase("releaseResumeCheck") { try await releaseResumeCheck(origin) },
+        ]
+        let argFilter = CommandLine.arguments.dropFirst(3).first { !$0.isEmpty }
+        let envFilter = ProcessInfo.processInfo.environment["TEACUP_CHECKS"].flatMap { $0.isEmpty ? nil : $0 }
+        let filter = argFilter ?? envFilter
+        let selected = filter.map { pattern in
+            checks.filter { $0.name.localizedCaseInsensitiveContains(pattern) }
+        } ?? checks
+        if let filter, selected.isEmpty {
+            print("FAIL: No checks matched filter '\(filter)'.")
+            exit(1)
+        }
+
+        var passed = 0
+        var failures: [(name: String, message: String)] = []
+        let suiteStart = ContinuousClock.now
+        for check in selected {
+            let checkStart = ContinuousClock.now
+            do {
+                try await runWithTimeout(check)
+                passed += 1
+                let ms = durationMillis(checkStart.duration(to: .now))
+                print("PASS [\(check.name)] (\(ms)ms)")
+            } catch {
+                let message = error.localizedDescription
+                failures.append((check.name, message))
+                let ms = durationMillis(checkStart.duration(to: .now))
+                print("FAIL [\(check.name)] (\(ms)ms): \(message)")
+            }
+        }
+        let totalMs = durationMillis(suiteStart.duration(to: .now))
+        print("Summary: \(passed) passed, \(failures.count) failed out of \(selected.count) checks in \(totalMs)ms.")
+        if !failures.isEmpty {
+            for failure in failures {
+                print("  - \(failure.name): \(failure.message)")
+            }
             exit(1)
         }
     }
@@ -277,7 +487,7 @@ func require(_ condition: Bool, _ message: String) throws {
     static func relayChecks() async throws {
         let file = URL(fileURLWithPath: CommandLine.arguments[2])
         let relay = try await DLNARelay.prepare(resource: DLNAResource(source: file, contentType: "audio/flac", suffix: "flac"),
-                                               peer: "127.0.0.1")
+                                               peer: "127.0.0.1", headerTimeout: .milliseconds(150))
         defer { relay.stop() }
         let url = try await relay.start()
         var stalled: [Int32] = []
@@ -290,7 +500,7 @@ func require(_ condition: Bool, _ message: String) throws {
         }
         for fd in stalled {
             var connection = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&connection, 1, 8_000)
+            let ready = poll(&connection, 1, 2_000)
             var byte: UInt8 = 0
             try require(ready == 1 && recv(fd, &byte, 1, 0) <= 0,
                         "Each incomplete header should be closed by the relay deadline.")
@@ -332,7 +542,7 @@ func require(_ condition: Bool, _ message: String) throws {
         let original = try Data(contentsOf: file)
         let source = origin.appendingPathComponent("buffered-flac")
         let relay = try await DLNARelay.prepare(resource: DLNAResource(source: source, contentType: "audio/flac", suffix: "flac"),
-                                               peer: "127.0.0.1", fullyBuffered: true, stallLimit: .seconds(3))
+                                               peer: "127.0.0.1", fullyBuffered: true, stallLimit: .milliseconds(250))
         defer { relay.stop() }
         relay.setAwaitingHandoff(true)
         let url = try await relay.start()
@@ -342,15 +552,15 @@ func require(_ condition: Bool, _ message: String) throws {
         let sent = request.withUnsafeBytes { send(fd, $0.baseAddress, $0.count, 0) }
         try require(sent == request.count, "The renderer fixture could not request the queued stream.")
         // A renderer may open the next stream early and leave its receive window full.
-        // Each wait outlasts the relay's three-second stall limit unless the relay has a reason to hold on.
-        try await Task.sleep(for: .milliseconds(3_600))
+        // Each wait outlasts the relay's stall limit unless the relay has a reason to hold on.
+        try await ContinuousClock().sleep(for: .milliseconds(320))
         relay.setAwaitingHandoff(false)
-        try await Task.sleep(for: .seconds(2))
+        try await ContinuousClock().sleep(for: .milliseconds(150))
         relay.noteReceiverProgress()
-        try await Task.sleep(for: .milliseconds(1_600))
+        try await ContinuousClock().sleep(for: .milliseconds(150))
         // A paused receiver stops reading for as long as the listener likes.
         relay.setPaused(true)
-        try await Task.sleep(for: .seconds(4))
+        try await ContinuousClock().sleep(for: .milliseconds(320))
         try require(!relay.needsRestartAfterPause, "A pause must keep the receiver’s audio connection.")
         relay.setPaused(false)
         var response = Data()
@@ -398,12 +608,16 @@ func require(_ condition: Bool, _ message: String) throws {
         let file = URL(fileURLWithPath: CommandLine.arguments[2])
         let resource = DLNAResource(source: file, contentType: "audio/flac", suffix: "flac")
         for (route, loads, plays) in [("missing-uri", 2, 1), ("missing-play", 1, 2), ("lost-reply", 1, 1)] {
+            let clock = TestClock()
             let device = try await renderer(origin, route: route)
-            let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1")
+            let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1", clock: clock)
             defer { relay.stop() }
             let stream = try await relay.start()
-            let sample = try await device.startAfterDenonWake(stream, mime: resource.mime, title: "Fixture", artist: nil,
-                relay: relay, wokeAt: ContinuousClock.now.advanced(by: .seconds(-15)), didSubmit: {})
+            let sample = try await driveTask(clock, origin: origin, route: route) {
+                try await device.startAfterDenonWake(stream, mime: resource.mime, title: "Fixture", artist: nil,
+                    relay: relay, wokeAt: clock.now.advanced(by: .seconds(-15)),
+                    commandTimeout: 0.2, clock: clock, didSubmit: {})
+            }
             let count = try await counts(origin, route: route)
             try require(sample.belongs(to: stream) && (sample.position ?? 0) > 0,
                         "Recovery must verify advancing position for the chosen stream.")
@@ -415,25 +629,28 @@ func require(_ condition: Bool, _ message: String) throws {
 
     @MainActor static func replacementCheck(_ origin: URL) async throws {
         for route in ["replace", "pause", "switch-output"] {
+            let clock = TestClock()
             let device = try await renderer(origin, route: route)
-            let session = DLNAPlaybackSession()
+            let session = DLNAPlaybackSession(clock: clock)
             let file = URL(fileURLWithPath: CommandLine.arguments[2])
             let resource = DLNAResource(source: file, contentType: "audio/flac", suffix: "flac")
             var abandonedCompleted = false
             let first = Track(id: "first", title: "First")
             let second = Track(id: "second", title: "Second")
             session.start(PlaybackQueue.Entry(track: first), resource: resource, on: device, at: 0) { _ in abandonedCompleted = true }
-            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
-            while try await counts(origin, route: route).plays == 0 {
-                try require(ContinuousClock.now < deadline, "The first Play did not reach the test receiver.")
-                try await Task.sleep(for: .milliseconds(50))
+            let reached = try await waitUntil(timeout: .seconds(4)) {
+                try await counts(origin, route: route).plays > 0
             }
+            try require(reached, "The first Play did not reach the test receiver.")
             try require(session.cancelStart(), "The pending playback should be cancellable.")
+            try await release(origin, route: route)
             await session.whenIdle()
             if route == "replace" {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    session.start(PlaybackQueue.Entry(track: second), resource: resource, on: device, at: 0) { result in
-                        continuation.resume(with: result.map { _ in () })
+                try await driveTask(clock, origin: origin, route: route) {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        session.start(PlaybackQueue.Entry(track: second), resource: resource, on: device, at: 0) { result in
+                            continuation.resume(with: result.map { _ in () })
+                        }
                     }
                 }
             }
@@ -447,47 +664,49 @@ func require(_ condition: Bool, _ message: String) throws {
 
     @MainActor static func handoffCheck(_ origin: URL, playing: Bool) async throws {
         let route = playing ? "handoff" : "stopped-handoff"
+        let clock = TestClock()
         let device = try await renderer(origin, route: route)
-        let session = DLNAPlaybackSession()
+        let session = DLNAPlaybackSession(clock: clock)
         let file = URL(fileURLWithPath: CommandLine.arguments[2])
         let resource = DLNAResource(source: file, contentType: "audio/flac", suffix: "flac")
         let first = Track(id: "first", title: "First")
         let second = Track(id: "second", title: "Second")
         defer { session.stopTransport(); session.clearUpcoming() }
-        let started = try await withCheckedThrowingContinuation { continuation in
-            session.start(PlaybackQueue.Entry(track: first), resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
+        let started = try await driveTask(clock, origin: origin, route: route) {
+            try await withCheckedThrowingContinuation { continuation in
+                session.start(PlaybackQueue.Entry(track: first), resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
+            }
         }
         let next = PlaybackQueue.Entry(track: second)
         session.prepareUpcoming(next, resource: resource, device: device)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while !session.hasQueueUpdate {
-            try require(ContinuousClock.now < deadline, "The next relay did not become ready.")
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        let ready = try await waitUntil(timeout: .seconds(5)) { session.hasQueueUpdate }
+        try require(ready, "The next relay did not become ready.")
         await session.updateQueue(on: device)
         guard let armed = session.armed, let stream = armed.stream else { throw CheckFailure("The receiver did not arm the next relay.") }
         try require(stream != started.stream, "Queued audio must have its own URL.")
         _ = try await URLSession.shared.data(from: origin.appendingPathComponent(route).appendingPathComponent("advance"))
         if playing {
-            try await Task.sleep(for: .seconds(1))
-            let sample = try await device.playbackSample()
+            try await tick(origin, route: route, milliseconds: 1_000)
+            let sample = try await device.playbackSample(clock: clock)
             try require(sample.confirmsNativeHandoff(to: stream) && session.adopt(armed),
                         "The session must adopt the receiver’s advancing native transition.")
         } else {
-            let premature = try await device.playbackSample()
+            let premature = try await device.playbackSample(clock: clock)
             try require(premature.state == "PLAYING" && premature.belongs(to: stream) &&
                         !premature.confirmsNativeHandoff(to: stream),
                         "A PLAYING reply at 0:00 must leave the next stream armed for recovery.")
             _ = try await URLSession.shared.data(from: origin.appendingPathComponent(route).appendingPathComponent("stall"))
-            let sample = try await device.playbackSample()
+            let sample = try await device.playbackSample(clock: clock)
             try require(!sample.confirmsStoppedHandoff(to: stream, nearEnd: false),
                         "Do not restart a different stream during the current song.")
             try require(!sample.confirmsStoppedHandoff(to: started.stream, nearEnd: true),
                         "An unrelated receiver URI must not count as a handoff.")
             try require(sample.confirmsStoppedHandoff(to: stream, nearEnd: true),
                         "Recognize when the receiver switched to the queued stream and stayed stopped.")
-            let recovered = try await withCheckedThrowingContinuation { continuation in
-                session.start(next, resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
+            let recovered = try await driveTask(clock, origin: origin, route: route) {
+                try await withCheckedThrowingContinuation { continuation in
+                    session.start(next, resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
+                }
             }
             try require(recovered.sample.state == "PLAYING" && recovered.sample.belongs(to: recovered.stream)
                         && recovered.stream != stream,
@@ -499,11 +718,12 @@ func require(_ condition: Bool, _ message: String) throws {
         print(playing ? "Native receiver handoff passed." : "Stopped next-track handoff passed.")
     }
 
-    static func falseStartCheck(_ origin: URL) async throws {
+    @MainActor static func falseStartCheck(_ origin: URL) async throws {
+        let clock = TestClock()
         let device = try await renderer(origin, route: "false-start-paused")
         let source = URL(fileURLWithPath: CommandLine.arguments[2])
         let resource = DLNAResource(source: source, contentType: "audio/flac", suffix: "flac")
-        let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1")
+        let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1", clock: clock)
         defer { relay.stop() }
         let stream = try await relay.start()
         _ = try await URLSession.shared.data(from: stream)
@@ -512,8 +732,10 @@ func require(_ condition: Bool, _ message: String) throws {
         try require(!zeroDuration.confirmsStart(of: stream, at: 0, elapsed: .seconds(1)),
                     "A receiver reporting zero duration must still show progress.")
         do {
-            _ = try await device.startPlayback(stream, mime: resource.mime, title: "Skipped Track",
-                                               artist: nil, resumeAt: 0, relay: relay)
+            _ = try await driveTask(clock) {
+                try await device.startPlayback(stream, mime: resource.mime, title: "Skipped Track",
+                                               artist: nil, resumeAt: 0, relay: relay, clock: clock)
+            }
             throw CheckFailure("PLAYING at 0:00 before a pause must not count as a successful start.")
         } catch let failure as DLNAStartTimeout {
             try require(failure.sample?.pausedBeforeProgress == true && failure.errorDescription != nil,
@@ -525,16 +747,19 @@ func require(_ condition: Bool, _ message: String) throws {
         print("False receiver start reports an error.")
     }
 
-    static func slowPositionCheck(_ origin: URL) async throws {
+    @MainActor static func slowPositionCheck(_ origin: URL) async throws {
         let route = "slow-position"
+        let clock = TestClock()
         let device = try await renderer(origin, route: route)
         let source = URL(fileURLWithPath: CommandLine.arguments[2])
         let resource = DLNAResource(source: source, contentType: "audio/flac", suffix: "flac")
-        let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1")
+        let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1", clock: clock)
         defer { relay.stop() }
         let stream = try await relay.start()
-        let result = try await device.startPlayback(stream, mime: resource.mime, title: "Slow position",
-                                                    artist: nil, resumeAt: 0, relay: relay)
+        let result = try await driveTask(clock, origin: origin, route: route) {
+            try await device.startPlayback(stream, mime: resource.mime, title: "Slow position",
+                                           artist: nil, resumeAt: 0, relay: relay, clock: clock)
+        }
         if result.relay !== relay { result.relay.stop() }
         let count = try await counts(origin, route: route)
         try require(result.stream == stream && (result.sample.position ?? 0) >= 1 && count.loads == 1 && count.plays == 1,
@@ -542,16 +767,19 @@ func require(_ condition: Bool, _ message: String) throws {
         print("Delayed receiver position confirms the original Play.")
     }
 
-    static func slowTransitionCheck(_ origin: URL) async throws {
+    @MainActor static func slowTransitionCheck(_ origin: URL) async throws {
         let route = "slow-transition"
+        let clock = TestClock()
         let device = try await renderer(origin, route: route)
         let source = URL(fileURLWithPath: CommandLine.arguments[2])
         let resource = DLNAResource(source: source, contentType: "audio/flac", suffix: "flac")
-        let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1")
+        let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1", clock: clock)
         defer { relay.stop() }
         let stream = try await relay.start()
-        let result = try await device.startPlayback(stream, mime: resource.mime, title: "Slow transition",
-                                                    artist: nil, resumeAt: 0, relay: relay)
+        let result = try await driveTask(clock, origin: origin, route: route) {
+            try await device.startPlayback(stream, mime: resource.mime, title: "Slow transition",
+                                           artist: nil, resumeAt: 0, relay: relay, clock: clock)
+        }
         if result.relay !== relay { result.relay.stop() }
         let count = try await counts(origin, route: route)
         try require(result.stream == stream && count.loads == 1 && count.plays == 1,
@@ -562,25 +790,28 @@ func require(_ condition: Bool, _ message: String) throws {
     @MainActor static func sleepPauseCheck(_ origin: URL) async throws {
         let path = URL(fileURLWithPath: CommandLine.arguments[2]).absoluteString
         for (route, limit, resumes) in [("sleep-pause", Duration.seconds(300), true), ("sleep-stay-paused", .zero, false)] {
+            let clock = TestClock()
             let receiver = try await renderer(origin, route: route)
-            let library = Library()
+            let library = Library(clock: clock)
             library.sleepResumeLimit = limit
             library.addDiscoveredOutput(receiver)
             library.selectOutput(receiver)
             library.files = [Track(id: path, title: "Playing at sleep", duration: 30)]
             library.play(library.files)
-            var deadline = ContinuousClock.now.advanced(by: .seconds(8))
-            while !library.playing, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(100)) }
+            _ = try await drive(clock, origin: origin, route: route) { library.playing }
             try require(library.playing, "The fixture cast must be playing before the Mac sleeps.")
             library.systemWillSleep()
             var count = try await counts(origin, route: route)
             try require(!library.playing && count.pauses == 1, "System sleep must pause the receiver before audio stops arriving.")
             library.systemDidWake(displayAwake: false)
-            try await Task.sleep(for: .milliseconds(600))
+            await clock.advance(by: .milliseconds(600))
             try require(!library.playing, "A wake with the display off must leave the receiver paused.")
             library.systemDidWake(displayAwake: true)
-            deadline = ContinuousClock.now.advanced(by: .seconds(resumes ? 8 : 2))
-            while !library.playing, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(100)) }
+            if resumes {
+                _ = try await drive(clock, origin: origin, route: route) { library.playing && !library.outputBusy }
+            } else {
+                await clock.advance(by: .seconds(2))
+            }
             count = try await counts(origin, route: route)
             try require(library.playing == resumes && count.loads == 1 && count.plays == (resumes ? 2 : 1),
                         resumes ? "A short sleep must resume the same stream without loading it again."
@@ -592,17 +823,19 @@ func require(_ condition: Bool, _ message: String) throws {
 
     @MainActor static func cruisePollingCheck(_ origin: URL) async throws {
         let route = "cruise"
+        let clock = TestClock()
         let receiver = try await renderer(origin, route: route)
-        let library = Library()
+        let library = Library(clock: clock)
         library.addDiscoveredOutput(receiver)
         library.selectOutput(receiver)
         let path = URL(fileURLWithPath: CommandLine.arguments[2]).absoluteString
         library.files = [Track(id: path, title: "Steady track", duration: 30)]
         library.play(library.files)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
-        while library.position < 6, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(100)) }
+        _ = try await drive(clock, origin: origin, route: route) { library.position >= 6 }
+        try await clock.waitForSleepers()
         let began = (position: library.position, polls: try await counts(origin, route: route).polls)
-        try await Task.sleep(for: .seconds(6))
+        _ = try await drive(clock, origin: origin, route: route, maxVirtual: .seconds(6)) { false }
+        try await clock.waitForSleepers()
         let polls = try await counts(origin, route: route).polls - began.polls
         try require(library.playing && polls <= 3 && library.position >= began.position + 5,
                     "Mid-track, the receiver should be asked every few seconds while the clock keeps moving.")
@@ -612,8 +845,9 @@ func require(_ condition: Bool, _ message: String) throws {
 
     @MainActor static func queueSelectionCheck(_ origin: URL) async throws {
         let route = "slow-queue-update"
+        let clock = TestClock()
         let receiver = try await renderer(origin, route: route)
-        let library = Library()
+        let library = Library(clock: clock)
         library.addDiscoveredOutput(receiver)
         library.selectOutput(receiver)
         let path = URL(fileURLWithPath: CommandLine.arguments[2]).absoluteString
@@ -624,18 +858,17 @@ func require(_ condition: Bool, _ message: String) throws {
         try require(library.current == nil, "Playback must reject a local file that the user has not imported.")
         library.files = [first, intervening, chosen]
         library.play(library.files)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-        while try await counts(origin, route: route).nextLoads == 0, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(50))
+        _ = try await drive(clock, origin: origin, route: route) {
+            try await counts(origin, route: route).nextLoads > 0
         }
         try require(library.outputBusy && library.canRequestPlayback,
                     "Queue rows must remain usable while the receiver preloads its next track.")
         let selectedID = library.queue[2].id
         library.requestPlayback(.queued(selectedID))
         library.changeUpcoming(selectedID, by: -1)
-        let untilPlaying = ContinuousClock.now.advanced(by: .seconds(7))
-        while (library.playbackQueue.currentID != selectedID || !library.playing), ContinuousClock.now < untilPlaying {
-            try await Task.sleep(for: .milliseconds(50))
+        try await release(origin, route: route)
+        _ = try await drive(clock, origin: origin, route: route) {
+            library.playbackQueue.currentID == selectedID && library.playing
         }
         let count = try await counts(origin, route: route)
         try require(library.playbackQueue.currentID == selectedID && library.current?.title == chosen.title
@@ -643,7 +876,19 @@ func require(_ condition: Bool, _ message: String) throws {
                     "A queue click during preloading must start the selected track exactly once.")
         let folder = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
             .appendingPathComponent("dropout-reports", isDirectory: true)
-        await library.markDropout(directory: folder)
+        let pollsBeforeMark = count.polls
+        let markTask = Task { @MainActor in await library.markDropout(directory: folder) }
+        try await clock.waitForSleepers(2)
+        // Step one polling tick and wait for the post-mark sample before finishing the 3s observation window.
+        try await tick(origin, route: route, milliseconds: 1_000)
+        await clock.advance(by: .seconds(1))
+        let sampledAfterMark = try await waitUntil(timeout: .seconds(4)) {
+            try await counts(origin, route: route).polls > pollsBeforeMark
+        }
+        try require(sampledAfterMark, "Receiver poll should record a sample after the dropout mark.")
+        try await tick(origin, route: route, milliseconds: 2_000)
+        await clock.advance(by: .seconds(2))
+        await markTask.value
         guard let capture = library.dropoutCapture else { throw CheckFailure("No dropout report was saved.") }
         let file = try capture.get()
         let data = try Data(contentsOf: file)
@@ -663,21 +908,18 @@ func require(_ condition: Bool, _ message: String) throws {
                     "A report should omit stream URLs and local file paths.")
         try require(captured.loads == count.loads && captured.plays == count.plays && captured.stops == count.stops,
                     "Marking a dropout must leave the receiver’s playback commands alone.")
+        _ = try await waitUntil(timeout: .seconds(3)) { !library.outputBusy }
         library.toggle()
         try require(library.outputBusy && library.outputCommandQuiet && !library.playing && library.canRequestPlayback,
                     "Pausing must update the play/pause state immediately without dimming controls or flashing a busy label.")
-        let pauseDeadline = ContinuousClock.now.advanced(by: .seconds(3))
-        while library.outputBusy, ContinuousClock.now < pauseDeadline {
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        _ = try await waitUntil(timeout: .seconds(3)) { try await counts(origin, route: route).pauses > 0 }
+        try await release(origin, route: route)
+        _ = try await waitUntil(timeout: .seconds(3)) { !library.outputBusy }
         try require(!library.playing && !library.outputBusy, "The receiver should finish pausing.")
         library.toggle()
         try require(library.outputBusy && library.outputCommandQuiet && library.playing && library.canRequestPlayback,
                     "Resuming must update the play/pause state immediately without dimming controls or flashing a busy label.")
-        let resumeDeadline = ContinuousClock.now.advanced(by: .seconds(3))
-        while library.outputBusy, ContinuousClock.now < resumeDeadline {
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        _ = try await waitUntil(timeout: .seconds(3)) { !library.outputBusy }
         try require(library.playing && !library.outputBusy, "The receiver should finish resuming.")
         library.selectOutput(nil)
         print("Queue selection survives an in-flight receiver update.")
@@ -686,38 +928,40 @@ func require(_ condition: Bool, _ message: String) throws {
 
     @MainActor static func rapidSkipCheck(_ origin: URL) async throws {
         for (route, whilePreloading) in [("rapid-skip", false), ("rapid-skip-preload", true)] {
+            let clock = TestClock()
             let receiver = try await renderer(origin, route: route)
-            let library = Library()
+            let library = Library(clock: clock)
             library.addDiscoveredOutput(receiver)
             library.selectOutput(receiver)
             let path = URL(fileURLWithPath: CommandLine.arguments[2]).absoluteString
             library.files = (1...3).map { Track(id: path, title: "Skip Track \($0)") }
             library.play(library.files)
-            let untilReady = ContinuousClock.now.advanced(by: .seconds(8))
             if whilePreloading {
-                while try await counts(origin, route: route).nextLoads == 0, ContinuousClock.now < untilReady {
-                    try await Task.sleep(for: .milliseconds(30))
+                _ = try await drive(clock, origin: origin, route: route) {
+                    try await counts(origin, route: route).nextLoads > 0
                 }
                 try require(library.outputBusy && library.playing, "The receiver should be preloading the next track.")
             } else {
-                while !library.playing, ContinuousClock.now < untilReady {
-                    try await Task.sleep(for: .milliseconds(30))
-                }
+                _ = try await drive(clock, origin: origin, route: route) { library.playing }
                 try require(library.playing && !library.outputBusy, "The first track should be playing before the skips.")
             }
             library.next()
-            if !whilePreloading {
+            if whilePreloading {
+                try require(library.canAdvance, "The second skip should be available before the first finishes.")
+                library.next()
+                try await release(origin, route: route)
+            } else {
                 // The first skip must be in flight before the user presses Next again.
-                while try await counts(origin, route: route).plays < 2, ContinuousClock.now < untilReady {
-                    try await Task.sleep(for: .milliseconds(30))
+                let reachedSecond = try await waitUntil(timeout: .seconds(4)) {
+                    try await counts(origin, route: route).plays >= 2
                 }
-                try require(library.preparingCast, "The second track should still be starting.")
+                try require(reachedSecond && library.preparingCast, "The second track should still be starting.")
+                try require(library.canAdvance, "The second skip should be available before the first finishes.")
+                library.next()
+                try await release(origin, route: route)
             }
-            try require(library.canAdvance, "The second skip should be available before the first finishes.")
-            library.next()
-            let untilPlaying = ContinuousClock.now.advanced(by: .seconds(8))
-            while (library.current?.title != "Skip Track 3" || !library.playing), ContinuousClock.now < untilPlaying {
-                try await Task.sleep(for: .milliseconds(30))
+            _ = try await drive(clock, origin: origin, route: route) {
+                library.current?.title == "Skip Track 3" && library.playing
             }
             let count = try await counts(origin, route: route)
             try require(library.current?.title == "Skip Track 3" && library.playing
@@ -730,8 +974,9 @@ func require(_ condition: Bool, _ message: String) throws {
 
     @MainActor static func catalogShuffleCheck(_ origin: URL) async throws {
         let route = "slow-catalog-update"
+        let clock = TestClock()
         let receiver = try await renderer(origin, route: route)
-        let library = Library()
+        let library = Library(clock: clock)
         library.addDiscoveredOutput(receiver)
         library.selectOutput(receiver)
         let path = URL(fileURLWithPath: CommandLine.arguments[2]).absoluteString
@@ -739,16 +984,14 @@ func require(_ condition: Bool, _ message: String) throws {
         let catalog = [Track(id: path + "#one", title: "Shuffle One"), Track(id: path + "#two", title: "Shuffle Two")]
         library.files = original + catalog
         library.play(original)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-        while try await counts(origin, route: route).nextLoads == 0, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(50))
+        _ = try await drive(clock, origin: origin, route: route) {
+            try await counts(origin, route: route).nextLoads > 0
         }
         try require(library.outputBusy && library.canRequestPlayback, "Shuffle must be available during receiver queue updates.")
         library.shuffle(catalog)
-        let untilPlaying = ContinuousClock.now.advanced(by: .seconds(8))
-        while (library.current.map { !catalog.map(\.id).contains($0.id) } ?? true || !library.playing),
-              ContinuousClock.now < untilPlaying {
-            try await Task.sleep(for: .milliseconds(100))
+        try await release(origin, route: route)
+        _ = try await drive(clock, origin: origin, route: route) {
+            library.current.map { catalog.map(\.id).contains($0.id) } ?? false && library.playing
         }
         let count = try await counts(origin, route: route)
         try require(library.playing && Set(library.queue.map { $0.track.id }) == Set(catalog.map(\.id))
@@ -760,8 +1003,9 @@ func require(_ condition: Bool, _ message: String) throws {
 
     @MainActor static func endClockResetCheck(_ origin: URL) async throws {
         let route = "end-clock-reset"
+        let clock = TestClock()
         let receiver = try await renderer(origin, route: route)
-        let library = Library()
+        let library = Library(clock: clock)
         library.addDiscoveredOutput(receiver)
         library.selectOutput(receiver)
         let path = URL(fileURLWithPath: CommandLine.arguments[2]).absoluteString
@@ -769,9 +1013,8 @@ func require(_ condition: Bool, _ message: String) throws {
         let second = Track(id: path + "#next", title: "Queued track", duration: 30)
         library.files = [first, second]
         library.play(library.files)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(13))
-        while (library.current?.id != second.id || !library.playing), ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(100))
+        _ = try await drive(clock, origin: origin, route: route) {
+            library.current?.id == second.id && library.playing
         }
         let count = try await counts(origin, route: route)
         try require(library.current?.id == second.id && library.playing && library.notice == nil && count.plays == 2,
@@ -823,8 +1066,7 @@ func require(_ condition: Bool, _ message: String) throws {
                                     allowLocalHTTP: true)
         library.play([Track(id: "broken-fixture", title: "Broken audio")])
         guard let failedItem = library.macAudioPlayer.currentItem else { throw CheckFailure("Missing Mac audio item.") }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while library.notice == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        _ = try await waitUntil(timeout: .seconds(5)) { library.notice != nil }
         try require(failedItem.status == .failed && !library.playing && library.notice != nil,
                     "An unreadable Mac stream must visibly stop with a playback warning.")
         library.toggle()
@@ -875,21 +1117,20 @@ func require(_ condition: Bool, _ message: String) throws {
                                   firstReleaseDate: date, releases: nil, credits: nil)
         let second = ArtistRelease(id: UUID(), title: "Resumed Batch Album", format: "Album",
                                    firstReleaseDate: date, releases: nil, credits: nil)
-        let firstRun = Library()
+        let clock = TestClock()
+        let firstRun = Library(clock: clock)
         firstRun.server = server
         let firstScan = Task {
             await firstRun.loadHomeReleases(refresh: true, defaults: defaults) { batch, _, _ in
                 if batch.contains(where: { $0.id == "41" || $0.id == "42" }) {
-                    try await Task.sleep(for: .seconds(10))
+                    try await clock.sleep(for: .seconds(10))
                     throw CheckFailure("The second batch is temporarily unavailable.")
                 }
                 return [first]
             }
         }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
-        while firstRun.homeReleases.isEmpty, firstRun.checkingHomeReleases || firstRun.homeReleaseProgress == nil,
-              ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(50))
+        _ = try await waitUntil(timeout: .seconds(4)) {
+            !firstRun.homeReleases.isEmpty && clock.sleeperCount > 0
         }
         firstScan.cancel()
         await firstScan.value
@@ -999,8 +1240,9 @@ func require(_ condition: Bool, _ message: String) throws {
             let (data, _) = try await URLSession.shared.data(from: origin.appendingPathComponent("denon-telnet"))
             return try JSONDecoder().decode(TelnetState.self, from: data)
         }
+        let clock = TestClock()
         let initial = try await telnetState()
-        guard let wokeAt = await DenonMainZone.wakeIfInStandby(at: "127.0.0.1", port: initial.port) else {
+        guard let wokeAt = await DenonMainZone.wakeIfInStandby(at: "127.0.0.1", port: initial.port, clock: clock) else {
             throw CheckFailure("Denon wake should detect ZMOFF and issue ZMON.")
         }
         let afterWake = try await telnetState()
@@ -1010,19 +1252,16 @@ func require(_ condition: Bool, _ message: String) throws {
         let device = try await renderer(origin, route: "denon-wake")
         let audio = URL(fileURLWithPath: CommandLine.arguments[2])
         let resource = DLNAResource(source: audio, contentType: "audio/flac", suffix: "flac")
-        let relay = try await DLNARelay.prepare(resource: resource, peer: device.address)
+        let relay = try await DLNARelay.prepare(resource: resource, peer: device.address, clock: clock)
         defer { relay.stop() }
         let stream = try await relay.start()
         var submitted = false
-        let sample = try await device.startAfterDenonWake(
-            stream, mime: resource.mime, title: "Wake Track", artist: "Artist", relay: relay,
-            wokeAt: wokeAt, telnetPort: initial.port,
-            earliestProbeDelay: .milliseconds(50),
-            readinessCeilingDelay: .seconds(3),
-            minimumSubmitDelay: .milliseconds(150),
-            settleAfterNetwork: .milliseconds(50),
-            retryInterval: .milliseconds(350)
-        ) { submitted = true }
+        let sample = try await driveTask(clock, origin: origin, route: "denon-wake") {
+            try await device.startAfterDenonWake(
+                stream, mime: resource.mime, title: "Wake Track", artist: "Artist", relay: relay,
+                wokeAt: wokeAt, telnetPort: initial.port, clock: clock
+            ) { submitted = true }
+        }
         let afterPlay = try await telnetState()
         let count = try await counts(origin, route: "denon-wake")
         try require(submitted && sample.state == "PLAYING" && afterPlay.source == "SINET" && count.loads == 2,

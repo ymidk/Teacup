@@ -619,6 +619,7 @@ struct SubtleButton: ButtonStyle {
 struct PrefetchAlbumOnHover: ViewModifier {
     let server: Server?
     let albumID: String
+    @Environment(\.appClock) private var clock
     @State private var hovering = false
 
     func body(content: Content) -> some View {
@@ -627,7 +628,7 @@ struct PrefetchAlbumOnHover: ViewModifier {
             .task(id: hovering) {
                 guard hovering, let server else { return }
                 do {
-                    try await Task.sleep(for: .milliseconds(150))
+                    try await clock.sleep(for: .milliseconds(150))
                     _ = try await AlbumDetailCache.shared.detail(on: server, id: albumID)
                 } catch {}
             }
@@ -690,6 +691,7 @@ struct ControlTooltip: ViewModifier {
     let label: String
     var alignment: Alignment = .bottom
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appClock) private var clock
     @State private var hovered = false
     @State private var visible = false
 
@@ -707,7 +709,7 @@ struct ControlTooltip: ViewModifier {
             .task(id: hovered) {
                 guard hovered else { return }
                 do {
-                    try await Task.sleep(for: .milliseconds(450))
+                    try await clock.sleep(for: .milliseconds(450))
                     if hovered && !Task.isCancelled {
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { visible = true }
                     }

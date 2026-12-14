@@ -11,6 +11,7 @@ import wave
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from xml.sax.saxutils import escape
 
 SERVICE = "urn:schemas-upnp-org:service:AVTransport:1"
@@ -21,70 +22,97 @@ CANCELLATION_CASES = {"replace", "pause", "switch-output"}
 class Renderer:
     def __init__(self):
         self.lock = threading.Lock()
+        self.gate = threading.Event()
         self.loads = self.plays = self.stops = self.next_loads = self.pauses = self.polls = 0
         self.uri = "http://127.0.0.1/previous-track"
         self.started = None
+        self.virtual_offset = 0.0
         self.next_uri = None
         self.provisional_play = False
         self.report_false_start = False
         self.paused = False
         self.played_old = False
 
+    def elapsed_seconds(self):
+        if self.started is None:
+            return 0.0
+        return max(0.0, (time.monotonic() - self.started) + self.virtual_offset)
+
+    def tick(self, seconds):
+        with self.lock:
+            if self.started is not None:
+                self.virtual_offset += seconds
+
+    def release_gate(self):
+        self.gate.set()
+
+    def wait_gate(self, timeout):
+        self.gate.wait(timeout)
+
     def command(self, mode, action, fields):
         with self.lock:
             if action == "SetAVTransportURI":
                 self.loads += 1
                 if mode == "missing-uri" and self.loads == 1:
-                    return 3.1, {}
+                    return ("sleep", 0.4), {}
                 if mode == "denon-wake" and self.loads == 1:
-                    return 0, {"errorCode": "701"}
+                    return ("none", 0), {"errorCode": "701"}
                 self.uri = fields["CurrentURI"]
                 self.started = None
+                self.virtual_offset = 0.0
                 self.provisional_play = False
                 self.paused = False
             elif action == "SetNextAVTransportURI":
                 self.next_uri = fields["NextURI"]
+                if mode in {"slow-queue-update", "slow-catalog-update", "rapid-skip-preload"} and self.next_loads == 0:
+                    self.gate.clear()
+                    self.next_loads += 1
+                    return ("gate", 2.0), {}
                 self.next_loads += 1
-                if mode in {"slow-queue-update", "slow-catalog-update", "rapid-skip-preload"}:
-                    return 1.5, {}
             elif action == "Play":
+                if (mode in CANCELLATION_CASES and self.plays == 0) or (mode == "rapid-skip" and self.plays == 1):
+                    self.gate.clear()
+                    self.plays += 1
+                    return ("gate", 2.0), {}
                 self.plays += 1
                 if mode == "missing-play" and self.plays == 1:
-                    return 3.1, {}
-                if (mode in CANCELLATION_CASES and self.plays == 1) or (mode == "rapid-skip" and self.plays == 2):
-                    return 2.0, {}
+                    return ("sleep", 0.4), {}
                 self.played_old |= self.uri.endswith("/previous-track")
                 if mode == "false-start-paused":
                     self.report_false_start = True
-                    return 0, {}
+                    return ("none", 0), {}
                 self.paused = False
                 self.started = time.monotonic()
+                self.virtual_offset = 0.0
                 if mode == "lost-reply" and self.plays == 1:
-                    return 3.1, {}
+                    return ("sleep", 0.4), {}
             elif action == "Pause":
-                self.pauses += 1
                 self.paused = True
                 if mode == "slow-queue-update":
-                    return 0.35, {}
+                    self.gate.clear()
+                    self.pauses += 1
+                    return ("gate", 1.0), {}
+                self.pauses += 1
             elif action == "Stop":
                 self.stops += 1
                 self.started = None
+                self.virtual_offset = 0.0
             elif action == "GetTransportInfo":
                 self.polls += 1
                 if self.report_false_start:
                     self.report_false_start = False
                     self.paused = True
-                    return 0, {"CurrentTransportState": "PLAYING"}
+                    return ("none", 0), {"CurrentTransportState": "PLAYING"}
                 if mode == "end-clock-reset" and self.loads == 1 and self.started is not None:
-                    if time.monotonic() - self.started >= 6:
-                        return 0, {"CurrentTransportState": "STOPPED"}
+                    if self.elapsed_seconds() >= 6:
+                        return ("none", 0), {"CurrentTransportState": "STOPPED"}
                 if self.paused:
-                    return 0, {"CurrentTransportState": "PAUSED_PLAYBACK"}
-                if mode == "slow-transition" and self.started is not None and time.monotonic() - self.started < 5:
-                    return 0, {"CurrentTransportState": "TRANSITIONING"}
-                return 0, {"CurrentTransportState": "PLAYING" if self.started is not None or self.provisional_play else "STOPPED"}
+                    return ("none", 0), {"CurrentTransportState": "PAUSED_PLAYBACK"}
+                if mode == "slow-transition" and self.started is not None and self.elapsed_seconds() < 5:
+                    return ("none", 0), {"CurrentTransportState": "TRANSITIONING"}
+                return ("none", 0), {"CurrentTransportState": "PLAYING" if self.started is not None or self.provisional_play else "STOPPED"}
             elif action == "GetPositionInfo":
-                elapsed = int(time.monotonic() - self.started) if self.started is not None else 0
+                elapsed = int(self.elapsed_seconds()) if self.started is not None else 0
                 if mode == "slow-position":
                     elapsed = max(0, elapsed - 4)
                 if mode == "slow-transition":
@@ -94,14 +122,15 @@ class Renderer:
                         elapsed = 28
                     elif elapsed >= 4:
                         elapsed = 0
-                return 0, {"TrackURI": self.uri, "RelTime": f"00:00:{elapsed:02d}", "TrackDuration": "00:00:30"}
-            return 0, {}
+                return ("none", 0), {"TrackURI": self.uri, "RelTime": f"00:00:{elapsed:02d}", "TrackDuration": "00:00:30"}
+            return ("none", 0), {}
 
     def advance(self, *, playing):
         with self.lock:
             self.uri = self.next_uri
             self.next_uri = None
             self.started = time.monotonic() if playing else None
+            self.virtual_offset = 0.0
             self.provisional_play = not playing
 
     def stall(self):
@@ -198,7 +227,8 @@ class Fixture(BaseHTTPRequestHandler):
     scrobbles = []
 
     def do_GET(self):
-        parts = self.path.strip("/").split("/")
+        parsed = urlsplit(self.path)
+        parts = parsed.path.strip("/").split("/")
         if self.path == "/denon-telnet":
             self.reply(json.dumps(type(self).denon_telnet.state()), "application/json")
             return
@@ -265,6 +295,13 @@ class Fixture(BaseHTTPRequestHandler):
         mode, endpoint = parts
         if endpoint == "counts":
             self.reply(json.dumps(self.renderers[mode].counts()), "application/json")
+        elif endpoint == "tick":
+            ms = float(parse_qs(parsed.query).get("ms", ["1000"])[0])
+            self.renderers[mode].tick(ms / 1000.0)
+            self.reply("{}", "application/json")
+        elif endpoint == "release":
+            self.renderers[mode].release_gate()
+            self.reply("{}", "application/json")
         elif endpoint == "advance" and mode in {"handoff", "stopped-handoff"}:
             self.renderers[mode].advance(playing=mode == "handoff")
             self.reply("{}", "application/json")
@@ -292,8 +329,11 @@ class Fixture(BaseHTTPRequestHandler):
             return  # A superseded command may disconnect while sending its body.
         doc = ET.fromstring(body)
         fields = {element.tag.rsplit("}", 1)[-1]: element.text for element in doc.iter()}
-        delay, response = self.renderers[mode].command(mode, action, fields)
-        time.sleep(delay)
+        (wait_kind, delay), response = self.renderers[mode].command(mode, action, fields)
+        if wait_kind == "sleep":
+            time.sleep(delay)
+        elif wait_kind == "gate":
+            self.renderers[mode].wait_gate(delay)
         body = "".join(f"<{key}>{escape(value)}</{key}>" for key, value in response.items())
         self.reply(
             '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>'
@@ -331,4 +371,4 @@ if __name__ == "__main__":
                 wav.writeframes(random.Random(53).randbytes(44100 * 4 * 27))
             subprocess.run(["/usr/bin/afconvert", "-f", "flac", "-d", "flac", str(source),
                             str(source.with_suffix(".flac"))], check=True)
-            sys.exit(subprocess.call([sys.argv[1], address, str(audio)]))
+            sys.exit(subprocess.call([sys.argv[1], address, str(audio), *sys.argv[2:]]))

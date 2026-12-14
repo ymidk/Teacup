@@ -5,12 +5,14 @@ import OSLog
 /// through Core Audio; a cast plays nothing locally, so an idle Mac would sleep and cut the stream.
 @MainActor final class CastWakeLock {
     private let grace: Duration
+    private let clock: any AppClock
     private var activity: NSObjectProtocol?
     private var release: Task<Void, Never>?
     var isHeld: Bool { activity != nil }
 
-    init(grace: Duration = .seconds(30)) {
+    init(grace: Duration = .seconds(30), clock: any AppClock = ContinuousClock()) {
         self.grace = grace
+        self.clock = clock
     }
 
     func update(casting: Bool) {
@@ -23,8 +25,8 @@ import OSLog
             }
         } else if activity != nil, release == nil {
             // Playback state drops briefly between tracks; an idle Mac may sleep the moment the hold ends.
-            release = Task { [weak self, grace] in
-                try? await Task.sleep(for: grace)
+            release = Task { [weak self, grace, clock] in
+                try? await clock.sleep(for: grace)
                 guard !Task.isCancelled, let self else { return }
                 release = nil
                 if let activity { ProcessInfo.processInfo.endActivity(activity) }
@@ -44,7 +46,13 @@ import OSLog
 
 /// Owns the receiver transport and the relays it is allowed to play.
 @MainActor final class DLNAPlaybackSession {
-    let wakeLock = CastWakeLock()
+    let clock: any AppClock
+    let wakeLock: CastWakeLock
+
+    init(clock: any AppClock = ContinuousClock()) {
+        self.clock = clock
+        self.wakeLock = CastWakeLock(clock: clock)
+    }
 
     struct Started {
         let sample: DLNAPlaybackSample
@@ -61,12 +69,12 @@ import OSLog
         fileprivate(set) var stream: URL?
         fileprivate var attempted = false
 
-        init(entry: PlaybackQueue.Entry, device: DLNARenderer, resource: DLNAResource) {
+        init(entry: PlaybackQueue.Entry, device: DLNARenderer, resource: DLNAResource, clock: any AppClock = ContinuousClock()) {
             self.entry = entry
             self.device = device
             self.resource = resource
             task = Task { [weak self] in
-                guard let relay = try? await DLNARelay.prepare(resource: resource, peer: device.address, fullyBuffered: true),
+                guard let relay = try? await DLNARelay.prepare(resource: resource, peer: device.address, fullyBuffered: true, clock: clock),
                       !Task.isCancelled else { return nil }
                 self?.relay = relay
                 return relay
@@ -90,12 +98,12 @@ import OSLog
         guard device.supportsDenonWake, wakeTask == nil else { return }
         wakeToken += 1
         let token = wakeToken
-        wakeTask = Task { [weak self] in
-            let started = await device.wakeDenonIfInStandby()
+        wakeTask = Task { [weak self, clock] in
+            let started = await device.wakeDenonIfInStandby(clock: clock)
             guard !Task.isCancelled, let self, self.wakeToken == token else { return started }
             self.wakeTask = nil
             self.wakeStarted = started
-            if started == nil { self.lastConfirmedAwake = .now }
+            if started == nil { self.lastConfirmedAwake = clock.now }
             return started
         }
     }
@@ -145,7 +153,7 @@ import OSLog
                         audio = prefetched
                     }
                 } else {
-                    audio = try await DLNARelay.prepare(resource: resource, peer: device.address)
+                    audio = try await DLNARelay.prepare(resource: resource, peer: device.address, clock: self.clock)
                 }
                 if Task.isCancelled {
                     audio.stop()
@@ -171,8 +179,8 @@ import OSLog
                 await previous?.value
                 try Task.checkCancellation()
                 cleanup = nil
-                let recentlyAwake = lastConfirmedAwake.map { $0.duration(to: .now) < .seconds(60) } ?? false
-                if !recentlyAwake, wakeStarted.map({ $0.duration(to: .now) >= .seconds(25) }) != false {
+                let recentlyAwake = lastConfirmedAwake.map { $0.duration(to: clock.now) < .seconds(60) } ?? false
+                if !recentlyAwake, wakeStarted.map({ $0.duration(to: clock.now) >= .seconds(25) }) != false {
                     scheduleWake(device)
                     if let task = wakeTask {
                         let started = await task.value
@@ -180,7 +188,7 @@ import OSLog
                         if wakeTask != nil {
                             wakeTask = nil
                             wakeStarted = started
-                            if started == nil { lastConfirmedAwake = .now }
+                            if started == nil { lastConfirmedAwake = clock.now }
                         }
                     }
                 }
@@ -192,15 +200,15 @@ import OSLog
                 relay = audio
 
                 let result: Started
-                if let wakeStarted, wakeStarted.duration(to: .now) < .seconds(25) {
+                if let wakeStarted, wakeStarted.duration(to: clock.now) < .seconds(25) {
                     let started = try await device.startAfterDenonWake(stream, mime: resource.mime, title: entry.track.title,
-                        artist: entry.track.artist, relay: audio, wokeAt: wakeStarted) { submitted = true }
-                    let (sample, resumed) = try await device.resumePlayback(stream, from: started, at: resumeAt)
+                        artist: entry.track.artist, relay: audio, wokeAt: wakeStarted, clock: clock) { submitted = true }
+                    let (sample, resumed) = try await device.resumePlayback(stream, from: started, at: resumeAt, clock: clock)
                     result = Started(sample: sample, resumed: resumed, stream: stream)
                 } else {
                     submitted = true
                     let confirmed = try await device.startPlayback(stream, mime: resource.mime, title: entry.track.title,
-                        artist: entry.track.artist, resumeAt: resumeAt, relay: audio)
+                        artist: entry.track.artist, resumeAt: resumeAt, relay: audio, clock: clock)
                     try Task.checkCancellation()
                     if confirmed.relay !== audio {
                         audio.stop()
@@ -209,7 +217,7 @@ import OSLog
                     result = Started(sample: confirmed.sample, resumed: confirmed.resumed, stream: confirmed.stream)
                 }
                 try Task.checkCancellation()
-                lastConfirmedAwake = .now
+                lastConfirmedAwake = clock.now
                 completion(.success(result))
             } catch {
                 if Task.isCancelled {
@@ -260,7 +268,7 @@ import OSLog
     func prepareUpcoming(_ entry: PlaybackQueue.Entry, resource: DLNAResource, device: DLNARenderer) {
         if upcoming?.entry.id == entry.id && upcoming?.device == device { return }
         clearUpcoming()
-        upcoming = Upcoming(entry: entry, device: device, resource: resource)
+        upcoming = Upcoming(entry: entry, device: device, resource: resource, clock: clock)
     }
 
     private func takeUpcoming(for entry: PlaybackQueue.Entry, on device: DLNARenderer) -> Upcoming? {
@@ -321,7 +329,7 @@ import OSLog
         relay?.stop()
         prepared.setAwaitingHandoff(false)
         relay = prepared
-        lastConfirmedAwake = .now
+        lastConfirmedAwake = clock.now
         return true
     }
 }

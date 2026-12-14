@@ -16,6 +16,7 @@ struct MovingCover: View {
     let playing: Bool
     let size: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appClock) private var clock
     @State private var frame: CGImage?
 
     var body: some View {
@@ -62,7 +63,7 @@ struct MovingCover: View {
                 for (image, delay) in frames {
                     guard !Task.isCancelled else { return }
                     frame = image
-                    do { try await Task.sleep(for: .seconds(delay)) }
+                    do { try await clock.sleep(for: .seconds(delay)) }
                     catch { return }
                 }
             }
