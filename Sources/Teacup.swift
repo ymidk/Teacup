@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 
     init() {
         SavedServer.migrateDefaultsIfNeeded()
-        let library = Library(checkpointDefaults: .standard)
+        let library = Library(settings: .standard, persistsCheckpoint: true)
         _library = StateObject(wrappedValue: library)
         systemNowPlaying = SystemNowPlaying(library: library)
     }

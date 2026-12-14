@@ -1391,7 +1391,7 @@ private struct ReleaseScanCase: Sendable, CustomStringConvertible {
         let lib1 = Library(clock: TestClock())
         lib1.server = subsonic
 
-        await lib1.loadHomeReleases(refresh: true, defaults: defaults) { batch, _, _ in
+        await lib1.loadHomeReleases(refresh: true, settings: Settings(defaults: defaults)) { batch, _, _ in
             let isSecondBatch = batch.contains { $0.id == "41" || $0.id == "42" }
             let ok = isSecondBatch ? c.succeedBatch2 : c.succeedBatch1
             guard ok else { throw MusicError(message: "Simulated batch failure") }
@@ -1410,7 +1410,7 @@ private struct ReleaseScanCase: Sendable, CustomStringConvertible {
         let queriedIDs = OSAllocatedUnfairLock<Set<String>>(initialState: [])
         let lib2 = Library(clock: TestClock())
         lib2.server = subsonic
-        await lib2.loadHomeReleases(refresh: false, defaults: defaults) { batch, _, _ in
+        await lib2.loadHomeReleases(refresh: false, settings: Settings(defaults: defaults)) { batch, _, _ in
             queriedIDs.withLock { $0.formUnion(batch.map(\.id)) }
             return []
         }

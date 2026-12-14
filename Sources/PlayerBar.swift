@@ -321,14 +321,14 @@ struct AirPlayPicker: NSViewRepresentable {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var colorContrast
-    @AppStorage("expanded-player-volume") private var showsVolume = true
-    @AppStorage("expanded-player-details") private var showsDetails = true
-    @AppStorage("expanded-player-favorite") private var showsFavorite = true
-    @AppStorage("expanded-player-lyrics") private var showsLyricsButton = true
-    @AppStorage("expanded-player-queue") private var showsQueueButton = true
-    @AppStorage("expanded-player-output") private var showsOutput = true
-    @AppStorage("expanded-player-artwork") private var showsArtworkBackdrop = true
-    @AppStorage("expanded-player-panel") private var panelRaw = Panel.lyrics.rawValue
+    @AppStorage(Settings.Key.expandedPlayerVolume) private var showsVolume = true
+    @AppStorage(Settings.Key.expandedPlayerDetails) private var showsDetails = true
+    @AppStorage(Settings.Key.expandedPlayerFavorite) private var showsFavorite = true
+    @AppStorage(Settings.Key.expandedPlayerLyrics) private var showsLyricsButton = true
+    @AppStorage(Settings.Key.expandedPlayerQueue) private var showsQueueButton = true
+    @AppStorage(Settings.Key.expandedPlayerOutput) private var showsOutput = true
+    @AppStorage(Settings.Key.expandedPlayerArtwork) private var showsArtworkBackdrop = true
+    @AppStorage(Settings.Key.expandedPlayerPanel) private var panelRaw = Panel.lyrics.rawValue
     private var panel: Panel { Panel(rawValue: panelRaw) ?? .lyrics }
     @State private var lyricsResult: LyricsCatalog.Result?
     @State private var loading = false

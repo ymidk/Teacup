@@ -615,15 +615,9 @@ enum SavedServer {
         return nil
     }
 
-    static func migrateDefaultsIfNeeded() {
-        let standard = UserDefaults.standard
-        guard !standard.bool(forKey: "teacup-migrated-defaults"),
-              let legacyID = legacyBundleID,
-              let legacy = UserDefaults(suiteName: legacyID)?.persistentDomain(forName: legacyID) else { return }
-        for (key, value) in legacy where standard.object(forKey: key) == nil {
-            standard.set(value, forKey: key)
-        }
-        standard.set(true, forKey: "teacup-migrated-defaults")
+    static func migrateDefaultsIfNeeded(settings: Settings = .standard) {
+        guard let legacyID = legacyBundleID else { return }
+        settings.migrateLegacyDefaults(from: legacyID)
     }
 
     private static func identity(_ account: String, service: String? = nil) -> [String: Any] {
@@ -644,12 +638,12 @@ enum SavedServer {
 
     private static func read<Value: Codable>(_ type: Value.Type, account: String) throws -> Value? {
         if let current = try readFromService(type, account: account, service: nil) { return current }
-        let migratedKey = "teacup-migrated-keychain:\(account)"
-        guard !UserDefaults.standard.bool(forKey: migratedKey),
+        let settings = Settings.standard
+        guard !settings.keychainMigrated(account: account),
               let legacyID = legacyBundleID else { return nil }
         if let migrated = try? readFromService(type, account: account, service: legacyID + ".server") {
             try? write(migrated, account: account)
-            UserDefaults.standard.set(true, forKey: migratedKey)
+            settings.setKeychainMigrated(account: account)
             return migrated
         }
         return nil
@@ -700,7 +694,7 @@ enum SavedServer {
             try write(remaining, account: "other-servers")
         }
         if try read()?.historyKey == server.historyKey {
-            UserDefaults.standard.set(true, forKey: "teacup-migrated-keychain:selected-server")
+            Settings.standard.setKeychainMigrated(account: "selected-server")
             let status = SecItemDelete(identity("selected-server") as CFDictionary)
             if status != errSecItemNotFound { try check(status) }
         }

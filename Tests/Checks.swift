@@ -211,6 +211,7 @@ func release(_ origin: URL, route: String) async throws {
         let origin = URL(string: CommandLine.arguments[1])!
         let checks: [CheckCase] = [
             CheckCase("testClockChecks") { try await testClockChecks() },
+            CheckCase("settingsChecks") { try settingsChecks() },
             CheckCase("connectionChecks") { try connectionChecks() },
             CheckCase("metadataChecks") { try metadataChecks() },
             CheckCase("automaticDropoutChecks") { try automaticDropoutChecks() },
@@ -360,6 +361,140 @@ func release(_ origin: URL, route: String) async throws {
                         .contains(where: { $0.kind == .systemSleep }),
                     "A stall across system sleep should name the sleep and keep it in the report.")
         print("Automatic dropout reports preserve active-stream stalls and stay bounded.")
+    }
+
+    @MainActor static func settingsChecks() throws {
+        let suiteName = "local.teacup.settings-check.\(UUID().uuidString)"
+        let legacySuiteName = "local.teacup.settings-legacy.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName),
+              let legacyDefaults = UserDefaults(suiteName: legacySuiteName) else {
+            throw CheckFailure("Could not allocate test UserDefaults suites.")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        legacyDefaults.removePersistentDomain(forName: legacySuiteName)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            legacyDefaults.removePersistentDomain(forName: legacySuiteName)
+        }
+
+        let settings = Settings(defaults: defaults)
+        // 1. Defaults on an empty store.
+        try require(settings.autoplayEnabled == true, "autoplayEnabled default must be true.")
+        try require(settings.replayGainEnabled == false, "replayGainEnabled default must be false.")
+        try require(settings.reportsPlays == true, "reportsPlays default must be true.")
+        try require(settings.macTransition == .gapless, "macTransition default must be .gapless.")
+        try require(settings.equalizerEnabled == false, "equalizerEnabled default must be false.")
+        try require(settings.equalizerGains == [0, 0, 0, 0, 0], "equalizerGains default must be 5 zeros.")
+        try require(settings.crossfadeSeconds == 4, "crossfadeSeconds default must be 4.")
+        try require(settings.selectedOutputID == nil, "selectedOutputID default must be nil.")
+        try require(settings.selectedOutputAddress == nil, "selectedOutputAddress default must be nil.")
+        try require(settings.knownOutputAddresses.isEmpty, "knownOutputAddresses default must be empty.")
+        try require(settings.expandedPlayerPanel == "lyrics", "expandedPlayerPanel default must be lyrics.")
+        try require(settings.localLibrary.isEmpty, "localLibrary default must be empty.")
+        try require(settings.playbackCheckpoint == nil, "playbackCheckpoint default must be nil.")
+        try require(settings.history(forServerKey: "server-history-abc").isEmpty, "history default must be empty.")
+        try require(!settings.keychainMigrated(account: "selected-server"), "keychainMigrated default must be false.")
+
+        // 2. Round-trip every typed property.
+        let sampleTrack = Track(id: "t1", title: "Tea", artist: "Cup", duration: 180)
+        var queue = PlaybackQueue()
+        queue.replace(with: [sampleTrack], startingAt: 0, shuffle: false)
+        let checkpoint = PlaybackCheckpoint(queue: queue, serverID: "server-history-abc", position: 42.5,
+                                            repeatMode: .all, shuffle: true)
+        let outputURL = URL(string: "http://192.168.1.50:8080/description.xml")!
+
+        settings.autoplayEnabled = false
+        settings.replayGainEnabled = true
+        settings.reportsPlays = false
+        settings.macTransition = .crossfade
+        settings.equalizerEnabled = true
+        settings.equalizerGains = [3, 1, 0, -2, 4]
+        settings.crossfadeSeconds = 7.5
+        settings.selectedOutputID = "uuid-denon"
+        settings.selectedOutputAddress = outputURL
+        settings.knownOutputAddresses = ["uuid-denon": outputURL.absoluteString]
+        settings.expandedPlayerPanel = "queue"
+        settings.localLibrary = [sampleTrack]
+        settings.playbackCheckpoint = checkpoint
+        settings.setHistory([sampleTrack], forServerKey: "server-history-abc")
+        struct CacheProbe: Codable, Equatable { let tag: String }
+        settings.setReleaseSnapshotData(try JSONEncoder().encode(CacheProbe(tag: "v1")), forServerKey: "server-history-abc")
+        settings.setKeychainMigrated(account: "selected-server")
+
+        let reloaded = Settings(defaults: defaults)
+        try require(reloaded.autoplayEnabled == false, "autoplayEnabled did not round-trip.")
+        try require(reloaded.replayGainEnabled == true, "replayGainEnabled did not round-trip.")
+        try require(reloaded.reportsPlays == false, "reportsPlays did not round-trip.")
+        try require(reloaded.macTransition == .crossfade, "macTransition did not round-trip.")
+        try require(reloaded.equalizerEnabled == true, "equalizerEnabled did not round-trip.")
+        try require(reloaded.equalizerGains == [3, 1, 0, -2, 4], "equalizerGains did not round-trip.")
+        try require(reloaded.crossfadeSeconds == 7.5, "crossfadeSeconds did not round-trip.")
+        try require(reloaded.selectedOutputID == "uuid-denon", "selectedOutputID did not round-trip.")
+        try require(reloaded.selectedOutputAddress == outputURL, "selectedOutputAddress did not round-trip.")
+        try require(reloaded.knownOutputAddresses == ["uuid-denon": outputURL.absoluteString], "knownOutputAddresses did not round-trip.")
+        try require(reloaded.expandedPlayerPanel == "queue", "expandedPlayerPanel did not round-trip.")
+        try require(reloaded.localLibrary.map(\.id) == ["t1"], "localLibrary did not round-trip.")
+        try require(reloaded.playbackCheckpoint?.position == 42.5 && reloaded.playbackCheckpoint?.repeatMode == .all
+                    && reloaded.playbackCheckpoint?.shuffle == true
+                    && reloaded.playbackCheckpoint?.queue.entries.map(\.track.id) == ["t1"],
+                    "playbackCheckpoint did not round-trip.")
+        try require(reloaded.history(forServerKey: "server-history-abc").map(\.id) == ["t1"], "history did not round-trip.")
+        try require(reloaded.releaseSnapshot(CacheProbe.self, forServerKey: "server-history-abc") == CacheProbe(tag: "v1"),
+                    "releaseSnapshot did not round-trip.")
+        try require(reloaded.keychainMigrated(account: "selected-server"), "keychainMigrated did not round-trip.")
+
+        // 3. Exact legacy raw keys & stored formats written by pre-refactor code are read accurately.
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults.set(false, forKey: "autoplay-enabled")
+        defaults.set(true, forKey: "mac-replay-gain")
+        defaults.set(false, forKey: "report-plays")
+        defaults.set("Standard", forKey: "mac-transition")
+        defaults.set(true, forKey: "equalizer-enabled")
+        defaults.set([5.0, 3.0, 0.0, 0.0, 0.0], forKey: "equalizer-bands")
+        defaults.set(9.0, forKey: "mac-crossfade")
+        defaults.set("legacy-dlna-id", forKey: "selected-dlna-output")
+        defaults.set(outputURL, forKey: "selected-dlna-description")
+        defaults.set(["legacy-dlna-id": outputURL.absoluteString], forKey: "known-dlna-output-addresses")
+        defaults.set("equalizer", forKey: "expanded-player-panel")
+        defaults.set(try JSONEncoder().encode([sampleTrack]), forKey: "local-library")
+        defaults.set(try JSONEncoder().encode(checkpoint), forKey: "playback-checkpoint")
+        defaults.set(try JSONEncoder().encode([sampleTrack]), forKey: "server-history-legacy")
+        defaults.set(try JSONEncoder().encode(CacheProbe(tag: "old")), forKey: "new-release-albums:server-history-legacy")
+        defaults.set(true, forKey: "teacup-migrated-keychain:other-servers")
+
+        let fromLegacy = Settings(defaults: defaults)
+        try require(fromLegacy.autoplayEnabled == false, "Legacy autoplay-enabled key mismatch.")
+        try require(fromLegacy.replayGainEnabled == true, "Legacy mac-replay-gain key mismatch.")
+        try require(fromLegacy.reportsPlays == false, "Legacy report-plays key mismatch.")
+        try require(fromLegacy.macTransition == .standard, "Legacy mac-transition key mismatch.")
+        try require(fromLegacy.equalizerEnabled == true, "Legacy equalizer-enabled key mismatch.")
+        try require(fromLegacy.equalizerGains == [5, 3, 0, 0, 0], "Legacy equalizer-bands key mismatch.")
+        try require(fromLegacy.crossfadeSeconds == 9.0, "Legacy mac-crossfade key mismatch.")
+        try require(fromLegacy.selectedOutputID == "legacy-dlna-id", "Legacy selected-dlna-output key mismatch.")
+        try require(fromLegacy.selectedOutputAddress == outputURL, "Legacy selected-dlna-description key mismatch.")
+        try require(fromLegacy.knownOutputAddresses["legacy-dlna-id"] == outputURL.absoluteString,
+                    "Legacy known-dlna-output-addresses key mismatch.")
+        try require(fromLegacy.expandedPlayerPanel == "equalizer", "Legacy expanded-player-panel key mismatch.")
+        try require(fromLegacy.localLibrary.map(\.id) == ["t1"], "Legacy local-library key mismatch.")
+        try require(fromLegacy.playbackCheckpoint?.position == 42.5, "Legacy playback-checkpoint key mismatch.")
+        try require(fromLegacy.history(forServerKey: "server-history-legacy").map(\.id) == ["t1"],
+                    "Legacy server-history key mismatch.")
+        try require(fromLegacy.releaseSnapshot(CacheProbe.self, forServerKey: "server-history-legacy") == CacheProbe(tag: "old"),
+                    "Legacy new-release-albums key mismatch.")
+        try require(fromLegacy.keychainMigrated(account: "other-servers"), "Legacy keychain migration flag mismatch.")
+
+        // 4. Malformed equalizer-bands length falls back cleanly to 5 zeros, and legacy domain migration preserves existing keys.
+        defaults.set([1.0, 2.0], forKey: "equalizer-bands")
+        try require(fromLegacy.equalizerGains == [0, 0, 0, 0, 0], "Wrong equalizer band count must fall back to flat.")
+
+        legacyDefaults.set(true, forKey: "mac-replay-gain")
+        legacyDefaults.set(6.0, forKey: "mac-crossfade")
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults.set(8.0, forKey: "mac-crossfade")
+        fromLegacy.migrateLegacyDefaults(from: legacySuiteName)
+        try require(fromLegacy.replayGainEnabled == true && fromLegacy.crossfadeSeconds == 8.0
+                    && defaults.bool(forKey: "teacup-migrated-defaults"),
+                    "Legacy defaults migration must copy missing keys without overwriting existing ones.")
     }
 
     static func listeningChecks(_ origin: URL) async throws {
@@ -1046,7 +1181,7 @@ func release(_ origin: URL, route: String) async throws {
         let checkpoint = PlaybackCheckpoint(queue: queue, serverID: server.historyKey, position: 39,
                                             repeatMode: .one, shuffle: true)
         defaults.set(try JSONEncoder().encode(checkpoint), forKey: PlaybackCheckpoint.key)
-        let library = Library(checkpointDefaults: defaults)
+        let library = Library(settings: Settings(defaults: defaults), persistsCheckpoint: true)
         try await library.connect(otherServer, remember: false)
         try require(library.queue.isEmpty && !library.playing && library.macAudioPlayer.currentItem == nil,
                     "An account change must not expose a different account’s queue.")
@@ -1060,7 +1195,7 @@ func release(_ origin: URL, route: String) async throws {
         try require(library.shuffleEnabled && automatic?.id == queue.entries[1].id && manual?.id == queue.entries[2].id,
                     "Repeat-one must repeat the same entry automatically while manual Next advances.")
         library.seek(27)
-        let reopened = Library(checkpointDefaults: defaults)
+        let reopened = Library(settings: Settings(defaults: defaults), persistsCheckpoint: true)
         try await reopened.connect(server, remember: false)
         try require(reopened.position == 27 && !reopened.playing && reopened.macAudioPlayer.currentItem == nil,
                     "A manual seek in the restored queue must save the new paused position.")
@@ -1129,7 +1264,7 @@ func release(_ origin: URL, route: String) async throws {
         let firstRun = Library(clock: clock)
         firstRun.server = server
         let firstScan = Task {
-            await firstRun.loadHomeReleases(refresh: true, defaults: defaults) { batch, _, _ in
+            await firstRun.loadHomeReleases(refresh: true, settings: Settings(defaults: defaults)) { batch, _, _ in
                 if batch.contains(where: { $0.id == "41" || $0.id == "42" }) {
                     try await clock.sleep(for: .seconds(10))
                     throw CheckFailure("The second batch is temporarily unavailable.")
@@ -1148,7 +1283,7 @@ func release(_ origin: URL, route: String) async throws {
         let reopened = Library()
         reopened.server = server
         let recorder = ReleaseResumeRecorder()
-        await reopened.loadHomeReleases(defaults: defaults) { batch, _, _ in
+        await reopened.loadHomeReleases(settings: Settings(defaults: defaults)) { batch, _, _ in
             let visible = await reopened.homeReleases.map(\.title)
             await recorder.record(batch.map(\.id), visible: visible)
             return [second]

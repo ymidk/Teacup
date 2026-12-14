@@ -72,9 +72,8 @@ extension Library {
         outputVerifiedAt.removeAll(keepingCapacity: true); verifiedOutputs = []
         defer { scanningOutputs = false; restoringOutput = false }
 
-        let defaults = UserDefaults.standard
-        var known = defaults.dictionary(forKey: Self.knownOutputKey) as? [String: String] ?? [:]
-        if let preferredOutput, let address = defaults.url(forKey: Self.selectedOutputAddressKey) { known[preferredOutput] = address.absoluteString }
+        var known = settings.knownOutputAddresses
+        if let preferredOutput, let address = settings.selectedOutputAddress { known[preferredOutput] = address.absoluteString }
         if let renderer { known[renderer.rememberedID] = renderer.descriptionURL.absoluteString }
         let started = appClock.now
         await withTaskGroup(of: DLNARenderer?.self) { group in
@@ -124,16 +123,16 @@ extension Library {
         guard canSelectOutput else { return }
         if let destination {
             guard outputs.contains(destination) else { return }
-            var known = UserDefaults.standard.dictionary(forKey: Self.knownOutputKey) as? [String: String] ?? [:]
+            var known = settings.knownOutputAddresses
             if known.count >= 8, known[destination.rememberedID] == nil, let cachedID = known.keys.sorted().first {
                 known.removeValue(forKey: cachedID)
             }
             known[destination.rememberedID] = destination.descriptionURL.absoluteString
-            UserDefaults.standard.set(known, forKey: Self.knownOutputKey)
+            settings.knownOutputAddresses = known
         }
         preferredOutput = destination?.rememberedID
-        UserDefaults.standard.set(preferredOutput, forKey: Self.selectedOutputKey)
-        UserDefaults.standard.set(destination?.descriptionURL, forKey: Self.selectedOutputAddressKey)
+        settings.selectedOutputID = preferredOutput
+        settings.selectedOutputAddress = destination?.descriptionURL
         restoringOutput = false
         activateOutput(destination, prewake: true)
     }

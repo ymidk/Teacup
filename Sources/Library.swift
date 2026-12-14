@@ -145,7 +145,7 @@ import SwiftUI
     var repeatMode: PlaybackQueue.RepeatMode { get { playback.repeatMode } set { dispatch(.setRepeatMode(newValue)) } }
     var autoplayEnabled: Bool {
         get { playback.autoplayEnabled }
-        set { UserDefaults.standard.set(newValue, forKey: "autoplay-enabled"); dispatch(.setAutoplayEnabled(newValue)) }
+        set { settings.autoplayEnabled = newValue; dispatch(.setAutoplayEnabled(newValue)) }
     }
     var sleepResumeLimit: Duration { get { playback.sleepResumeLimit } set { playback.sleepResumeLimit = newValue } }
     var autoplayPreview: ArraySlice<RelatedTrack> {
@@ -156,39 +156,34 @@ import SwiftUI
     var canRequestPlayback: Bool { playback.canRequestPlayback(restoringOutput: restoringOutput) }
     var canAdvance: Bool { playback.canAdvance(restoringOutput: restoringOutput) }
 
+    let settings: Settings
     @Published var volume = 0.8 { didSet { updateMacVolume() } }
-    @Published var replayGainEnabled = UserDefaults.standard.bool(forKey: "mac-replay-gain") {
-        didSet { UserDefaults.standard.set(replayGainEnabled, forKey: "mac-replay-gain"); updateMacVolume() }
+    @Published var replayGainEnabled: Bool {
+        didSet { settings.replayGainEnabled = replayGainEnabled; updateMacVolume() }
     }
-    @Published var reportsPlays: Bool = UserDefaults.standard.object(forKey: "report-plays") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(reportsPlays, forKey: "report-plays") }
+    @Published var reportsPlays: Bool {
+        didSet { settings.reportsPlays = reportsPlays }
     }
     @Published var showQueue = false
-    @Published var macTransition = MacTransition(rawValue: UserDefaults.standard.string(forKey: "mac-transition") ?? "") ?? .gapless {
+    @Published var macTransition: MacTransition {
         didSet {
-            UserDefaults.standard.set(macTransition.rawValue, forKey: "mac-transition")
+            settings.macTransition = macTransition
             clearMacUpcoming(); prepareMacUpcoming(playback.nextEntry(automatic: true))
         }
     }
-    @Published var equalizerEnabled = UserDefaults.standard.bool(forKey: "equalizer-enabled") {
-        didSet { UserDefaults.standard.set(equalizerEnabled, forKey: "equalizer-enabled"); applyEqualizer() }
+    @Published var equalizerEnabled: Bool {
+        didSet { settings.equalizerEnabled = equalizerEnabled; applyEqualizer() }
     }
-    @Published var equalizerGains: [Double] = {
-        let gains = UserDefaults.standard.array(forKey: "equalizer-bands") as? [Double] ?? []
-        return gains.count == EqualizerTap.frequencies.count ? gains : Array(repeating: 0, count: EqualizerTap.frequencies.count)
-    }()
+    @Published var equalizerGains: [Double]
     private var equalizerRevision = 0
-    @Published var crossfadeSeconds = UserDefaults.standard.object(forKey: "mac-crossfade") as? Double ?? 4 {
-        didSet { UserDefaults.standard.set(crossfadeSeconds, forKey: "mac-crossfade") }
+    @Published var crossfadeSeconds: Double {
+        didSet { settings.crossfadeSeconds = crossfadeSeconds }
     }
     @Published private(set) var autoplayLoading = false
     private var autoplaySeed: Track?
     private var autoplayTask: Task<Void, Never>?
 
-    static let selectedOutputKey = "selected-dlna-output"
-    static let selectedOutputAddressKey = "selected-dlna-description"
-    static let knownOutputKey = "known-dlna-output-addresses"
-    var preferredOutput = UserDefaults.standard.string(forKey: Library.selectedOutputKey)
+    var preferredOutput: String?
     @Published var restoringOutput = false
     @Published var renderer: DLNARenderer?
     @Published var verifiedOutputs: [DLNARenderer] = []
@@ -235,8 +230,8 @@ import SwiftUI
     @Published private var audioLevels: (request: WaveformRequest, trace: AudioLevelTrace, complete: Bool)?
     private var waveformCache: [WaveformRequest: AudioLevelTrace] = [:]
     private var waveformCacheOrder: [WaveformRequest] = []
-    private let persistenceQueue = DispatchQueue(label: "local.teacup.persistence", qos: .utility)
-    private let checkpointDefaults: UserDefaults?
+    private let persistsCheckpoint: Bool
+    private var checkpointWriteGeneration: UInt64 = 0
     private var pendingCheckpoint: PlaybackCheckpoint?
     private var restoringCheckpoint = false
     private var lastCheckpointWrite: ContinuousClock.Instant?
@@ -277,16 +272,22 @@ import SwiftUI
         return macCurrentItem == nil ? nil : macStreamDetails
     }
 
-    init(checkpointDefaults: UserDefaults? = nil, clock: any AppClock = ContinuousClock()) {
+    init(settings: Settings = .standard, persistsCheckpoint: Bool = false, clock: any AppClock = ContinuousClock()) {
+        self.settings = settings
+        self.persistsCheckpoint = persistsCheckpoint
         self.appClock = clock
         self.dlna = DLNAPlaybackSession(clock: clock)
-        self.checkpointDefaults = checkpointDefaults
-        self.playback.autoplayEnabled = UserDefaults.standard.object(forKey: "autoplay-enabled") as? Bool ?? true
-        pendingCheckpoint = checkpointDefaults?.data(forKey: PlaybackCheckpoint.key)
-            .flatMap { try? JSONDecoder().decode(PlaybackCheckpoint.self, from: $0) }
+        self.replayGainEnabled = settings.replayGainEnabled
+        self.reportsPlays = settings.reportsPlays
+        self.macTransition = settings.macTransition
+        self.equalizerEnabled = settings.equalizerEnabled
+        self.equalizerGains = settings.equalizerGains
+        self.crossfadeSeconds = settings.crossfadeSeconds
+        self.preferredOutput = settings.selectedOutputID
+        self.playback.autoplayEnabled = settings.autoplayEnabled
+        pendingCheckpoint = persistsCheckpoint ? settings.playbackCheckpoint : nil
         restoringOutput = preferredOutput != nil
-        if let data = UserDefaults.standard.data(forKey: "local-library"),
-           let tracks = try? JSONDecoder().decode([Track].self, from: data) { files = tracks }
+        files = settings.localLibrary
         updateMacVolume()
         playbackPosition.liveIndicator = { [weak self] in
             guard let self, self.renderer == nil, let item = self.macCurrentItem,
@@ -463,7 +464,7 @@ import SwiftUI
     }
 
     func savePlaybackCheckpoint(force: Bool = true) {
-        guard let checkpointDefaults, !restoringCheckpoint,
+        guard persistsCheckpoint, !restoringCheckpoint,
               pendingCheckpoint == nil || !queue.isEmpty else { return }
         let now = appClock.now
         if !force, let lastCheckpointWrite, lastCheckpointWrite.duration(to: now) < .seconds(5) { return }
@@ -473,14 +474,16 @@ import SwiftUI
             position: PlaybackDiagnostics.validPosition(position) ?? 0, repeatMode: repeatMode, shuffle: shuffleEnabled)
         pendingCheckpoint = nil
         lastCheckpointWrite = now
+        checkpointWriteGeneration &+= 1
+        let generation = checkpointWriteGeneration
         if force {
-            guard let data = try? JSONEncoder().encode(snapshot) else { return }
-            checkpointDefaults.set(data, forKey: PlaybackCheckpoint.key)
+            settings.playbackCheckpoint = snapshot
         } else {
-            let defaultsBox = UncheckedSendableBox(checkpointDefaults)
-            persistenceQueue.async {
-                guard let data = try? JSONEncoder().encode(snapshot) else { return }
-                defaultsBox.value.set(data, forKey: PlaybackCheckpoint.key)
+            Task { [weak self] in
+                guard let data = await Task.detached(priority: .utility, operation: {
+                    try? JSONEncoder().encode(snapshot)
+                }).value, let self, self.checkpointWriteGeneration == generation else { return }
+                self.settings.setPlaybackCheckpointData(data)
             }
         }
     }
@@ -490,9 +493,7 @@ import SwiftUI
         history.removeAll { $0.id == track.id }
         history.insert(track, at: 0)
         if history.count > 100 { history.removeLast(history.count - 100) }
-        if let data = try? JSONEncoder().encode(history) {
-            UserDefaults.standard.set(data, forKey: server.historyKey)
-        }
+        settings.setHistory(history, forServerKey: server.historyKey)
         reportPlay(track, submission: false)
     }
 
@@ -689,7 +690,7 @@ import SwiftUI
     }
 
     func applyEqualizer() {
-        UserDefaults.standard.set(equalizerGains, forKey: "equalizer-bands")
+        settings.equalizerGains = equalizerGains
         equalizerRevision += 1
         if let macCurrentItem { configureEqualizer(for: macCurrentItem) }
         if let pending = macUpcoming { configureEqualizer(for: pending.item) }
@@ -831,7 +832,7 @@ import SwiftUI
     }
 
     private func saveFiles() {
-        if let data = try? JSONEncoder().encode(files) { UserDefaults.standard.set(data, forKey: "local-library") }
+        settings.localLibrary = files
     }
 
     nonisolated private static func loadLocalTrack(from url: URL) async -> Track? {
@@ -1013,8 +1014,7 @@ import SwiftUI
         serverName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         if serverName?.isEmpty == true { serverName = nil }
         server = candidate; clearHomeReleases()
-        history = UserDefaults.standard.data(forKey: candidate.historyKey)
-            .flatMap { try? JSONDecoder().decode([Track].self, from: $0) } ?? []
+        history = settings.history(forServerKey: candidate.historyKey)
         favoriteOverrides = [:]; ratingOverrides = [:]; notice = nil
         restorePlaybackCheckpoint(); revision += 1
     }
@@ -1024,11 +1024,12 @@ import SwiftUI
         checkingHomeReleases = false; homeReleasesIncomplete = false; homeReleaseProgress = nil
     }
 
-    func loadHomeReleases(refresh: Bool = false, defaults: UserDefaults = .standard,
+    func loadHomeReleases(refresh: Bool = false, settings overrideSettings: Settings? = nil,
                           lookup: @escaping ReleaseLookup = { artists, server, albums in
         try await ReleaseCatalog.shared.recentReleases(for: artists, on: server, ownedAlbums: albums)
     }) async {
         guard let server, !checkingHomeReleases else { return }
+        let store = overrideSettings ?? self.settings
         let scan = UUID()
         homeReleaseScan = scan; checkingHomeReleases = true
         homeReleasesIncomplete = false; homeReleaseProgress = nil
@@ -1039,8 +1040,7 @@ import SwiftUI
             }
         }
 
-        let cacheKey = "new-release-albums:" + server.historyKey
-        let cached = defaults.data(forKey: cacheKey).flatMap { try? JSONDecoder().decode(ReleaseSnapshot.self, from: $0) }
+        let cached = store.releaseSnapshot(ReleaseSnapshot.self, forServerKey: server.historyKey)
         let savedReleases = cached?.releases.filter { $0.date.isRecent() } ?? []
         if homeReleases.isEmpty { homeReleases = HomeRelease.merge(albums: [], catalog: savedReleases) }
 
@@ -1095,12 +1095,10 @@ import SwiftUI
             let snapshot = ReleaseSnapshot(artists: artistKeys, savedAt: .now,
                 releases: visible.filter { seen.insert($0.id).inserted },
                 progress: remaining.isEmpty ? nil : .init(remaining: remaining, matches: releases))
-            let defaultsBox = UncheckedSendableBox(defaults)
-            await withCheckedContinuation { continuation in
-                persistenceQueue.async {
-                    if let data = try? JSONEncoder().encode(snapshot) { defaultsBox.value.set(data, forKey: cacheKey) }
-                    continuation.resume()
-                }
+            if let data = await Task.detached(priority: .utility, operation: {
+                try? JSONEncoder().encode(snapshot)
+            }).value {
+                store.setReleaseSnapshotData(data, forServerKey: server.historyKey)
             }
         }
 

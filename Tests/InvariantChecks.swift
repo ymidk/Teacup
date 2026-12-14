@@ -1498,7 +1498,7 @@ enum InvariantChecks {
                                                 position: 0, repeatMode: .off, shuffle: false)
             defaults.set(try JSONEncoder().encode(checkpoint), forKey: PlaybackCheckpoint.key)
 
-            let library = Library(checkpointDefaults: defaults, clock: clock)
+            let library = Library(settings: Settings(defaults: defaults), persistsCheckpoint: true, clock: clock)
             defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
             library.autoplayEnabled = false
             library.reportsPlays = true
