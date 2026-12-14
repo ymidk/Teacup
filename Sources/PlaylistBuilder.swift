@@ -75,8 +75,7 @@ extension Server {
         var completed = 0
         try await withThrowingTaskGroup(of: (SpotifyPlaylistExport.Song, Track?).self) { group in
             var iterator = unique.makeIterator()
-            for _ in 0..<min(6, unique.count) {
-                guard let song = iterator.next() else { break }
+            func submit(_ song: SpotifyPlaylistExport.Song) {
                 group.addTask {
                     let response = try await request("search3", [
                         "query": song.trackName, "artistCount": "0", "albumCount": "0", "songCount": "60"
@@ -84,19 +83,13 @@ extension Server {
                     return (song, song.match(in: response.searchResult3?.song ?? []))
                 }
             }
+            for _ in 0..<min(6, unique.count) { if let song = iterator.next() { submit(song) } }
             while let (song, track) = try await group.next() {
                 matches[song] = track
                 completed += 1
                 if let onProgress { await onProgress(completed, unique.count) }
                 try Task.checkCancellation()
-                if let nextSong = iterator.next() {
-                    group.addTask {
-                        let response = try await request("search3", [
-                            "query": nextSong.trackName, "artistCount": "0", "albumCount": "0", "songCount": "60"
-                        ], timeout: 8)
-                        return (nextSong, nextSong.match(in: response.searchResult3?.song ?? []))
-                    }
-                }
+                if let nextSong = iterator.next() { submit(nextSong) }
             }
         }
         return PlaylistDraft(songs: songs.compactMap { matches[$0] },
@@ -113,17 +106,8 @@ extension Server {
         }
         let seedIDs = Set(selected.map(\.id))
         let recent = Array(history.reversed())
-        let groups = try await withThrowingTaskGroup(of: (Int, [Track]).self, returning: [[Track]].self) { group in
-            for (index, seed) in selected.enumerated() {
-                group.addTask {
-                    let tracks = try await relatedTracks(to: seed, recentlyPlayed: recent,
-                                                         excluding: selected, limit: 24).map(\.track)
-                    return (index, tracks)
-                }
-            }
-            var ordered = Array(repeating: [Track](), count: selected.count)
-            for try await (index, tracks) in group { ordered[index] = tracks }
-            return ordered
+        let groups = try await concurrentTryMap(selected) { seed in
+            try await relatedTracks(to: seed, recentlyPlayed: recent, excluding: selected, limit: 24).map(\.track)
         }
         var tracks = selected
         var seen = seedIDs

@@ -1499,7 +1499,7 @@ enum InvariantChecks {
             defaults.set(try JSONEncoder().encode(checkpoint), forKey: PlaybackCheckpoint.key)
 
             let library = Library(checkpointDefaults: defaults, clock: clock)
-            defer { library.selectOutput(nil); library.stopRelay(); library.clearNextCast() }
+            defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
             library.autoplayEnabled = false
             library.reportsPlays = true
             try await library.connect(subsonic, remember: false)
@@ -1540,8 +1540,10 @@ enum InvariantChecks {
             // Receiver hands off natively to trackB at 1.0s.
             let sample = DLNAPlaybackSample(state: "PLAYING", trackURI: nextStream.absoluteString,
                                             position: 1.0, duration: 180)
-            let adopted = library.adoptReceiverTrack(armed, sample: sample)
-            try require(adopted && library.current?.id == trackB.id, "Track B should be adopted.")
+            guard let activeToken = library.playback.activeToken else { throw CheckFailure("Missing active token.") }
+            library.dispatch(.outputSampled(token: activeToken, sample: sample, armedEntry: armed.entry,
+                                            armedStream: nextStream, hasQueueUpdate: false))
+            try require(library.current?.id == trackB.id, "Track B should be adopted.")
             // Wait until the legitimate now-playing (submission=false) request for trackB lands on the fixture server.
             let sawNowPlaying = try await waitUntil(timeout: .seconds(3)) {
                 let (body, _) = try await URLSession.shared.data(from: origin.appendingPathComponent("scrobbles"))
@@ -1562,7 +1564,7 @@ enum InvariantChecks {
         // or leave sleepPause != nil while renderer == nil.
         do {
             let library = Library(clock: clock)
-            defer { library.selectOutput(nil); library.stopRelay(); library.clearNextCast() }
+            defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
             library.addDiscoveredOutput(device)
             library.selectOutput(device)
             let localTrack = Track(id: file.absoluteString, title: "Sleep Track", duration: 30)
@@ -1605,7 +1607,7 @@ enum InvariantChecks {
         // seeded randomized Library playback walk (50 operations across DLNA & Mac).
         do {
             let library = Library(clock: clock)
-            defer { library.selectOutput(nil); library.stopRelay(); library.clearNextCast() }
+            defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
             library.autoplayEnabled = false
             let t1 = Track(id: file.absoluteString, title: "One", duration: 30)
             let t2 = Track(id: file.absoluteString + "#2", title: "Two", duration: 30)

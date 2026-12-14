@@ -1,14 +1,8 @@
 import AppKit
 import AVFoundation
-import AVKit
 import CoreAudio
-import CryptoKit
-import Darwin
 import ImageIO
-import OSLog
-import Security
 import SwiftUI
-import UniformTypeIdentifiers
 
 // Teacup dark palette.
 let canvas = Color(red: 0x29 / 255.0, green: 0x25 / 255.0, blue: 0x24 / 255.0)
@@ -37,7 +31,7 @@ extension View {
         }
     }
 
-    func verticalEdgeFade(_ edge: CGFloat = 18) -> some View {
+    func verticalEdgeFade(_ edge: CGFloat) -> some View {
         mask {
             VStack(spacing: 0) {
                 LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
@@ -171,7 +165,6 @@ struct RecordArt: View {
     let name: String
     var id: String? = nil
     var catalogID: UUID? = nil
-    var color = mutedText
     var beforeOpening: () -> Void = {}
 
     var body: some View {
@@ -182,7 +175,7 @@ struct RecordArt: View {
             Text(name).lineLimit(1)
         }
         .buttonStyle(TextLinkButton())
-        .foregroundStyle(color)
+        .foregroundStyle(mutedText)
         .accessibilityLabel("Open artist \(name)")
         .help("Open artist \(name)")
     }
@@ -559,7 +552,6 @@ struct SubtleRow: ViewModifier {
     var fill: Color = .clear
     var pressed = false
     var showsKeyboardFocus = false
-    var hoverColor = Color.white
     var cornerRadius: CGFloat = 10
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
@@ -580,7 +572,7 @@ struct SubtleRow: ViewModifier {
             }
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(hoverColor.opacity(highlight * 0.45))
+                    .fill(Color.white.opacity(highlight * 0.45))
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: highlight)
             }
             .contentShape(Rectangle())
@@ -592,7 +584,6 @@ struct SubtleButton: ButtonStyle {
     var row = false
     var prominent = false
     var framed = false
-    var hoverColor = selection
     /// The hover highlight's outline, for a button that sits inside a container that is not a plain rounded rectangle.
     var highlight: AnyShape? = nil
     @Environment(\.isEnabled) private var isEnabled
@@ -600,7 +591,7 @@ struct SubtleButton: ButtonStyle {
     @ViewBuilder func makeBody(configuration: Configuration) -> some View {
         if row {
             configuration.label
-                .modifier(SubtleRow(pressed: configuration.isPressed, showsKeyboardFocus: true, hoverColor: .white))
+                .modifier(SubtleRow(pressed: configuration.isPressed, showsKeyboardFocus: true))
                 .opacity(isEnabled ? 1 : 0.36)
         } else {
             configuration.label
@@ -609,7 +600,6 @@ struct SubtleButton: ButtonStyle {
                 .fontWeight(prominent ? .semibold : nil)
                 .contentShape(Rectangle())
                 .modifier(ButtonFeedback(pressed: configuration.isPressed,
-                                         hoverColor: prominent ? .white : hoverColor,
                                          container: framed ? surface : nil,
                                          highlight: highlight))
         }
@@ -645,7 +635,6 @@ struct TextLinkButton: ButtonStyle {
 struct ButtonFeedback: ViewModifier {
     var pressed = false
     var underlined = false
-    var hoverColor = selection
     var container: Color? = nil
     var highlight: AnyShape? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

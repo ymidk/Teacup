@@ -1,12 +1,4 @@
 import AppKit
-import AVFoundation
-import AVKit
-import CoreAudio
-import CryptoKit
-import Darwin
-import ImageIO
-import OSLog
-import Security
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -438,7 +430,7 @@ import UniformTypeIdentifiers
                     .frame(minHeight: 36)
                     .contentShape(Capsule())
             }
-            .buttonStyle(SubtleButton(hoverColor: .white, highlight: AnyShape(Capsule())))
+            .buttonStyle(SubtleButton(highlight: AnyShape(Capsule())))
             .frostedSurface(in: Capsule())
             .keyboardShortcut("k")
             .accessibilityLabel("Show Queue")
@@ -709,8 +701,7 @@ import UniformTypeIdentifiers
                     return .handled
                 }
                 if let artist = track.artist {
-                    ArtistCredit(library: library, name: artist, id: track.artistId,
-                                 color: mutedText)
+                    ArtistCredit(library: library, name: artist, id: track.artistId)
                         .font(.caption)
                 }
             }
@@ -718,7 +709,7 @@ import UniformTypeIdentifiers
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
         .opacity(played ? 0.55 : 1)
-        .modifier(SubtleRow(hoverColor: .white, cornerRadius: 12))
+        .modifier(SubtleRow(cornerRadius: 12))
         .onTapGesture {
             if library.canRequestPlayback { play() }
         }
@@ -942,53 +933,6 @@ struct QueueRowHoverContainer<Content: View>: View {
             }
         }
         .onHover { rowHovered = $0 }
-    }
-}
-
-struct QueueOutsideClickRegion: NSViewRepresentable {
-    let dismiss: () -> Void
-
-    func makeNSView(context: Context) -> QueueOutsideClickView { QueueOutsideClickView() }
-
-    func updateNSView(_ view: QueueOutsideClickView, context: Context) {
-        view.dismiss = dismiss
-    }
-
-    static func dismantleNSView(_ view: QueueOutsideClickView, coordinator: ()) {
-        view.stopMonitoring()
-    }
-}
-
-final class QueueOutsideClickView: NSView {
-    var dismiss: (() -> Void)?
-    private var clickMonitor: Any?
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        stopMonitoring()
-        super.viewWillMove(toWindow: newWindow)
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        guard window != nil else { return }
-        // Observe clicks without laying a hit target over the scrollable page.
-        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            guard let self, let window, window === event.window, let content = window.contentView,
-                  content.bounds.contains(content.convert(event.locationInWindow, from: nil)),
-                  !bounds.contains(convert(event.locationInWindow, from: nil)),
-                  let dismiss else { return event }
-            dismiss()
-            return event
-        }
-    }
-
-    func stopMonitoring() {
-        if let clickMonitor {
-            NSEvent.removeMonitor(clickMonitor)
-            self.clickMonitor = nil
-        }
     }
 }
 

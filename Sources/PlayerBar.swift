@@ -254,7 +254,7 @@ struct AirPlayPicker: NSViewRepresentable {
             control("forward.fill", "Next Track", size: expanded ? 25 : 14, width: 44, action: library.next)
                 .disabled(!library.canAdvance)
         }
-        .buttonStyle(SubtleButton(hoverColor: .white))
+        .buttonStyle(SubtleButton())
     }
 
     private func control(_ symbol: String, _ name: String, size: CGFloat, width: CGFloat, action: @escaping () -> Void) -> some View {
@@ -272,7 +272,6 @@ struct AirPlayPicker: NSViewRepresentable {
     var width: CGFloat = 30
     var activeColor: Color = selection
     var inactiveColor: Color = textColor
-    var hoverColor: Color? = nil
     var isToggle = false
     let action: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -285,7 +284,7 @@ struct AirPlayPicker: NSViewRepresentable {
                 .frame(width: width, height: 32).foregroundStyle(active ? activeColor : inactiveColor)
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: active).contentShape(Rectangle())
         }
-        .buttonStyle(SubtleButton(hoverColor: hoverColor ?? textColor))
+        .buttonStyle(SubtleButton())
         .accessibilityLabel(label)
         .accessibilityAddTraits(isToggle && active ? .isSelected : [])
         .modifier(ControlTooltip(label: label))
@@ -307,7 +306,7 @@ struct AirPlayPicker: NSViewRepresentable {
 
     private func modeButton(_ symbol: String, _ label: String, active: Bool, action: @escaping () -> Void) -> some View {
         PlayerSymbolButton(symbol: symbol, label: label, active: active, width: 34,
-                           activeColor: textColor, inactiveColor: mutedText, hoverColor: .white, isToggle: true, action: action)
+                           activeColor: textColor, inactiveColor: mutedText, isToggle: true, action: action)
     }
 }
 

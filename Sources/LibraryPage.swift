@@ -1,14 +1,5 @@
 import AppKit
-import AVFoundation
-import AVKit
-import CoreAudio
-import CryptoKit
-import Darwin
-import ImageIO
-import OSLog
-import Security
 import SwiftUI
-import UniformTypeIdentifiers
 
 @MainActor struct LibraryPage: View {
     @Environment(\.appearsActive) private var windowActive

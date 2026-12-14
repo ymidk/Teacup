@@ -1,14 +1,9 @@
 import AppKit
-import AVFoundation
-import AVKit
 import CoreAudio
 import CryptoKit
 import Darwin
 import ImageIO
-import OSLog
 import Security
-import SwiftUI
-import UniformTypeIdentifiers
 
 struct Track: Codable, Identifiable, Sendable {
     struct Genre: Codable, Sendable { let name: String }
@@ -164,7 +159,6 @@ struct Artist: Codable, Identifiable, Hashable, Sendable {
 struct MusicPlaylist: Decodable, Identifiable, Hashable, Sendable {
     let id: String
     let name: String
-    let songCount: Int?
     let owner: String?
 }
 
@@ -528,31 +522,15 @@ struct Server: Codable, Sendable {
         let tracks = Array(history.prefix(48))
         for offset in stride(from: 0, to: tracks.count, by: 6) {
             if Task.isCancelled { return [] }
-            let batch = tracks[offset..<min(offset + 6, tracks.count)]
-            let matches = await withTaskGroup(of: (Int, String?).self, returning: [String].self) { group in
-                for (index, track) in batch.enumerated() {
-                    group.addTask {
-                        if let albumID = track.albumId, !albumID.isEmpty { return (index, albumID) }
-                        let result = try? await request("getSong", ["id": track.id], timeout: 4)
-                        return (index, result?.song?.albumId)
-                    }
-                }
-                var ordered = Array<String?>(repeating: nil, count: batch.count)
-                for await (index, id) in group { ordered[index] = id }
-                return ordered.compactMap { $0 }.filter { !$0.isEmpty }
-            }
+            let batch = Array(tracks[offset..<min(offset + 6, tracks.count)])
+            let matches = await concurrentMap(batch) { track -> String? in
+                if let albumID = track.albumId, !albumID.isEmpty { return albumID }
+                return (try? await request("getSong", ["id": track.id], timeout: 4))?.song?.albumId
+            }.compactMap { $0 }.filter { !$0.isEmpty }
             let fresh = matches.filter { seenAlbums.insert($0).inserted }
-            let details = await withTaskGroup(of: (Int, Album?).self, returning: [Album].self) { group in
-                for (index, id) in fresh.enumerated() {
-                    group.addTask {
-                        let detail = try? await AlbumDetailCache.shared.detail(on: self, id: id)
-                        return (index, detail?.record)
-                    }
-                }
-                var ordered = Array<Album?>(repeating: nil, count: fresh.count)
-                for await (index, album) in group { ordered[index] = album }
-                return ordered.compactMap { $0 }
-            }
+            let details = await concurrentMap(fresh) { id in
+                (try? await AlbumDetailCache.shared.detail(on: self, id: id))?.record
+            }.compactMap { $0 }
             albums.append(contentsOf: details)
             if albums.count >= 8 { break }
         }
@@ -588,54 +566,38 @@ struct Server: Codable, Sendable {
         var tracks: [Track] = []
         var seen = Set<String>()
         for offset in stride(from: 0, to: albums.count, by: 4) {
-            let count = min(4, albums.count - offset)
-            let group = try await withThrowingTaskGroup(of: (Int, [Track]).self) { group in
-                for relativeIndex in 0..<count {
-                    let albumID = albums[offset + relativeIndex].id
-                    group.addTask {
-                        let response = try await request("getAlbum", ["id": albumID])
-                        guard let album = response.album else {
-                            throw MusicError(message: "The server didn’t return one of the artist’s albums.")
-                        }
-                        return (relativeIndex, album.song ?? [])
-                    }
+            let batch = Array(albums[offset..<min(offset + 4, albums.count)])
+            let group = try await concurrentTryMap(batch) { album -> [Track] in
+                guard let detail = try await request("getAlbum", ["id": album.id]).album else {
+                    throw MusicError(message: "The server didn’t return one of the artist’s albums.")
                 }
-                var ordered = Array(repeating: [Track](), count: count)
-                for try await (relativeIndex, songs) in group { ordered[relativeIndex] = songs }
-                return ordered.flatMap { $0 }
-            }
+                return detail.song ?? []
+            }.flatMap { $0 }
             tracks.append(contentsOf: group.filter { $0.isVideo != true && seen.insert($0.id).inserted })
         }
         return tracks
     }
 
+    private func fetchCoverData(_ id: String, size: Int?) async -> Data? {
+        var parameters = ["id": id]
+        if let size { parameters["size"] = String(size) }
+        guard let url = url("getCoverArt", parameters) else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        guard let (bytes, response) = try? await Self.coverSession.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200, bytes.count < 24_000_000,
+              CGImageSourceCreateWithData(bytes as CFData, nil) != nil else { return nil }
+        return bytes
+    }
+
     func coverData(_ id: String, size: Int?) async -> Data? {
         let key = historyKey + "|" + id + "|" + (size.map(String.init) ?? "original")
-        return await CoverCache.shared.data(for: key) {
-            var parameters = ["id": id]
-            if let size { parameters["size"] = String(size) }
-            guard let url = url("getCoverArt", parameters) else { return nil }
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 8
-            guard let (bytes, response) = try? await Self.coverSession.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode == 200, bytes.count < 24_000_000,
-                  CGImageSourceCreateWithData(bytes as CFData, nil) != nil else { return nil }
-            return bytes
-        }
+        return await CoverCache.shared.data(for: key) { await fetchCoverData(id, size: size) }
     }
 
     func artworkCGImage(_ id: String, size: Int) async -> CGImage? {
         let key = historyKey + "|" + id + "|" + String(size)
-        return await CoverCache.shared.cgImage(for: key, maxPixels: size, load: {
-            let parameters = ["id": id, "size": String(size)]
-            guard let url = url("getCoverArt", parameters) else { return nil }
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 8
-            guard let (bytes, response) = try? await Self.coverSession.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode == 200, bytes.count < 24_000_000,
-                  CGImageSourceCreateWithData(bytes as CFData, nil) != nil else { return nil }
-            return bytes
-        })
+        return await CoverCache.shared.cgImage(for: key, maxPixels: size) { await fetchCoverData(id, size: size) }
     }
 
     @MainActor func artwork(_ id: String, size: Int) async -> NSImage? {

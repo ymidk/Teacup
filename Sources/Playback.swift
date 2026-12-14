@@ -68,19 +68,19 @@ enum PlaybackPhase: Sendable {
     struct ActiveSession: Sendable {
         enum Transport: Equatable, Sendable {
             case playing, paused
-            case handingOff(to: UUID, since: ContinuousClock.Instant, pausedAtStart: Bool)
+            case handingOff(since: ContinuousClock.Instant)
             case sleepPaused(began: ContinuousClock.Instant)
             case interrupted(at: Double)
 
             var isPlaying: Bool { switch self { case .playing, .handingOff: true; default: false } }
             var isHandingOff: Bool { if case .handingOff = self { true } else { false } }
-            var handoffSince: ContinuousClock.Instant? { if case .handingOff(_, let s, _) = self { s } else { nil } }
+            var handoffSince: ContinuousClock.Instant? { if case .handingOff(let s) = self { s } else { nil } }
             var sleepBegan: ContinuousClock.Instant? { if case .sleepPaused(let b) = self { b } else { nil } }
             var interruptedPosition: Double? { if case .interrupted(let p) = self { p } else { nil } }
         }
 
-        struct TransportIntent: Equatable, Sendable { let playing: Bool; let at, until: ContinuousClock.Instant }
-        struct SeekIntent: Equatable, Sendable { let target: Double; let at, until: ContinuousClock.Instant }
+        struct TransportIntent: Equatable, Sendable { let playing: Bool; let until: ContinuousClock.Instant }
+        struct SeekIntent: Equatable, Sendable { let target: Double; let until: ContinuousClock.Instant }
 
         struct InFlightCommand: Sendable {
             enum Kind: Sendable {
@@ -101,7 +101,7 @@ enum PlaybackPhase: Sendable {
             var lastPositionSample: ContinuousClock.Instant
             var lastRawPosition, cruisedFrom: Double?
             var clockPhase: ReceiverClockPhase
-            var wasAdvancing = true, recordedAdvance = false, loggedPositionReset = false
+            var wasAdvancing = true, loggedPositionReset = false
             var cruising = false, showingControlWarning = false
         }
 
@@ -267,7 +267,7 @@ enum PlaybackEvent: Sendable {
     case systemSlept(token: PlaybackToken)
     case systemWoke(displayAwake: Bool)
     case sleepResumeReady(token: PlaybackToken)
-    case autoplayLoaded(tracks: [RelatedTrack], stillLoading: Bool)
+    case autoplayLoaded([RelatedTrack])
     case autoplayFailed(message: String)
     case autoplayPruned([RelatedTrack])
 }
@@ -474,10 +474,10 @@ private struct PlaybackReducer {
         case .sleepResumeReady(let token):
             guard case .active(let s) = state.phase, s.token == token, s.transport == .paused, s.pendingCommand == nil else { return }
             handleToggle(relayNeedsRestart: false)
-        case .autoplayLoaded(let tracks, let stillLoading):
+        case .autoplayLoaded(let tracks):
             state.autoplayTracks.append(contentsOf: tracks)
             emitPrepareNext()
-            if !stillLoading { advanceWaitingAutoplay() }
+            advanceWaitingAutoplay()
         case .autoplayFailed(let message):
             if case .ready(var r) = state.phase, r.waitingForAutoplay {
                 r.waitingForAutoplay = false; state.phase = .ready(r); effects.append(.setNotice(message))
@@ -544,7 +544,7 @@ private struct PlaybackReducer {
                     playing: targetPlaying, prior: s.transport, intent: s.transportIntent, intentAt: s.lastTransportIntentAt
                 )
                 s.transport = targetPlaying ? .playing : .paused
-                s.transportIntent = .init(playing: targetPlaying, at: now, until: now.advanced(by: .seconds(3)))
+                s.transportIntent = .init(playing: targetPlaying, until: now.advanced(by: .seconds(3)))
                 s.lastTransportIntentAt = now
                 s.pendingCommand = .init(token: cmd, kind: kind, deferred: nil)
                 state.phase = .active(s)
@@ -577,7 +577,7 @@ private struct PlaybackReducer {
                 )
                 updateActivePosition(target, on: &s)
                 if priorInt != nil { s.transport = .interrupted(at: target) }
-                s.seekIntent = .init(target: target, at: now, until: now.advanced(by: .seconds(3)))
+                s.seekIntent = .init(target: target, until: now.advanced(by: .seconds(3)))
                 s.lastSeekIntentAt = now
                 s.pendingCommand = .init(token: cmd, kind: kind, deferred: nil)
                 state.phase = .active(s)
@@ -715,11 +715,11 @@ private struct PlaybackReducer {
             switch cmd.kind {
             case .transport(let playing, _, _, _):
                 s.lastTransportIntentAt = now
-                s.transportIntent = .init(playing: playing, at: now, until: now.advanced(by: .seconds(3)))
+                s.transportIntent = .init(playing: playing, until: now.advanced(by: .seconds(3)))
                 if playing { effects.append(.syncIndicator(position: s.position, at: now, advancing: true, easing: false)) }
             case .seek(let target, _, _, _, _):
                 s.lastSeekIntentAt = now
-                s.seekIntent = .init(target: target, at: now, until: now.advanced(by: .seconds(3)))
+                s.seekIntent = .init(target: target, until: now.advanced(by: .seconds(3)))
                 effects += [.syncIndicator(position: target, at: now, advancing: s.transport.isPlaying, easing: false), .saveCheckpoint(force: true)]
             case .syncNext: break
             }
@@ -771,7 +771,7 @@ private struct PlaybackReducer {
             let pausedAtStart = s.transport.isPlaying && sample.pausedBeforeProgress
             if pausedAtStart {
                 let began = s.transport.handoffSince ?? now
-                s.transport = .handingOff(to: armedEntry.id, since: began, pausedAtStart: true)
+                s.transport = .handingOff(since: began)
                 if began.duration(to: now) < .seconds(2) { keepPolling(s, poll: poll, hasArmed: true); return }
             }
             if sample.confirmsNativeHandoff(to: nextStream) {
@@ -796,7 +796,7 @@ private struct PlaybackReducer {
                 return
             } else if sample.state == "PLAYING" {
                 let began = s.transport.handoffSince ?? now
-                s.transport = .handingOff(to: armedEntry.id, since: began, pausedAtStart: false)
+                s.transport = .handingOff(since: began)
                 if began.duration(to: now) >= .seconds(5) { s.polling = poll; state.phase = .active(s); finishTrack() }
                 else { keepPolling(s, poll: poll, hasArmed: true) }
                 return
@@ -861,7 +861,7 @@ private struct PlaybackReducer {
                     poll.loggedPositionReset = true
                 } else {
                     poll.loggedPositionReset = false
-                    if sample.state == "PLAYING", seconds > sampledPos { effects.append(.noteRelayProgress); poll.recordedAdvance = true }
+                    if sample.state == "PLAYING", seconds > sampledPos { effects.append(.noteRelayProgress) }
                     poll.lastRawPosition = seconds
                     let staleSeek = s.lastSeekIntentAt.map { sample.sampledAt < $0 } ?? false
                     var settlingSeek = staleSeek, seekJustSettled = false

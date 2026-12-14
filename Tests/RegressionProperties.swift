@@ -1300,7 +1300,7 @@ private struct SleepWakeCase: Sendable, CustomStringConvertible {
         stateLock.withLock { $0 = ("", false) }
         let clock = TestClock()
         let library = Library(clock: clock)
-        defer { library.stopRelay(); library.cancelCast() }
+        defer { library.stopRelay(); library.dispatch(.cancelStart) }
         library.sleepResumeLimit = .seconds(c.limitSeconds)
         library.addDiscoveredOutput(receiver)
         library.selectOutput(receiver)
@@ -1520,7 +1520,7 @@ private struct ToggleFlickerCase: Sendable, CustomStringConvertible {
         state.withLock { $0 = MockState() }
         let clock = TestClock()
         let library = Library(clock: clock)
-        defer { library.stopRelay(); library.cancelCast() }
+        defer { library.stopRelay(); library.dispatch(.cancelStart) }
         library.addDiscoveredOutput(receiver)
         library.selectOutput(receiver)
         library.files = [track]
@@ -1691,7 +1691,7 @@ private struct SeekSettlingCase: Sendable, CustomStringConvertible {
         state.withLock { $0 = SeekState() }
         let clock = TestClock()
         let library = Library(clock: clock)
-        defer { library.stopRelay(); library.cancelCast() }
+        defer { library.stopRelay(); library.dispatch(.cancelStart) }
         library.addDiscoveredOutput(receiver)
         library.selectOutput(receiver)
         library.files = [track]

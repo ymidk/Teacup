@@ -3,7 +3,6 @@ import Foundation
 import Network
 import os
 import OSLog
-import UniformTypeIdentifiers
 
 let playbackLog = Logger(subsystem: "local.teacup.player", category: "DLNA")
 
@@ -1167,7 +1166,6 @@ actor RemoteAudioRanges {
 
     #if TEACUP_TEST
     var cachedBlockOffsets: Set<UInt64> { Set(blocks.keys) }
-    var pendingBlockOffsets: Set<UInt64> { Set(pending.keys) }
     #endif
 
     private nonisolated static func decimal(_ text: Substring) -> UInt64? {

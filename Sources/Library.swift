@@ -27,9 +27,6 @@ import SwiftUI
         var id: Self { self }
     }
 
-    typealias RepeatMode = PlaybackQueue.RepeatMode
-    typealias PlaybackRequest = TeacupPlaybackRequest
-
     enum Page: String, CaseIterable, Identifiable {
         case home = "Home", search = "Search", artists = "Artists", albums = "Albums"
         case songs = "Songs", files = "Local Files", settings = "Settings"
@@ -145,7 +142,7 @@ import SwiftUI
     var shuffleEnabled: Bool { playback.shuffleEnabled }
     var autoplayTracks: [RelatedTrack] { playback.autoplayTracks }
     var listenTracker: ListenTracker { if case .active(let s) = playback.phase { s.listenTracker } else { ListenTracker() } }
-    var repeatMode: RepeatMode { get { playback.repeatMode } set { dispatch(.setRepeatMode(newValue)) } }
+    var repeatMode: PlaybackQueue.RepeatMode { get { playback.repeatMode } set { dispatch(.setRepeatMode(newValue)) } }
     var autoplayEnabled: Bool {
         get { playback.autoplayEnabled }
         set { UserDefaults.standard.set(newValue, forKey: "autoplay-enabled"); dispatch(.setAutoplayEnabled(newValue)) }
@@ -797,7 +794,7 @@ import SwiftUI
                 let queued = queue.dropFirst(firstUpcoming).map(\.track) + autoplayTracks.map(\.track)
                 let fresh = RecommendationRanking.withoutRepeats(suggestions, seed: tailSeed,
                     recent: autoplayHistory(startingWith: current), queued: queued)
-                dispatch(.autoplayLoaded(tracks: Array(fresh.prefix(max(0, 10 - queued.count))), stillLoading: false))
+                dispatch(.autoplayLoaded(Array(fresh.prefix(max(0, 10 - queued.count)))))
             } catch {
                 guard !Task.isCancelled else { return }
                 autoplayTask = nil; autoplayLoading = false
@@ -1239,8 +1236,6 @@ import SwiftUI
     }
     #endif
 }
-
-typealias TeacupPlaybackRequest = PlaybackRequest
 
 func clock(_ time: Double?) -> String {
     guard let time, time.isFinite, time >= 0 else { return "–:––" }

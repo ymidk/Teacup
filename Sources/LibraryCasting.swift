@@ -1,6 +1,5 @@
 import AppKit
 import OSLog
-import SwiftUI
 
 /// Network receiver discovery, volume control, dropout capture, system sleep/wake,
 /// and thin DLNA effect execution for the playback state machine.
@@ -154,9 +153,6 @@ extension Library {
         dispatch(.selectOutput(descriptor, prewake: prewake, hasPendingCleanup: hasCleanup, playedOnPrevious: playedHere))
     }
 
-    func cancelCast() { dispatch(.cancelStart) }
-    func clearNextCast() { dlna.clearUpcoming() }
-
     func stopRelay() {
         cancelAllPlaybackTimers()
         dlna.stopTransport()
@@ -239,13 +235,6 @@ extension Library {
         await dlna.updateQueue(on: device)
         guard !Task.isCancelled else { return }
         dispatch(.finishSyncNext(commandToken: cmdToken))
-    }
-
-    func adoptReceiverTrack(_ armed: DLNAPlaybackSession.Upcoming, sample: DLNAPlaybackSample) -> Bool {
-        guard dlna.upcoming === armed, armed.relay != nil,
-              let token = playback.activeToken, let stream = armed.stream else { return false }
-        dispatch(.outputSampled(token: token, sample: sample, armedEntry: armed.entry, armedStream: stream, hasQueueUpdate: false))
-        return playback.queue.currentID == armed.entry.id
     }
 
     func startDLNAOutput(token: PlaybackToken, entry: PlaybackQueue.Entry, resumeAt: Double) {
