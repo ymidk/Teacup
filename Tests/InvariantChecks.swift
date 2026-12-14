@@ -680,4 +680,186 @@ enum InvariantChecks {
         try require(ByteSpan(range: "bytes=\(maxLen)-", length: maxLen) == nil,
                     "from == UInt64.max must be out of range.")
     }
+
+    // MARK: - RemoteAudioRanges
+
+    private final class MockRangeProtocol: URLProtocol, @unchecked Sendable {
+        struct State {
+            var payload = Data()
+            var counts: [String: Int] = [:]
+            var failOnceRanges: Set<String> = []
+            var gateRange: String?
+            var gateSemaphore: DispatchSemaphore?
+            var gateEntered = false
+        }
+        static let lock = NSLock()
+        nonisolated(unsafe) static var state = State()
+
+        override class func canInit(with request: URLRequest) -> Bool {
+            request.url?.scheme == "mock-range"
+        }
+
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            let rangeHeader = request.value(forHTTPHeaderField: "Range") ?? ""
+            let (payload, shouldFail, sem) = Self.lock.withLock {
+                () -> (Data, Bool, DispatchSemaphore?) in
+                Self.state.counts[rangeHeader, default: 0] += 1
+                let fail = Self.state.failOnceRanges.remove(rangeHeader) != nil
+                let sem = Self.state.gateRange == rangeHeader ? Self.state.gateSemaphore : nil
+                if sem != nil { Self.state.gateEntered = true }
+                return (Self.state.payload, fail, sem)
+            }
+            if let sem {
+                _ = sem.wait(timeout: .now() + 2)
+            }
+            guard let url = request.url else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                return
+            }
+            if shouldFail {
+                let resp = HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self)
+                return
+            }
+            guard let span = ByteSpan(range: rangeHeader, length: UInt64(payload.count)) else {
+                let resp = HTTPURLResponse(url: url, statusCode: 416, httpVersion: "HTTP/1.1", headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self)
+                return
+            }
+            let slice = payload[Int(span.start)..<Int(span.end)]
+            let resp = HTTPURLResponse(
+                url: url, statusCode: 206, httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Range": "bytes \(span.start)-\(span.last)/\(payload.count)",
+                    "Content-Length": String(slice.count),
+                    "Content-Type": "audio/flac"
+                ]
+            )!
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(slice))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        override func stopLoading() {}
+    }
+
+    static func remoteAudioRangesChecks() async throws {
+        // Counterexample 4c: RemoteAudioRanges.span(_:) accepts malformed Content-Range headers
+        // with swapped separators, duplicate separators, missing slash, or signed digits.
+        let url = URL(string: "mock-range://fixture/audio.flac")!
+        for bad in ["bytes 0/10-100", "bytes 0--10//100", "bytes -0-10/100",
+                    "bytes 0-10-100", "bytes +0-+10/+100", "bytes 0-10/*", "bytes 0-10/10",
+                    "bytes 10-5/100", "bytes 0-10/9223372036854775808", "items 0-5/10"] {
+            let response = HTTPURLResponse(
+                url: url, statusCode: 206, httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Range": bad]
+            )!
+            try require(RemoteAudioRanges.span(response) == nil,
+                        "Malformed Content-Range '\(bad)' must be rejected.")
+        }
+        let validResp = HTTPURLResponse(
+            url: url, statusCode: 206, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Range": "bytes 64-127/657"]
+        )!
+        guard let parsed = RemoteAudioRanges.span(validResp) else {
+            throw CheckFailure("Valid Content-Range must parse.")
+        }
+        try require(parsed.start == 64 && parsed.end == 127 && parsed.length == 657,
+                    "Parsed Content-Range values mismatch.")
+
+        // In-process mock backing store: 10 full blocks of 64 bytes + 17 trailing bytes = 657 bytes.
+        let blockSize: UInt64 = 64
+        let totalLength: UInt64 = 657
+        let backing = Data((0..<Int(totalLength)).map { UInt8(($0 * 37 + 13) & 0xFF) })
+        MockRangeProtocol.lock.withLock {
+            MockRangeProtocol.state = MockRangeProtocol.State(payload: backing)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockRangeProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let ranges = RemoteAudioRanges(
+            url: url, session: session, length: totalLength, blockSize: blockSize,
+            first: Data(backing.prefix(Int(blockSize))), validator: "\"etag-v1\""
+        )
+
+        // Counterexample 4d: out-of-bounds offset or non-positive count must throw rather than trap.
+        for (badOffset, badCount) in [(totalLength, 1), (totalLength + 500, 10), (0, 0), (10, -5)] {
+            var threw = false
+            do {
+                _ = try await ranges.read(at: badOffset, count: badCount)
+            } catch {
+                threw = true
+            }
+            try require(threw, "read(at: \(badOffset), count: \(badCount)) must throw cleanly.")
+        }
+
+        // Seeded randomized property check: 200 reads verifying byte accuracy, cache cap (<= 6),
+        // pinned block 0, and block alignment.
+        let seed: UInt64 = 0x51A7_B004_2026_0004
+        var rng = SplitMix64(seed: seed)
+        for i in 0..<200 {
+            let offset = UInt64(rng.nextInt(in: 0...Int(totalLength - 1)))
+            let count = rng.nextInt(in: 1...128)
+            let chunk = try await ranges.read(at: offset, count: count)
+            let blockStart = offset / blockSize * blockSize
+            let blockEnd = min(blockStart + blockSize, totalLength)
+            let expectedEnd = min(offset + UInt64(count), blockEnd)
+            let expected = backing[Int(offset)..<Int(expectedEnd)]
+            try require(chunk == expected, "seed=\(seed) read #\(i) at \(offset)+\(count) returned wrong bytes.")
+
+            let offsets = await ranges.cachedBlockOffsets
+            try require(offsets.count <= 6, "seed=\(seed) read #\(i): cache exceeded 6 blocks (\(offsets.count)).")
+            try require(offsets.contains(0), "seed=\(seed) read #\(i): opening block 0 must stay pinned.")
+            try require(offsets.allSatisfy { $0 % blockSize == 0 && $0 < totalLength },
+                        "seed=\(seed) read #\(i): cached block offset misaligned or out of bounds.")
+        }
+
+        // Concurrent deduplication & stale-fetch identity check:
+        // Block at offset 192 (bytes=192-255): fail once, then gate the retry while two concurrent readers ask for it.
+        let freshRanges = RemoteAudioRanges(
+            url: url, session: session, length: totalLength, blockSize: blockSize,
+            first: Data(backing.prefix(Int(blockSize))), validator: nil
+        )
+        let targetRange = "bytes=192-255"
+        let gateSem = DispatchSemaphore(value: 0)
+        MockRangeProtocol.lock.withLock {
+            MockRangeProtocol.state.counts = [:]
+            MockRangeProtocol.state.failOnceRanges = [targetRange]
+            MockRangeProtocol.state.gateRange = nil
+            MockRangeProtocol.state.gateEntered = false
+        }
+        // First read fails (503).
+        var firstFailed = false
+        do { _ = try await freshRanges.read(at: 192, count: 16) } catch { firstFailed = true }
+        try require(firstFailed, "Injected 503 failure must surface to reader.")
+
+        // Gate the retry and launch two concurrent reads for the same block; both must share a single fetch.
+        MockRangeProtocol.lock.withLock {
+            MockRangeProtocol.state.counts = [:]
+            MockRangeProtocol.state.gateRange = targetRange
+            MockRangeProtocol.state.gateSemaphore = gateSem
+            MockRangeProtocol.state.gateEntered = false
+        }
+        let r1 = Task { try await freshRanges.read(at: 192, count: 16) }
+        let entered = try await waitUntil(timeout: .seconds(2)) {
+            MockRangeProtocol.lock.withLock { MockRangeProtocol.state.gateEntered }
+        }
+        try require(entered, "First fetch did not reach mock protocol gate.")
+        let r2 = Task { try await freshRanges.read(at: 200, count: 16) }
+        await Task.yield()
+        gateSem.signal()
+        let d1 = try await r1.value
+        let d2 = try await r2.value
+        MockRangeProtocol.lock.withLock { MockRangeProtocol.state.gateRange = nil }
+        try require(d1 == backing[192..<208] && d2 == backing[200..<216],
+                    "Concurrent reads of the same block must return exact bytes.")
+        let fetchCount = MockRangeProtocol.lock.withLock { MockRangeProtocol.state.counts[targetRange] ?? 0 }
+        try require(fetchCount == 1, "Concurrent reads of block 192 must deduplicate to 1 fetch (got \(fetchCount)).")
+    }
 }

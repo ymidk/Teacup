@@ -1138,16 +1138,24 @@ private final class DLNAAudioFile: @unchecked Sendable {
     }
 }
 
-private actor RemoteAudioRanges {
+actor RemoteAudioRanges {
+    private struct PendingFetch {
+        let id: UInt64
+        let task: Task<Data, Error>
+    }
+
     private let url: URL
     private let session: URLSession
     private let length: UInt64
     private let blockSize: UInt64
     private let validator: String?
     private var blocks: [UInt64: Data]
-    private var pending: [UInt64: Task<Data, Error>] = [:]
+    private var pending: [UInt64: PendingFetch] = [:]
+    private var nextFetchID: UInt64 = 0
 
     init(url: URL, session: URLSession, length: UInt64, blockSize: UInt64, first: Data, validator: String?) {
+        precondition(blockSize > 0 && length > 0 && UInt64(first.count) == min(blockSize, length),
+                     "RemoteAudioRanges requires non-empty audio and a complete opening block.")
         self.url = url
         self.session = session
         self.length = length
@@ -1156,15 +1164,30 @@ private actor RemoteAudioRanges {
         blocks = [0: first]
     }
 
+    #if TEACUP_TEST
+    var cachedBlockOffsets: Set<UInt64> { Set(blocks.keys) }
+    var pendingBlockOffsets: Set<UInt64> { Set(pending.keys) }
+    #endif
+
+    private nonisolated static func decimal(_ text: Substring) -> UInt64? {
+        guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return UInt64(text)
+    }
+
     nonisolated static func span(_ response: HTTPURLResponse) -> (start: UInt64, end: UInt64, length: UInt64)? {
         guard let text = response.value(forHTTPHeaderField: "Content-Range"), text.hasPrefix("bytes ") else { return nil }
-        let parts = text.dropFirst(6).split(whereSeparator: { $0 == "-" || $0 == "/" })
-        guard parts.count == 3, let start = UInt64(parts[0]), let end = UInt64(parts[1]),
-              let length = UInt64(parts[2]), start <= end, end < length, length <= UInt64(Int64.max) else { return nil }
+        let slashParts = text.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
+        guard slashParts.count == 2 else { return nil }
+        let dashParts = slashParts[0].split(separator: "-", omittingEmptySubsequences: false)
+        guard dashParts.count == 2,
+              let start = decimal(dashParts[0]),
+              let end = decimal(dashParts[1]),
+              let length = decimal(slashParts[1]),
+              start <= end, end < length, length <= UInt64(Int64.max) else { return nil }
         return (start, end, length)
     }
 
-    private func startFetch(for start: UInt64) -> Task<Data, Error> {
+    private func startFetch(for start: UInt64) -> PendingFetch {
         if let existing = pending[start] { return existing }
         let end = min(start + blockSize, length) - 1
         var request = URLRequest(url: url, timeoutInterval: 12)
@@ -1181,40 +1204,48 @@ private actor RemoteAudioRanges {
             }
             return bytes
         }
-        pending[start] = task
-        return task
+        nextFetchID &+= 1
+        let fetch = PendingFetch(id: nextFetchID, task: task)
+        pending[start] = fetch
+        return fetch
     }
 
     private func prefetchIfNeeded(after start: UInt64) {
         let next = start + blockSize
         guard next < length, blocks[next] == nil, pending[next] == nil else { return }
-        let task = startFetch(for: next)
+        let fetch = startFetch(for: next)
         Task { [weak self] in
-            if let data = try? await task.value {
+            if let data = try? await fetch.task.value {
                 await self?.storeBlock(data, at: next)
             }
-            await self?.clearPending(at: next)
+            await self?.clearPending(at: next, id: fetch.id)
         }
     }
 
     private func storeBlock(_ block: Data, at start: UInt64) {
-        if blocks.count >= 6, let oldest = blocks.keys.filter({ $0 != 0 && $0 != start }).min() { blocks[oldest] = nil }
+        if blocks[start] == nil, blocks.count >= 6,
+           let oldest = blocks.keys.filter({ $0 != 0 && $0 != start }).min() {
+            blocks[oldest] = nil
+        }
         blocks[start] = block
     }
 
-    private func clearPending(at start: UInt64) {
-        pending[start] = nil
+    private func clearPending(at start: UInt64, id: UInt64) {
+        if pending[start]?.id == id { pending[start] = nil }
     }
 
     func read(at offset: UInt64, count: Int) async throws -> Data {
+        guard count > 0, offset < length else {
+            throw DLNAError(message: "Requested audio range is out of bounds.")
+        }
         let start = offset / blockSize * blockSize
         let block: Data
         if let cached = blocks[start] {
             block = cached
         } else {
-            let task = startFetch(for: start)
-            defer { pending[start] = nil }
-            block = try await task.value
+            let fetch = startFetch(for: start)
+            defer { clearPending(at: start, id: fetch.id) }
+            block = try await fetch.task.value
             storeBlock(block, at: start)
         }
         prefetchIfNeeded(after: start)
