@@ -103,7 +103,7 @@ class Renderer:
                     self.report_false_start = False
                     self.paused = True
                     return ("none", 0), {"CurrentTransportState": "PLAYING"}
-                if mode == "end-clock-reset" and self.loads == 1 and self.started is not None:
+                if mode in {"end-clock-reset", "end-clock-reset-silence"} and self.loads == 1 and self.started is not None:
                     if self.elapsed_seconds() >= 6:
                         return ("none", 0), {"CurrentTransportState": "STOPPED"}
                 if self.paused:
@@ -117,7 +117,7 @@ class Renderer:
                     elapsed = max(0, elapsed - 4)
                 if mode == "slow-transition":
                     elapsed = max(0, elapsed - 5)
-                if mode == "end-clock-reset" and self.loads == 1:
+                if mode in {"end-clock-reset", "end-clock-reset-silence"} and self.loads == 1:
                     if 2 <= elapsed < 4:
                         elapsed = 28
                     elif elapsed >= 4:
@@ -206,7 +206,7 @@ class DenonTelnetStub:
 
 class Fixture(BaseHTTPRequestHandler):
     denon_telnet = DenonTelnetStub()
-    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "denon-wake", *CANCELLATION_CASES)}
+    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "end-clock-reset-silence", "denon-wake", "switch-loop", *CANCELLATION_CASES)}
 
     def log_message(self, *_):
         pass

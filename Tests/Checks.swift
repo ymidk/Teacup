@@ -1,6 +1,8 @@
+import AVFoundation
 import Darwin
 import Foundation
 import MediaPlayer
+import MediaToolbox
 import os
 
 struct CheckFailure: LocalizedError {
@@ -249,6 +251,9 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("endClockResetCheck") { try await endClockResetCheck(origin) },
             CheckCase("pausedQueueRestoreCheck") { try await pausedQueueRestoreCheck(origin) },
             CheckCase("macPlaybackRetryCheck") { try await macPlaybackRetryCheck(origin) },
+            CheckCase("outputSwitchingIntegrationCheck") { try await outputSwitchingIntegrationCheck(origin) },
+            CheckCase("dlnaLocalSilenceCheck") { try await dlnaLocalSilenceCheck(origin) },
+            CheckCase(parallel: "equalizerTapSafetyCheck") { try equalizerTapSafetyCheck() },
             CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
             CheckCase(parallel: "bufferedWaveformCheck", lane: "waveform") { try await bufferedWaveformCheck(origin) },
             CheckCase("denonWakeCheck") { try await denonWakeCheck(origin) },
@@ -1293,6 +1298,221 @@ func release(_ origin: URL, route: String) async throws {
         try require(library.macAudioPlayer.currentItem != nil && library.macAudioPlayer.currentItem !== failedItem,
                     "Play after failure must create a fresh audio item.")
         print("Mac playback retries a failed audio item.")
+    }
+
+    @MainActor static func outputSwitchingIntegrationCheck(_ origin: URL) async throws {
+        let suiteName = "local.teacup.output-switch-fixture"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw CheckFailure("No fixture preferences available.")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let route = "switch-loop"
+        let clock = TestClock()
+        let receiver = try await renderer(origin, route: route)
+        let library = Library(settings: Settings(defaults: defaults), clock: clock)
+        defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        let track = Track(id: flac.absoluteString, title: "Switch Loop Track", duration: 27)
+        library.files = [track]
+        library.addDiscoveredOutput(receiver)
+
+        // 1. Mac -> DLNA -> Mac -> DLNA -> Mac settled cycle
+        library.play([track])
+        let mac1 = try await waitUntil(timeout: .seconds(4)) {
+            library.playing && library.macAudioPlayer.timeControlStatus != .paused
+        }
+        try require(mac1 && library.renderer == nil, "Track must start playing on Mac.")
+
+        // Mac -> DLNA (1st)
+        library.selectOutput(receiver)
+        let dlna1 = try await drive(clock, origin: origin, route: route) {
+            library.renderer == receiver && library.playing && !library.outputBusy
+        }
+        try require(dlna1 && library.player.items().isEmpty && library.macAudioPlayer.rate == 0,
+                    "Mac -> DLNA (1st) must play on DLNA and stop Mac audio.")
+
+        // DLNA -> Mac (1st)
+        library.selectOutput(nil)
+        let mac2 = try await drive(clock, origin: origin, route: route) {
+            library.renderer == nil && !library.outputBusy
+        }
+        try require(mac2 && library.playing && library.macAudioPlayer.rate > 0,
+                    "DLNA -> Mac (1st) must continue playing on Mac.")
+
+        // Advance virtual clock >8s on Mac (simulating normal listening / AirPlay playback before switching back to DLNA).
+        // Bug 2 / Bug 1: stale outputVerifiedAt must NOT silently drop a click on a verified receiver!
+        await clock.advance(by: .seconds(10))
+        library.selectOutput(receiver)
+        let dlna2 = try await drive(clock, origin: origin, route: route) {
+            library.renderer == receiver && library.playing && !library.outputBusy
+        }
+        try require(dlna2 && library.player.items().isEmpty && library.macAudioPlayer.rate == 0,
+                    "Mac/AirPlay -> DLNA after >8s must switch to DLNA and stop local Mac playback.")
+
+        // DLNA -> Mac (2nd)
+        library.selectOutput(nil)
+        let mac3 = try await drive(clock, origin: origin, route: route) {
+            library.renderer == nil && !library.outputBusy
+        }
+        try require(mac3 && library.playing && library.macAudioPlayer.rate > 0,
+                    "DLNA -> Mac (2nd) must continue playing on Mac.")
+
+        // 2. Bug 1: Switching Mac -> DLNA (while still starting / preparingCast) -> Mac must preserve playing state!
+        library.selectOutput(receiver)
+        try require(library.preparingCast && library.renderer == receiver, "DLNA should be starting.")
+        try require(library.player.items().isEmpty && library.macAudioPlayer.rate == 0,
+                    "Local Mac player must be stopped and empty as soon as DLNA starts.")
+        library.selectOutput(nil)
+        let macAfterStartingCancel = try await drive(clock, origin: origin, route: route) {
+            library.renderer == nil && !library.outputBusy
+        }
+        try require(macAfterStartingCancel && library.playing && library.macAudioPlayer.rate > 0,
+                    "Switching DLNA (while starting) -> Mac must keep playback playing on Mac.")
+
+        print("Output switching Mac <-> DLNA loop and mid-start switch preserved playback.")
+    }
+
+    @MainActor static func dlnaLocalSilenceCheck(_ origin: URL) async throws {
+        let suiteName = "local.teacup.dlna-silence-fixture"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw CheckFailure("No fixture preferences available.")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        let first = Track(id: flac.absoluteString, title: "FLAC One", duration: 30)
+        let second = Track(id: flac.absoluteString + "#2", title: "FLAC Two", duration: 30)
+
+        // Start on Mac with 2-track gapless queue, then switch to DLNA and play across natural track end.
+        let route = "end-clock-reset-silence"
+        let clock = TestClock()
+        let receiver = try await renderer(origin, route: route)
+        let library = Library(settings: Settings(defaults: defaults), clock: clock)
+        defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+        library.files = [first, second]
+        library.addDiscoveredOutput(receiver)
+
+        library.play([first, second])
+        let startedMac = try await waitUntil(timeout: .seconds(4)) {
+            library.playing && library.player.items().count >= 1
+        }
+        try require(startedMac, "Must start on Mac before switching to DLNA.")
+
+        library.selectOutput(receiver)
+        try require(library.player.items().isEmpty && library.macAudioPlayer.rate == 0,
+                    "Switching from Mac (gapless queue) to DLNA must empty and pause AVQueuePlayer immediately.")
+        let startedDLNA = try await drive(clock, origin: origin, route: route) {
+            library.renderer == receiver && library.playing && !library.outputBusy
+        }
+        try require(startedDLNA && library.player.items().isEmpty && library.macAudioPlayer.rate == 0,
+                    "While casting Track 1 on DLNA, AVQueuePlayer must stay empty and paused.")
+
+        // Advance through natural track end (end-clock-reset transitions to Track 2).
+        let advancedDLNA = try await drive(clock, origin: origin, route: route) {
+            library.current?.id == second.id && library.playing
+        }
+        try require(advancedDLNA && library.player.items().isEmpty && library.macAudioPlayer.rate == 0
+                    && library.macAudioPlayer.timeControlStatus == .paused,
+                    "Across natural track end on DLNA, AVQueuePlayer must remain completely empty and paused.")
+
+        // Also verify native handoff adoption leaves AVQueuePlayer empty and paused.
+        if let token = library.playback.activeToken {
+            let third = Track(id: flac.absoluteString + "#3", title: "FLAC Three", duration: 30)
+            library.files.append(third)
+            library.enqueue([third], next: true)
+            let armedEntry = library.queue.last!
+            let armedStream = URL(string: "http://127.0.0.1:9123/next.flac")!
+            let sample = DLNAPlaybackSample(state: "PLAYING", trackURI: armedStream.absoluteString,
+                                            position: 1, duration: 30, sampledAt: clock.now)
+            library.dispatch(.outputSampled(token: token, sample: sample, armedEntry: armedEntry,
+                                            armedStream: armedStream, hasQueueUpdate: false))
+            try require(library.current?.id == third.id && library.player.items().isEmpty
+                        && library.macAudioPlayer.rate == 0,
+                        "Across native DLNA handoff adoption, AVQueuePlayer must remain empty and paused.")
+        }
+        print("DLNA cast keeps local AVQueuePlayer empty and silent across natural track end and handoff.")
+    }
+
+    static func equalizerTapSafetyCheck() throws {
+        let format = AudioStreamBasicDescription(
+            mSampleRate: 44_100,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+
+        func runProcess(
+            tap: EqualizerTap,
+            samples: inout [Float],
+            frames: CMItemCount,
+            flags: MTAudioProcessingTapFlags = 0,
+            sourceStatus: OSStatus = noErr,
+            initialOutCount: CMItemCount? = nil,
+            initialOutFlags: MTAudioProcessingTapFlags = 0
+        ) -> (outCount: CMItemCount, outFlags: MTAudioProcessingTapFlags) {
+            var outCount = initialOutCount ?? frames
+            var outFlags = initialOutFlags
+            samples.withUnsafeMutableBytes { raw in
+                var list = AudioBufferList(
+                    mNumberBuffers: 1,
+                    mBuffers: AudioBuffer(
+                        mNumberChannels: 1,
+                        mDataByteSize: UInt32(raw.count),
+                        mData: raw.baseAddress
+                    )
+                )
+                tap.process(&list, frames: frames, flags: flags, sourceStatus: sourceStatus,
+                            outCount: &outCount, outFlags: &outFlags)
+            }
+            return (outCount, outFlags)
+        }
+
+        // 1. Failed source read must zero garbage buffer, outCount, and outFlags.
+        let failTap = EqualizerTap([6, 3, 0, -2, 4])
+        failTap.prepare(format)
+        var garbage: [Float] = [0.75, -0.5, 0.9, -0.8]
+        let failRes = runProcess(tap: failTap, samples: &garbage, frames: 4,
+                                 sourceStatus: -12780, initialOutCount: 4, initialOutFlags: 0xFF)
+        try require(failRes.outCount == 0 && failRes.outFlags == 0 && garbage.allSatisfy { $0 == 0 },
+                    "Failed source read must zero audio buffer, outCount, and outFlags.")
+
+        // 2. Non-finite sample (NaN/Inf) at EOF must not poison biquad state into rail static on subsequent samples.
+        let nanTap = EqualizerTap([6, 3, 0, 3, 6])
+        nanTap.prepare(format)
+        var poisoned: [Float] = [0.1, .nan, 0, 0, 0, 0]
+        _ = runProcess(tap: nanTap, samples: &poisoned, frames: 6)
+        try require(poisoned.allSatisfy { $0.isFinite && abs($0) < 0.5 },
+                    "NaN sample must not poison EQ biquad state into full-scale static (got \(poisoned)).")
+
+        // 3. StartOfStream must clear prior biquad ringing so it cannot bleed into a new stream.
+        let resetTap = EqualizerTap([12, 0, 0, 0, 0])
+        resetTap.prepare(format)
+        var impulse: [Float] = [1.0, 0, 0, 0]
+        _ = runProcess(tap: resetTap, samples: &impulse, frames: 4)
+        var freshSilence: [Float] = [0, 0, 0, 0]
+        _ = runProcess(tap: resetTap, samples: &freshSilence, frames: 4, flags: kMTAudioProcessingTapFlag_StartOfStream)
+        try require(freshSilence.allSatisfy { $0 == 0 },
+                    "StartOfStream must reset EQ filter state so prior ringing cannot bleed (got \(freshSilence)).")
+
+        // 4. Short / zero frame counts at EndOfStream must succeed cleanly with finite outputs.
+        var shortBuf: [Float] = [0.25, -0.25, 0.5, 0.5]
+        _ = runProcess(tap: resetTap, samples: &shortBuf, frames: 4,
+                       flags: kMTAudioProcessingTapFlag_EndOfStream, initialOutCount: 2)
+        try require(shortBuf.allSatisfy { $0.isFinite }, "Short EOF buffer must stay finite.")
+        var zeroBuf: [Float] = [0, 0]
+        _ = runProcess(tap: resetTap, samples: &zeroBuf, frames: 2,
+                       flags: kMTAudioProcessingTapFlag_EndOfStream, initialOutCount: 0)
+        try require(zeroBuf.allSatisfy { $0 == 0 }, "Zero-frame EOF buffer must stay silent.")
     }
 
     static func bufferedWaveformCheck(_ origin: URL) async throws {

@@ -190,7 +190,7 @@ import SwiftUI
     var outputVerifiedAt: [String: ContinuousClock.Instant] = [:]
     var outputs: [DLNARenderer] {
         let now = appClock.now
-        return verifiedOutputs.filter { outputVerifiedAt[$0.rememberedID].map { $0.duration(to: now) < .seconds(8) } ?? false }
+        return verifiedOutputs.filter { outputVerifiedAt[$0.rememberedID].map { $0.duration(to: now) < .seconds(60) } ?? false }
     }
     @Published var scanningOutputs = false
     var lastOutputScan: ContinuousClock.Instant?
@@ -345,9 +345,15 @@ import SwiftUI
             }
         case .sendOutputCommand(let token, let cmdToken, let action): sendDLNACommand(token: token, commandToken: cmdToken, action: action)
         case .pauseLocal: player.pause(); macUpcoming?.overlap?.pause()
-        case .resumeLocal: player.play(); if fadeBeginning != nil { macUpcoming?.overlap?.play() }
-        case .seekLocal(let token, let seekToken, let target): seekMacOutput(token: token, seekToken: seekToken, target: target)
-        case .bindLocalToken(let token): macActiveToken = token
+        case .resumeLocal:
+            guard renderer == nil, !playback.capabilities.relay else { return }
+            player.play(); if fadeBeginning != nil { macUpcoming?.overlap?.play() }
+        case .seekLocal(let token, let seekToken, let target):
+            guard renderer == nil, !playback.capabilities.relay else { return }
+            seekMacOutput(token: token, seekToken: seekToken, target: target)
+        case .bindLocalToken(let token):
+            guard renderer == nil, !playback.capabilities.relay else { return }
+            macActiveToken = token
         case .pollOutput(let token): pollDLNAOutput(token: token)
         case .checkTransferFault: checkDLNATransferFault()
         case .syncNextIfNeeded: if let device = renderer, dlna.hasQueueUpdate { Task { await updateReceiverQueue(device) } }
@@ -531,8 +537,13 @@ import SwiftUI
         }
     }
 
-    private func stopMacOutput() {
-        clearMacUpcoming(); player.pause(); player.removeAllItems(); macCurrentItem = nil; macActiveToken = nil
+    func stopMacOutput() {
+        player.pause()
+        clearMacUpcoming()
+        itemObserver = nil
+        player.removeAllItems()
+        macCurrentItem = nil
+        macActiveToken = nil
     }
 
     private func performMacSeek(to target: Double, token: PlaybackToken, seekToken: PlaybackToken) {
@@ -547,6 +558,7 @@ import SwiftUI
     }
 
     private func startMacOutput(_ url: URL, token: PlaybackToken, at time: Double, autoplay: Bool, seekToken: PlaybackToken?) {
+        guard renderer == nil, !playback.capabilities.relay else { return }
         clearMacUpcoming(); macActiveToken = token; updateMacVolume()
         let item = AVPlayerItem(url: url)
         configureEqualizer(for: item); macCurrentItem = item; observeMacItem(item, token: token)
@@ -701,7 +713,8 @@ import SwiftUI
         guard equalizerEnabled, gains.contains(where: { $0 != 0 }) else { item.audioMix = nil; return }
         Task { @MainActor in
             guard let mix = await Self.makeEqualizerMix(for: item.asset, gains: gains),
-                  equalizerRevision == revision else { return }
+                  equalizerRevision == revision,
+                  item === macCurrentItem || item === macUpcoming?.item else { return }
             item.audioMix = mix
         }
     }

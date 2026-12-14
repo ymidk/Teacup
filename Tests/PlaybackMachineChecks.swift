@@ -6,6 +6,8 @@ enum PlaybackMachineChecks {
         CheckCase(parallel: "playbackMachineStalePausedSampleProperty") { try stalePausedSampleProperty() },
         CheckCase(parallel: "playbackMachineCapabilitiesProperty") { try capabilitiesProperty() },
         CheckCase(parallel: "playbackMachineFinalIntentProperty") { try finalIntentProperty() },
+        CheckCase(parallel: "playbackMachineOutputSwitchProperty") { try outputSwitchSequenceProperty() },
+        CheckCase(parallel: "playbackMachineMacTrackEndProperty") { try macNaturalEndProperty() },
     ]
 
     // MARK: - Shared Helpers & Invariant Oracle
@@ -162,8 +164,12 @@ enum PlaybackMachineChecks {
                 try require(state.capabilities.needsPolling, "\(context): sendOutputCommand on non-polling output.")
                 sawRemoteControl = true
             case .pauseLocal, .resumeLocal:
+                try require(state.output == .mac && !state.capabilities.relay,
+                            "\(context): local transport effect \(effect) emitted while output is \(state.output.id).")
                 sawLocalControl = true
             case .seekLocal(let token, _, _), .bindLocalToken(let token):
+                try require(state.output == .mac && !state.capabilities.relay,
+                            "\(context): local effect \(effect) emitted while output is \(state.output.id).")
                 try require(token == currentToken, "\(context): local effect targeted stale token.")
                 try require(!state.capabilities.needsPolling, "\(context): local effect on polling output.")
                 sawLocalControl = true
@@ -764,5 +770,150 @@ enum PlaybackMachineChecks {
                             "Final position \(state.position) diverged from last intended seek \(lastIntendedSeek).")
             }
         }
+    }
+
+    // MARK: - 5. Arbitrary Output-Switch Sequence Property (Bugs 1 & 2)
+
+    private struct SwitchStep: Sendable, CustomStringConvertible {
+        let outputIndex: Int
+        let settleBeforeSwitch: Bool
+        let hasPendingCleanup: Bool
+        let toggleBeforeSwitch: Bool
+
+        var description: String {
+            "switch(out:\(outputIndex), settle:\(settleBeforeSwitch), cleanup:\(hasPendingCleanup), toggle:\(toggleBeforeSwitch))"
+        }
+    }
+
+    static func outputSwitchSequenceProperty() throws {
+        // 0 = Mac, 1 = Mac (via AirPlay, same .mac descriptor), 2 = Generic DLNA, 3 = Denon DLNA
+        let outputs = [macOutput, macOutput, genericDLNA, denonDLNA]
+        let stepGen: Gen<SwitchStep> = Gen.zip(
+            Gen.int(in: 0...(outputs.count - 1)),
+            Gen.bool(),
+            Gen.bool(trueProbability: 0.35),
+            Gen.bool(trueProbability: 0.25)
+        ).map { SwitchStep(outputIndex: $0, settleBeforeSwitch: $1, hasPendingCleanup: $2, toggleBeforeSwitch: $3) }
+
+        let scenarioGen = Gen.zip(Gen.bool(), Gen.actions(of: stepGen, count: 2...12))
+
+        try forAll("playbackMachineOutputSwitchProperty", iterations: 300, scenarioGen) { startPlaying, steps in
+            var state = PlaybackState()
+            var now = ContinuousClock.now
+            _ = reduce(&state, .request(.catalog(Array(catalog.prefix(3)), index: 0, openQueue: false)), now: now)
+            if !startPlaying {
+                _ = reduce(&state, .toggle(), now: now)
+            }
+
+            func settleAll() {
+                for _ in 0..<6 {
+                    switch state.phase {
+                    case .switchingOutput(let sw):
+                        _ = reduce(&state, .outputStopCompleted(token: sw.token), now: now)
+                    case .starting(let st):
+                        let sample = DLNAPlaybackSample(state: "PLAYING", trackURI: streamA.absoluteString,
+                                                        position: max(1, st.resumeAt), duration: st.length, sampledAt: now)
+                        _ = reduce(&state, .startConfirmed(token: st.token, stream: streamA, sample: sample, resumed: true), now: now)
+                    case .active(let act):
+                        if let cmd = act.pendingCommand {
+                            _ = reduce(&state, .commandSucceeded(token: act.token, commandToken: cmd.token), now: now)
+                        } else if let seekTok = act.localSeekToken {
+                            _ = reduce(&state, .localSeekCompleted(token: act.token, seekToken: seekTok, position: act.position), now: now)
+                        } else {
+                            return
+                        }
+                    case .idle, .ready:
+                        return
+                    }
+                }
+            }
+
+            var intendedPlaying = startPlaying
+            var lastSelected = state.output
+
+            for (i, step) in steps.enumerated() {
+                now = now.advanced(by: .milliseconds(250))
+                if step.settleBeforeSwitch {
+                    settleAll()
+                } else {
+                    // Always finish .switchingOutput (canSelectOutput is false while awaiting previous stop),
+                    // but intentionally allow switching while .starting (isPreparingCast == true)!
+                    if case .switchingOutput(let sw) = state.phase {
+                        _ = reduce(&state, .outputStopCompleted(token: sw.token), now: now)
+                    }
+                    if case .active(let act) = state.phase, let cmd = act.pendingCommand {
+                        _ = reduce(&state, .commandSucceeded(token: act.token, commandToken: cmd.token), now: now)
+                    }
+                }
+                if step.toggleBeforeSwitch {
+                    settleAll()
+                    let wasPausable = state.isPausable
+                    _ = reduce(&state, .toggle(), now: now)
+                    intendedPlaying = !wasPausable
+                    if case .active(let act) = state.phase, let cmd = act.pendingCommand {
+                        _ = reduce(&state, .commandSucceeded(token: act.token, commandToken: cmd.token), now: now)
+                    }
+                }
+
+                let dest = outputs[step.outputIndex]
+                let playedPrev = state.capabilities.relay && state.activeToken != nil && !state.isPreparingCast
+                let cleanup = step.hasPendingCleanup || state.isPreparingCast
+                let effects = reduce(&state, .selectOutput(dest, prewake: true, hasPendingCleanup: cleanup, playedOnPrevious: playedPrev), now: now)
+                lastSelected = dest
+                try assertInvariants(state, effects: effects, context: "switch step \(i) \(step)")
+
+                // Verify switching from Mac to DLNA always stops local output.
+                if dest.capabilities.relay && effects.contains(where: { if case .startOutput = $0 { return true }; return false }) {
+                    try require(effects.contains(where: { if case .stopOutput = $0 { return true }; return false }),
+                                "Switching to DLNA must stop local output before starting DLNA.")
+                }
+            }
+
+            settleAll()
+            try assertInvariants(state, effects: [], context: "outputSwitchSequence final")
+            try require(state.output == lastSelected,
+                        "Final output \(state.output.id) != last selected \(lastSelected.id).")
+            try require(state.isPlaying == intendedPlaying,
+                        "Final isPlaying=\(state.isPlaying) != intended \(intendedPlaying) on output \(state.output.id).")
+        }
+    }
+
+    // MARK: - 6. Natural Track End on Mac Emits No Seek/Restart/Duplicate-Start (Bug 8)
+
+    static func macNaturalEndProperty() throws {
+        var state = PlaybackState()
+        let now = ContinuousClock.now
+        let tracks = Array(catalog.prefix(3))
+        _ = reduce(&state, .request(.catalog(tracks, index: 0, openQueue: false)), now: now)
+        guard let tok1 = state.activeToken, let second = state.queue.entries.dropFirst().first else {
+            throw CheckFailure("Failed to start track 1 on Mac.")
+        }
+
+        // Gapless adoption of track 2 must not emit seekLocal, startOutput, pauseLocal, or resumeLocal.
+        let adoptEffects = reduce(&state, .localTrackAdopted(token: tok1, entry: second, position: 0, isPlaying: true), now: now)
+        try assertInvariants(state, effects: adoptEffects, context: "mac gapless adopt")
+        for effect in adoptEffects {
+            switch effect {
+            case .startOutput, .seekLocal, .pauseLocal, .resumeLocal:
+                throw CheckFailure("Gapless adoption emitted unexpected audio transport effect: \(effect)")
+            default: break
+            }
+        }
+
+        // Single-track natural end (no next track) must only stopOutput, never seekLocal/startOutput/resumeLocal.
+        var single = PlaybackState()
+        _ = reduce(&single, .request(.catalog([tracks[0]], index: 0, openQueue: false)), now: now)
+        guard let sTok = single.activeToken else { throw CheckFailure("Missing token.") }
+        let endEffects = reduce(&single, .trackEnded(token: sTok), now: now, env: PlaybackEnvironment(hasServer: false))
+        try assertInvariants(single, effects: endEffects, context: "mac single track ended")
+        for effect in endEffects {
+            switch effect {
+            case .startOutput, .seekLocal, .resumeLocal:
+                throw CheckFailure("Natural track end emitted unexpected audio effect: \(effect)")
+            default: break
+            }
+        }
+        try require(endEffects.contains { if case .stopOutput = $0 { return true }; return false },
+                    "Natural track end at queue tail must emit .stopOutput.")
     }
 }

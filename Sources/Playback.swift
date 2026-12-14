@@ -602,7 +602,7 @@ private struct PlaybackReducer {
         }
         let resume = state.queue.current.map {
             PlaybackPhase.SwitchingState.Resume(entry: $0, position: state.position, length: state.length,
-                                                autoplay: state.isPlaying, waitingForAutoplay: state.isWaitingForAutoplay)
+                                                autoplay: state.isPausable, waitingForAutoplay: state.isWaitingForAutoplay)
         }
         teardownTimersAndSleep()
         if case .starting = state.phase { effects.append(.cancelStart) }

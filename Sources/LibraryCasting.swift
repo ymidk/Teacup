@@ -122,7 +122,8 @@ extension Library {
     func selectOutput(_ destination: DLNARenderer?) {
         guard canSelectOutput else { return }
         if let destination {
-            guard outputs.contains(destination) else { return }
+            guard verifiedOutputs.contains(destination) || renderer == destination else { return }
+            outputVerifiedAt[destination.rememberedID] = appClock.now
             var known = settings.knownOutputAddresses
             if known.count >= 8, known[destination.rememberedID] == nil, let cachedID = known.keys.sorted().first {
                 known.removeValue(forKey: cachedID)
@@ -237,6 +238,7 @@ extension Library {
     }
 
     func startDLNAOutput(token: PlaybackToken, entry: PlaybackQueue.Entry, resumeAt: Double) {
+        stopMacOutput()
         guard let device = renderer,
               let resource = castResource(entry.track, fallback: playableURL(for: entry.track)) else { return }
         lastObservedTransferFault = .distantPast
