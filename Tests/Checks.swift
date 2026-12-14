@@ -239,6 +239,14 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("bufferedWaveformCheck") { try await bufferedWaveformCheck(origin) },
             CheckCase("denonWakeCheck") { try await denonWakeCheck(origin) },
             CheckCase("releaseResumeCheck") { try await releaseResumeCheck(origin) },
+            CheckCase("invariantPlaybackQueueChecks") { try InvariantChecks.playbackQueueChecks() },
+            CheckCase("invariantReleaseDateChecks") { try InvariantChecks.releaseDateChecks() },
+            CheckCase("invariantListenTrackerChecks") { try InvariantChecks.listenTrackerChecks() },
+            CheckCase("invariantByteSpanChecks") { try InvariantChecks.byteSpanChecks() },
+            CheckCase("invariantRemoteAudioRangesChecks") { try await InvariantChecks.remoteAudioRangesChecks() },
+            CheckCase("invariantDLNARelayChecks") { try await InvariantChecks.dlnaRelayChecks() },
+            CheckCase("invariantDLNAPlaybackSessionChecks") { try await InvariantChecks.dlnaPlaybackSessionChecks(origin) },
+            CheckCase("invariantLibraryPlaybackStateChecks") { try await InvariantChecks.libraryPlaybackStateChecks(origin) },
         ] + regressionPropertyChecks
         let argFilter = CommandLine.arguments.dropFirst(3).first { !$0.isEmpty }
         let envFilter = ProcessInfo.processInfo.environment["TEACUP_CHECKS"].flatMap { $0.isEmpty ? nil : $0 }

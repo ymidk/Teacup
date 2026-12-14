@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Network
+import os
 import OSLog
 import UniformTypeIdentifiers
 
@@ -1138,16 +1139,24 @@ private final class DLNAAudioFile: @unchecked Sendable {
     }
 }
 
-private actor RemoteAudioRanges {
+actor RemoteAudioRanges {
+    private struct PendingFetch {
+        let id: UInt64
+        let task: Task<Data, Error>
+    }
+
     private let url: URL
     private let session: URLSession
     private let length: UInt64
     private let blockSize: UInt64
     private let validator: String?
     private var blocks: [UInt64: Data]
-    private var pending: [UInt64: Task<Data, Error>] = [:]
+    private var pending: [UInt64: PendingFetch] = [:]
+    private var nextFetchID: UInt64 = 0
 
     init(url: URL, session: URLSession, length: UInt64, blockSize: UInt64, first: Data, validator: String?) {
+        precondition(blockSize > 0 && length > 0 && UInt64(first.count) == min(blockSize, length),
+                     "RemoteAudioRanges requires non-empty audio and a complete opening block.")
         self.url = url
         self.session = session
         self.length = length
@@ -1156,15 +1165,30 @@ private actor RemoteAudioRanges {
         blocks = [0: first]
     }
 
+    #if TEACUP_TEST
+    var cachedBlockOffsets: Set<UInt64> { Set(blocks.keys) }
+    var pendingBlockOffsets: Set<UInt64> { Set(pending.keys) }
+    #endif
+
+    private nonisolated static func decimal(_ text: Substring) -> UInt64? {
+        guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return UInt64(text)
+    }
+
     nonisolated static func span(_ response: HTTPURLResponse) -> (start: UInt64, end: UInt64, length: UInt64)? {
         guard let text = response.value(forHTTPHeaderField: "Content-Range"), text.hasPrefix("bytes ") else { return nil }
-        let parts = text.dropFirst(6).split(whereSeparator: { $0 == "-" || $0 == "/" })
-        guard parts.count == 3, let start = UInt64(parts[0]), let end = UInt64(parts[1]),
-              let length = UInt64(parts[2]), start <= end, end < length, length <= UInt64(Int64.max) else { return nil }
+        let slashParts = text.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
+        guard slashParts.count == 2 else { return nil }
+        let dashParts = slashParts[0].split(separator: "-", omittingEmptySubsequences: false)
+        guard dashParts.count == 2,
+              let start = decimal(dashParts[0]),
+              let end = decimal(dashParts[1]),
+              let length = decimal(slashParts[1]),
+              start <= end, end < length, length <= UInt64(Int64.max) else { return nil }
         return (start, end, length)
     }
 
-    private func startFetch(for start: UInt64) -> Task<Data, Error> {
+    private func startFetch(for start: UInt64) -> PendingFetch {
         if let existing = pending[start] { return existing }
         let end = min(start + blockSize, length) - 1
         var request = URLRequest(url: url, timeoutInterval: 12)
@@ -1181,40 +1205,48 @@ private actor RemoteAudioRanges {
             }
             return bytes
         }
-        pending[start] = task
-        return task
+        nextFetchID &+= 1
+        let fetch = PendingFetch(id: nextFetchID, task: task)
+        pending[start] = fetch
+        return fetch
     }
 
     private func prefetchIfNeeded(after start: UInt64) {
         let next = start + blockSize
         guard next < length, blocks[next] == nil, pending[next] == nil else { return }
-        let task = startFetch(for: next)
+        let fetch = startFetch(for: next)
         Task { [weak self] in
-            if let data = try? await task.value {
+            if let data = try? await fetch.task.value {
                 await self?.storeBlock(data, at: next)
             }
-            await self?.clearPending(at: next)
+            await self?.clearPending(at: next, id: fetch.id)
         }
     }
 
     private func storeBlock(_ block: Data, at start: UInt64) {
-        if blocks.count >= 6, let oldest = blocks.keys.filter({ $0 != 0 && $0 != start }).min() { blocks[oldest] = nil }
+        if blocks[start] == nil, blocks.count >= 6,
+           let oldest = blocks.keys.filter({ $0 != 0 && $0 != start }).min() {
+            blocks[oldest] = nil
+        }
         blocks[start] = block
     }
 
-    private func clearPending(at start: UInt64) {
-        pending[start] = nil
+    private func clearPending(at start: UInt64, id: UInt64) {
+        if pending[start]?.id == id { pending[start] = nil }
     }
 
     func read(at offset: UInt64, count: Int) async throws -> Data {
+        guard count > 0, offset < length else {
+            throw DLNAError(message: "Requested audio range is out of bounds.")
+        }
         let start = offset / blockSize * blockSize
         let block: Data
         if let cached = blocks[start] {
             block = cached
         } else {
-            let task = startFetch(for: start)
-            defer { pending[start] = nil }
-            block = try await task.value
+            let fetch = startFetch(for: start)
+            defer { clearPending(at: start, id: fetch.id) }
+            block = try await fetch.task.value
             storeBlock(block, at: start)
         }
         prefetchIfNeeded(after: start)
@@ -1263,6 +1295,11 @@ final class DLNARelay: @unchecked Sendable {
     private var loggedPauseWait = false
     private var sentAudio = false
     var audioTransferStarted: Bool { lock.withLock { sentAudio } }
+    #if TEACUP_TEST
+    var isStopped: Bool { lock.withLock { stopped } }
+    var activeConnectionCount: Int { lock.withLock { connections.count } }
+    var trackedTaskCount: Int { lock.withLock { connectionTasks.count } }
+    #endif
 
     static func prepare(resource: DLNAResource, peer: String, fullyBuffered: Bool = false,
                         stallLimit: Duration = .seconds(10),
@@ -1343,11 +1380,21 @@ final class DLNARelay: @unchecked Sendable {
     }
 
     func start() async throws -> URL {
+        if lock.withLock({ stopped }) { throw CancellationError() }
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { connection.cancel(); return }
             self.accept(connection)
         }
         return try await withCheckedThrowingContinuation { continuation in
+            let settled = OSAllocatedUnfairLock(initialState: false)
+            let resumeOnce: @Sendable (Result<URL, Error>) -> Void = { result in
+                let shouldResume = settled.withLock { done -> Bool in
+                    if done { return false }
+                    done = true
+                    return true
+                }
+                if shouldResume { continuation.resume(with: result) }
+            }
             listener.stateUpdateHandler = { [weak self] state in
                 guard let self else { return }
                 switch state {
@@ -1355,20 +1402,28 @@ final class DLNARelay: @unchecked Sendable {
                     self.listener.stateUpdateHandler = nil
                     if let port = self.listener.port,
                        let url = URL(string: "http://\(self.local):\(port.rawValue)\(self.path)") {
-                        continuation.resume(returning: url)
+                        resumeOnce(.success(url))
                     } else {
-                        continuation.resume(throwing: DLNAError(message: "Couldn’t open the DLNA audio relay."))
+                        resumeOnce(.failure(DLNAError(message: "Couldn’t open the DLNA audio relay.")))
                     }
                 case .failed(let error), .waiting(let error):
                     self.listener.stateUpdateHandler = nil
-                    continuation.resume(throwing: error)
+                    resumeOnce(.failure(error))
                 case .cancelled:
                     self.listener.stateUpdateHandler = nil
-                    continuation.resume(throwing: CancellationError())
+                    resumeOnce(.failure(CancellationError()))
                 default: break
                 }
             }
-            listener.start(queue: work)
+            let alreadyStopped = lock.withLock { () -> Bool in
+                if stopped { return true }
+                listener.start(queue: work)
+                return false
+            }
+            if alreadyStopped {
+                listener.stateUpdateHandler = nil
+                resumeOnce(.failure(CancellationError()))
+            }
         }
     }
 
@@ -1413,7 +1468,7 @@ final class DLNARelay: @unchecked Sendable {
             }
         }
         lock.withLock {
-            if stopped {
+            if stopped || connections[id] == nil {
                 task.cancel()
             } else {
                 connectionTasks[id] = task
@@ -1451,7 +1506,7 @@ final class DLNARelay: @unchecked Sendable {
             return
         }
         var headers = ["Accept-Ranges": "bytes", "Content-Length": String(bytes.count)]
-        if range != nil { headers["Content-Range"] = "bytes \(bytes.start)-\(bytes.start + bytes.count - 1)/\(length)" }
+        if range != nil { headers["Content-Range"] = "bytes \(bytes.start)-\(bytes.last)/\(length)" }
         try await writeHeader(range == nil ? "200 OK" : "206 Partial Content", headers, to: connection)
         guard !head else { return }
         lock.withLock {
@@ -1460,7 +1515,7 @@ final class DLNARelay: @unchecked Sendable {
         }
         defer { lock.withLock { audioConnections -= 1 } }
         var offset = bytes.start
-        let endOffset = bytes.start + bytes.count
+        let endOffset = bytes.end
         var lastSlowRead: ContinuousClock.Instant?
         var lastSlowWrite: ContinuousClock.Instant?
         let writeState = WriteWatchdogState()
@@ -1667,25 +1722,33 @@ final class DLNARelay: @unchecked Sendable {
     }
 }
 
-struct ByteSpan {
+struct ByteSpan: Equatable, Sendable {
     let start: UInt64
     let count: UInt64
+    var last: UInt64 { start + count - 1 }
+    var end: UInt64 { start + count }
+
+    private static func decimal(_ text: Substring) -> UInt64? {
+        guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return UInt64(text)
+    }
 
     init?(range: String?, length: UInt64) {
+        guard length > 0 else { return nil }
         guard let range else { self.start = 0; self.count = length; return }
-        guard length > 0, range.hasPrefix("bytes=") else { return nil }
+        guard range.hasPrefix("bytes=") else { return nil }
         let fields = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
         guard fields.count == 2 else { return nil }
         if fields[0].isEmpty {
-            guard let suffix = UInt64(fields[1]), suffix > 0 else { return nil }
+            guard let suffix = Self.decimal(fields[1]), suffix > 0 else { return nil }
             count = min(suffix, length)
             start = length - count
         } else {
-            guard let from = UInt64(fields[0]), from < length else { return nil }
+            guard let from = Self.decimal(fields[0]), from < length else { return nil }
             let to: UInt64
             if fields[1].isEmpty { to = length - 1 }
             else {
-                guard let last = UInt64(fields[1]), last >= from else { return nil }
+                guard let last = Self.decimal(fields[1]), last >= from else { return nil }
                 to = min(last, length - 1)
             }
             start = from

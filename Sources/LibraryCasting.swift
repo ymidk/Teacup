@@ -31,6 +31,12 @@ extension Library {
         observe(NSWorkspace.screensDidWakeNotification) { $0.systemDidWake(displayAwake: true) }
     }
 
+    func clearSleepPause() {
+        sleepResume?.cancel()
+        sleepResume = nil
+        sleepPause = nil
+    }
+
     func systemWillSleep() {
         PlaybackDiagnostics.shared.record(.systemSleep, stream: dlna.relay?.traceID)
         sleepResume?.cancel()
@@ -178,6 +184,7 @@ extension Library {
     }
 
     func activateOutput(_ destination: DLNARenderer?, prewake: Bool) {
+        clearSleepPause()
         let wasPreparing = preparingCast
         cancelCast()
         dlna.resetWake()
@@ -347,17 +354,17 @@ extension Library {
     func adoptReceiverTrack(_ armed: DLNAPlaybackSession.Upcoming, sample: DLNAPlaybackSample) -> Bool {
         guard dlna.upcoming === armed, armed.relay != nil,
               adoptUpcomingEntry(armed.entry), dlna.adopt(armed) else { return false }
-        position = sample.position ?? 0
-        length = sample.duration.flatMap { $0 > 0 ? $0 : nil } ?? armed.entry.track.duration ?? 0
-        savePlaybackCheckpoint()
-        playing = sample.state == "PLAYING"
-        playbackPosition.syncIndicator(to: position, at: sample.sampledAt, advancing: playing, easing: false)
-        expectedTransportState = nil
-        expectedSeekPosition = nil
-        dlna.interruptedPosition = nil
         recordedCurrentTrack = false
         listenTracker = ListenTracker()
         waitingForAutoplay = false
+        expectedTransportState = nil
+        expectedSeekPosition = nil
+        dlna.interruptedPosition = nil
+        length = sample.duration.flatMap { $0 > 0 ? $0 : nil } ?? armed.entry.track.duration ?? 0
+        playing = sample.state == "PLAYING"
+        position = max(0, sample.position ?? 0)
+        playbackPosition.syncIndicator(to: position, at: sample.sampledAt, advancing: playing, easing: false)
+        savePlaybackCheckpoint()
         if playing || position > 0 { recordListening() }
         prepareAutoplay()
         prepareNextCast()
