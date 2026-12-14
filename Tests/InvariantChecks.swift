@@ -333,4 +333,150 @@ enum InvariantChecks {
             }
         }
     }
+
+    // MARK: - ReleaseDate
+
+    static func releaseDateChecks() throws {
+        // Counterexample 2a: day without month must be invalid.
+        let dayWithoutMonth = ReleaseDate(year: 2025, month: nil, day: 15)
+        try require(!dayWithoutMonth.isValid && dayWithoutMonth.label == nil,
+                    "ReleaseDate with day but nil month must be invalid (got label: \(String(describing: dayWithoutMonth.label))).")
+
+        let decodedDayWithoutMonth = try JSONDecoder().decode(
+            ReleaseDate.self, from: Data(#"{"year":2025,"day":15}"#.utf8)
+        )
+        try require(!decodedDayWithoutMonth.isValid && decodedDayWithoutMonth.year == nil,
+                    "Decoded ReleaseDate with day and no month must normalize to unknown.")
+
+        // Counterexample 2b: Comparable must be consistent with Equatable for invalid dates.
+        let empty = ReleaseDate("")
+        let zero = ReleaseDate("0")
+        try require((!(empty < zero) && !(zero < empty)) == (empty == zero),
+                    "Comparable trichotomy violated for ReleaseDate(\"\") and ReleaseDate(\"0\").")
+        let nilYear = ReleaseDate(year: nil)
+        let zeroYear = ReleaseDate(year: 0)
+        try require((!(nilYear < zeroYear) && !(zeroYear < nilYear)) == (nilYear == zeroYear),
+                    "Comparable trichotomy violated for ReleaseDate(year: nil) and ReleaseDate(year: 0).")
+
+        // Counterexample 2c: signed/malformed ISO strings and invalid-date field leakage.
+        let signed = ReleaseDate("+2025")
+        try require(!signed.isValid, "Signed ISO year '+2025' must not be accepted as a valid ReleaseDate.")
+        let invalidFeb29 = ReleaseDate("2026-02-29")
+        try require(!invalidFeb29.isValid && invalidFeb29.year == nil && invalidFeb29.month == nil && invalidFeb29.day == nil,
+                    "Invalid ReleaseDate must not leak non-nil year/month/day components.")
+
+        // Exhaustive calendar validity check across representative leap, century, and boundary years.
+        let testYears = [-1, 0, 1, 1900, 2000, 2024, 2025, 2100, 9999, 10000]
+        for y in testYears {
+            let validYear = (1...9999).contains(y)
+            let yOnly = ReleaseDate(year: y)
+            try require(yOnly.isValid == validYear, "Year-only validity wrong for \(y).")
+            try require((yOnly.label != nil) == validYear && (yOnly.isoString != nil) == validYear,
+                        "label/isoString presence must match isValid for year \(y).")
+            if let iso = yOnly.isoString {
+                try require(ReleaseDate(iso) == yOnly, "ISO round-trip failed for \(iso).")
+            }
+            for m in 0...13 {
+                let validMonth = validYear && (1...12).contains(m)
+                let ym = ReleaseDate(year: y, month: m)
+                try require(ym.isValid == validMonth, "Year-month validity wrong for \(y)-\(m).")
+                if let iso = ym.isoString {
+                    try require(ReleaseDate(iso) == ym, "ISO round-trip failed for \(iso).")
+                }
+                let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+                let maxDay = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 0][m]
+                for d in [0, 1, 28, 29, 30, 31, 32] {
+                    let expected = validMonth && (1...maxDay).contains(d)
+                    let full = ReleaseDate(year: y, month: m, day: d)
+                    try require(full.isValid == expected, "Full date validity wrong for \(y)-\(m)-\(d).")
+                    try require((full.isoString != nil) == expected, "isoString presence mismatch for \(y)-\(m)-\(d).")
+                    if expected {
+                        try require(full.year == y && full.month == m && full.day == d,
+                                    "Valid ReleaseDate components mismatch for \(y)-\(m)-\(d).")
+                        try require(ReleaseDate(full.isoString!) == full,
+                                    "ISO round-trip failed for \(full.isoString!).")
+                    } else {
+                        try require(full.year == nil && full.month == nil && full.day == nil && full.label == nil,
+                                    "Invalid ReleaseDate must normalize to unknown for \(y)-\(m)-\(d).")
+                    }
+                }
+            }
+        }
+
+        // Exhaustive strict total order (irreflexive, asymmetric, transitive, trichotomous + Hashable)
+        // over a grid covering invalid, year-only, year-month, full, leap-year, and boundary dates.
+        let orderedSample: [ReleaseDate] = [
+            ReleaseDate(""),
+            ReleaseDate("0"),
+            ReleaseDate(year: 2025, month: nil, day: 15),
+            ReleaseDate("2026-02-29"),
+            ReleaseDate(year: 1),
+            ReleaseDate(year: 1, month: 1),
+            ReleaseDate(year: 1, month: 1, day: 1),
+            ReleaseDate(year: 1900, month: 2, day: 28),
+            ReleaseDate(year: 2000, month: 2, day: 29),
+            ReleaseDate(year: 2024, month: 2, day: 28),
+            ReleaseDate(year: 2024, month: 2, day: 29),
+            ReleaseDate(year: 2025),
+            ReleaseDate(year: 2025, month: 1),
+            ReleaseDate(year: 2025, month: 1, day: 1),
+            ReleaseDate(year: 2025, month: 1, day: 2),
+            ReleaseDate(year: 2025, month: 1, day: 31),
+            ReleaseDate(year: 2025, month: 2),
+            ReleaseDate(year: 2025, month: 2, day: 1),
+            ReleaseDate(year: 9999, month: 12, day: 31),
+        ]
+        // First 4 are all unknown (equal); remaining 15 are strictly increasing.
+        for i in 0..<4 {
+            for j in 0..<4 {
+                try require(orderedSample[i] == orderedSample[j]
+                            && orderedSample[i].hashValue == orderedSample[j].hashValue,
+                            "All invalid ReleaseDates must be equal and share hashValue.")
+            }
+        }
+        for i in 4..<(orderedSample.count - 1) {
+            try require(orderedSample[i] < orderedSample[i + 1],
+                        "Expected \(orderedSample[i]) < \(orderedSample[i + 1]).")
+        }
+        for a in orderedSample {
+            try require(!(a < a), "Irreflexivity failed for \(a).")
+            for b in orderedSample {
+                if a < b { try require(!(b < a), "Asymmetry failed for \(a), \(b).") }
+                try require((!(a < b) && !(b < a)) == (a == b), "Trichotomy failed for \(a), \(b).")
+                if a == b { try require(a.hashValue == b.hashValue, "Hashable consistency failed.") }
+                for c in orderedSample {
+                    if a < b && b < c { try require(a < c, "Transitivity failed for \(a), \(b), \(c).") }
+                }
+            }
+        }
+
+        // Seeded randomized property check: 2,000 dates testing representation invariants, ISO round-trip, and isRecent.
+        let seed: UInt64 = 0x51A7_B002_2026_0002
+        var rng = SplitMix64(seed: seed)
+        let gregorian = Calendar(identifier: .gregorian)
+        let referenceNow = gregorian.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 12))!
+        for i in 0..<2_000 {
+            let y: Int? = rng.nextInt(in: 0...9) == 0 ? nil : rng.nextInt(in: -5...10_005)
+            let m: Int? = rng.nextInt(in: 0...3) == 0 ? nil : rng.nextInt(in: -1...14)
+            let d: Int? = rng.nextInt(in: 0...2) == 0 ? nil : rng.nextInt(in: -1...33)
+            let rd = ReleaseDate(year: y, month: m, day: d)
+            let ctx = "seed=\(seed) case=\(i) input=(\(String(describing: y)), \(String(describing: m)), \(String(describing: d)))"
+            if rd.day != nil { try require(rd.month != nil && rd.year != nil, "\(ctx): day without month/year.") }
+            if rd.month != nil { try require(rd.year != nil, "\(ctx): month without year.") }
+            try require(rd.isValid == (rd.year != nil), "\(ctx): isValid must equal year != nil.")
+            try require(rd.isValid == (rd.isoString != nil), "\(ctx): isoString must match isValid.")
+            if let iso = rd.isoString {
+                let reparsed = ReleaseDate(iso)
+                try require(reparsed == rd && reparsed.hashValue == rd.hashValue, "\(ctx): ISO round-trip mismatch.")
+            } else {
+                try require(!rd.isRecent(asOf: referenceNow), "\(ctx): unknown date must not be recent.")
+            }
+        }
+
+        // Exact isRecent boundary checks.
+        try require(ReleaseDate("2025-06-15").isRecent(asOf: referenceNow), "Exactly 1 year ago must be recent.")
+        try require(!ReleaseDate("2025-06-14").isRecent(asOf: referenceNow), "1 year + 1 day ago must not be recent.")
+        try require(ReleaseDate("2026-06-15").isRecent(asOf: referenceNow), "Today must be recent.")
+        try require(!ReleaseDate("2026-06-16").isRecent(asOf: referenceNow), "Future date must not be recent.")
+    }
 }

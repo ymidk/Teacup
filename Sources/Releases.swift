@@ -1,25 +1,77 @@
 import Foundation
 
 struct ReleaseDate: Decodable, Comparable, Hashable, Sendable {
-    let year: Int?
-    let month: Int?
-    let day: Int?
+    private enum Value: Hashable, Sendable {
+        case unknown
+        case year(Int)
+        case yearMonth(Int, Int)
+        case day(Int, Int, Int)
+    }
+
+    private let value: Value
+
+    var year: Int? {
+        switch value {
+        case .unknown: nil
+        case .year(let y), .yearMonth(let y, _), .day(let y, _, _): y
+        }
+    }
+
+    var month: Int? {
+        switch value {
+        case .unknown, .year: nil
+        case .yearMonth(_, let m), .day(_, let m, _): m
+        }
+    }
+
+    var day: Int? {
+        switch value {
+        case .unknown, .year, .yearMonth: nil
+        case .day(_, _, let d): d
+        }
+    }
 
     init(year: Int?, month: Int? = nil, day: Int? = nil) {
-        self.year = year
-        self.month = month
-        self.day = day
+        guard let year, (1...9999).contains(year) else {
+            value = .unknown
+            return
+        }
+        switch (month, day) {
+        case (nil, nil):
+            value = .year(year)
+        case let (m?, nil) where (1...12).contains(m):
+            value = .yearMonth(year, m)
+        case let (m?, d?) where (1...12).contains(m) && (1...Self.daysInMonth(m, year: year)).contains(d):
+            value = .day(year, m, d)
+        default:
+            value = .unknown
+        }
     }
 
     init(_ isoDate: String) {
         let parts = isoDate.split(separator: "-", omittingEmptySubsequences: false)
+        guard (1...3).contains(parts.count),
+              parts.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }) else {
+            self.init(year: nil)
+            return
+        }
         let values = parts.compactMap { Int($0) }
-        guard (1...3).contains(parts.count), values.count == parts.count else {
+        guard values.count == parts.count else {
             self.init(year: nil)
             return
         }
         self.init(year: values[0], month: values.count > 1 ? values[1] : nil,
                   day: values.count > 2 ? values[2] : nil)
+    }
+
+    enum CodingKeys: String, CodingKey { case year, month, day }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let year = try container.decodeIfPresent(Int.self, forKey: .year)
+        let month = try container.decodeIfPresent(Int.self, forKey: .month)
+        let day = try container.decodeIfPresent(Int.self, forKey: .day)
+        self.init(year: year, month: month, day: day)
     }
 
     private static let calendar = Calendar(identifier: .gregorian)
@@ -35,26 +87,37 @@ struct ReleaseDate: Decodable, Comparable, Hashable, Sendable {
         }
     }
 
-    private var validKey: (Int, Int, Int)? {
-        guard let year, (1...9999).contains(year) else { return nil }
-        let m = month ?? 1
-        let d = day ?? 1
-        guard (1...12).contains(m), (1...Self.daysInMonth(m, year: year)).contains(d) else { return nil }
-        return (year, m, d)
+    var isValid: Bool {
+        if case .unknown = value { return false }
+        return true
     }
 
-    var isValid: Bool { validKey != nil }
+    var isoString: String? {
+        switch value {
+        case .unknown: nil
+        case .year(let y): String(format: "%04d", y)
+        case .yearMonth(let y, let m): String(format: "%04d-%02d", y, m)
+        case .day(let y, let m, let d): String(format: "%04d-%02d-%02d", y, m, d)
+        }
+    }
 
     private var date: Date? {
-        guard let (year, m, d) = validKey else { return nil }
-        return Self.calendar.date(from: DateComponents(year: year, month: m, day: d))
+        switch value {
+        case .unknown: nil
+        case .year(let y): Self.calendar.date(from: DateComponents(year: y, month: 1, day: 1))
+        case .yearMonth(let y, let m): Self.calendar.date(from: DateComponents(year: y, month: m, day: 1))
+        case .day(let y, let m, let d): Self.calendar.date(from: DateComponents(year: y, month: m, day: d))
+        }
     }
 
     var label: String? {
-        guard let date, let year else { return nil }
-        if day != nil { return date.formatted(date: .abbreviated, time: .omitted) }
-        if month != nil { return date.formatted(.dateTime.month(.wide).year()) }
-        return String(year)
+        guard let date else { return nil }
+        switch value {
+        case .unknown: return nil
+        case .year(let y): return String(y)
+        case .yearMonth: return date.formatted(.dateTime.month(.wide).year())
+        case .day: return date.formatted(date: .abbreviated, time: .omitted)
+        }
     }
 
     func isRecent(asOf now: Date = .now) -> Bool {
@@ -62,18 +125,17 @@ struct ReleaseDate: Decodable, Comparable, Hashable, Sendable {
         return date >= Self.calendar.startOfDay(for: cutoff) && date <= now
     }
 
-    static func < (lhs: Self, rhs: Self) -> Bool {
-        switch (lhs.validKey, rhs.validKey) {
-        case let (l?, r?):
-            if l != r { return l < r }
-        case (nil, _?):
-            return true
-        case (_?, nil):
-            return false
-        case (nil, nil):
-            break
+    private var sortKey: (Int, Int, Int, Int, Int, Int) {
+        switch value {
+        case .unknown: (0, 0, 0, 0, 0, 0)
+        case .year(let y): (1, y, 1, 1, 0, 0)
+        case .yearMonth(let y, let m): (1, y, m, 1, m, 0)
+        case .day(let y, let m, let d): (1, y, m, d, m, d)
         }
-        return (lhs.year ?? 0, lhs.month ?? 0, lhs.day ?? 0) < (rhs.year ?? 0, rhs.month ?? 0, rhs.day ?? 0)
+    }
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.sortKey < rhs.sortKey
     }
 }
 
