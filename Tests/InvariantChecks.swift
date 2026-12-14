@@ -1507,15 +1507,14 @@ enum InvariantChecks {
             library.selectOutput(device)
             try require(library.current?.id == trackA.id, "Checkpoint should restore trackA as current.")
 
-            _ = try await driveTask(clock) {
+            let started = try await driveTask(clock) {
                 try await withCheckedThrowingContinuation { continuation in
                     library.dlna.start(library.queue[0], resource: fileResource, on: device, at: 0) {
                         continuation.resume(with: $0)
                     }
                 }
             }
-            library.playing = true
-            library.length = 200
+            library.activateStartedDLNAForTesting(started, length: 200)
             library.dlna.clearUpcoming()
             library.dlna.prepareUpcoming(library.queue[1], resource: fileResource, device: device)
             let armedReady = try await waitUntil(timeout: .seconds(5)) { library.dlna.hasQueueUpdate }
@@ -1528,13 +1527,13 @@ enum InvariantChecks {
 
             // Accumulate 99.5s on trackA's listenTracker, then seek back to 0.5s (still unsubmitted: 99.5 < 100).
             var p = 0.0
-            _ = library.listenTracker.advance(to: 0, length: 200, playing: true)
+            _ = library.advanceListenTrackerForTesting(to: 0, length: 200, playing: true)
             for _ in 0..<19 {
                 p += 5.0
-                _ = library.listenTracker.advance(to: p, length: 200, playing: true)
+                _ = library.advanceListenTrackerForTesting(to: p, length: 200, playing: true)
             }
-            _ = library.listenTracker.advance(to: p + 4.5, length: 200, playing: true) // 99.5s
-            _ = library.listenTracker.advance(to: 0.5, length: 200, playing: true) // lastPosition = 0.5
+            _ = library.advanceListenTrackerForTesting(to: p + 4.5, length: 200, playing: true) // 99.5s
+            _ = library.advanceListenTrackerForTesting(to: 0.5, length: 200, playing: true) // lastPosition = 0.5
             try require(!library.listenTracker.isSubmitted && abs(library.listenTracker.listened - 99.5) < 1e-6,
                         "Precondition: trackA listenTracker must be at 99.5s and unsubmitted.")
 
