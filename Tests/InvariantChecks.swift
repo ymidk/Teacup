@@ -862,4 +862,83 @@ enum InvariantChecks {
         let fetchCount = MockRangeProtocol.lock.withLock { MockRangeProtocol.state.counts[targetRange] ?? 0 }
         try require(fetchCount == 1, "Concurrent reads of block 192 must deduplicate to 1 fetch (got \(fetchCount)).")
     }
+
+    // MARK: - DLNARelay
+
+    static func dlnaRelayChecks() async throws {
+        let file = URL(fileURLWithPath: CommandLine.arguments[2])
+        let resource = DLNAResource(source: file, contentType: "audio/flac", suffix: "flac")
+        let clock = TestClock()
+
+        // Counterexample 4e: starting an already-stopped DLNARelay must immediately fail with CancellationError
+        // instead of hanging forever on a cancelled NWListener.
+        let stoppedRelay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1", clock: clock)
+        try require(!stoppedRelay.isStopped, "Freshly prepared DLNARelay must not be stopped.")
+        stoppedRelay.stop()
+        stoppedRelay.stop() // stop() must be idempotent.
+        try require(stoppedRelay.isStopped && stoppedRelay.activeConnectionCount == 0 && stoppedRelay.trackedTaskCount == 0,
+                    "Stopped DLNARelay must report isStopped and zero tracked connections/tasks.")
+        var threwCancellation = false
+        do {
+            _ = try await stoppedRelay.start()
+        } catch is CancellationError {
+            threwCancellation = true
+        }
+        try require(threwCancellation, "Starting a stopped DLNARelay must immediately throw CancellationError.")
+
+        // Protocol & state invariants on a live relay.
+        let fileData = try Data(contentsOf: file)
+        let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1", clock: clock)
+        defer { relay.stop() }
+        try require(relay.byteCount == UInt64(fileData.count), "Relay byteCount must match backing file.")
+        try require(!relay.audioTransferStarted && !relay.needsRestartAfterPause,
+                    "Fresh relay must not report transfer started or restart needed.")
+        let streamURL = try await relay.start()
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        // HEAD returns 200 with full Content-Length and does not flip audioTransferStarted.
+        var headReq = URLRequest(url: streamURL)
+        headReq.httpMethod = "HEAD"
+        let (headData, headResp) = try await session.data(for: headReq)
+        try require((headResp as? HTTPURLResponse)?.statusCode == 200 && headData.isEmpty
+                    && (headResp as? HTTPURLResponse)?.expectedContentLength == Int64(fileData.count)
+                    && !relay.audioTransferStarted,
+                    "HEAD must return 200 with full length and leave audioTransferStarted false.")
+
+        // Wrong path returns 404.
+        let wrongPathURL = streamURL.deletingLastPathComponent().appendingPathComponent("wrong.flac")
+        let (_, notFoundResp) = try await session.data(from: wrongPathURL)
+        try require((notFoundResp as? HTTPURLResponse)?.statusCode == 404, "Wrong path must return 404.")
+
+        // Unsatisfiable range returns 416.
+        var badRangeReq = URLRequest(url: streamURL)
+        badRangeReq.setValue("bytes=\(fileData.count + 10)-", forHTTPHeaderField: "Range")
+        let (_, rangeErrResp) = try await session.data(for: badRangeReq)
+        try require((rangeErrResp as? HTTPURLResponse)?.statusCode == 416, "Out-of-bounds range must return 416.")
+
+        // Valid partial GET returns 206 with exact bytes and flips audioTransferStarted monotonically.
+        var rangeReq = URLRequest(url: streamURL)
+        rangeReq.setValue("bytes=0-31", forHTTPHeaderField: "Range")
+        let (partialData, partialResp) = try await session.data(for: rangeReq)
+        try require((partialResp as? HTTPURLResponse)?.statusCode == 206
+                    && partialData == fileData.prefix(32)
+                    && relay.audioTransferStarted,
+                    "Valid 206 range must return exact bytes and set audioTransferStarted.")
+
+        // freshListener() yields an independent live relay sharing the same audio length.
+        let fresh = try relay.freshListener()
+        defer { fresh.stop() }
+        try require(fresh.traceID != relay.traceID && fresh.byteCount == relay.byteCount
+                    && !fresh.isStopped && !fresh.audioTransferStarted,
+                    "freshListener() must create a distinct live relay sharing audio length.")
+        relay.stop()
+        try require(relay.isStopped && !fresh.isStopped, "Stopping original relay must not stop freshListener().")
+        let freshURL = try await fresh.start()
+        try require(freshURL.path != streamURL.path, "freshListener() must serve a distinct path.")
+        fresh.stop()
+        try require(fresh.isStopped && fresh.activeConnectionCount == 0 && fresh.trackedTaskCount == 0,
+                    "Stopped freshListener() must clear all connections and tasks.")
+    }
 }

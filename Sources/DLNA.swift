@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Network
+import os
 import OSLog
 import UniformTypeIdentifiers
 
@@ -1294,6 +1295,11 @@ final class DLNARelay: @unchecked Sendable {
     private var loggedPauseWait = false
     private var sentAudio = false
     var audioTransferStarted: Bool { lock.withLock { sentAudio } }
+    #if TEACUP_TEST
+    var isStopped: Bool { lock.withLock { stopped } }
+    var activeConnectionCount: Int { lock.withLock { connections.count } }
+    var trackedTaskCount: Int { lock.withLock { connectionTasks.count } }
+    #endif
 
     static func prepare(resource: DLNAResource, peer: String, fullyBuffered: Bool = false,
                         stallLimit: Duration = .seconds(10),
@@ -1374,11 +1380,21 @@ final class DLNARelay: @unchecked Sendable {
     }
 
     func start() async throws -> URL {
+        if lock.withLock({ stopped }) { throw CancellationError() }
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { connection.cancel(); return }
             self.accept(connection)
         }
         return try await withCheckedThrowingContinuation { continuation in
+            let settled = OSAllocatedUnfairLock(initialState: false)
+            let resumeOnce: @Sendable (Result<URL, Error>) -> Void = { result in
+                let shouldResume = settled.withLock { done -> Bool in
+                    if done { return false }
+                    done = true
+                    return true
+                }
+                if shouldResume { continuation.resume(with: result) }
+            }
             listener.stateUpdateHandler = { [weak self] state in
                 guard let self else { return }
                 switch state {
@@ -1386,20 +1402,28 @@ final class DLNARelay: @unchecked Sendable {
                     self.listener.stateUpdateHandler = nil
                     if let port = self.listener.port,
                        let url = URL(string: "http://\(self.local):\(port.rawValue)\(self.path)") {
-                        continuation.resume(returning: url)
+                        resumeOnce(.success(url))
                     } else {
-                        continuation.resume(throwing: DLNAError(message: "Couldn’t open the DLNA audio relay."))
+                        resumeOnce(.failure(DLNAError(message: "Couldn’t open the DLNA audio relay.")))
                     }
                 case .failed(let error), .waiting(let error):
                     self.listener.stateUpdateHandler = nil
-                    continuation.resume(throwing: error)
+                    resumeOnce(.failure(error))
                 case .cancelled:
                     self.listener.stateUpdateHandler = nil
-                    continuation.resume(throwing: CancellationError())
+                    resumeOnce(.failure(CancellationError()))
                 default: break
                 }
             }
-            listener.start(queue: work)
+            let alreadyStopped = lock.withLock { () -> Bool in
+                if stopped { return true }
+                listener.start(queue: work)
+                return false
+            }
+            if alreadyStopped {
+                listener.stateUpdateHandler = nil
+                resumeOnce(.failure(CancellationError()))
+            }
         }
     }
 
@@ -1444,7 +1468,7 @@ final class DLNARelay: @unchecked Sendable {
             }
         }
         lock.withLock {
-            if stopped {
+            if stopped || connections[id] == nil {
                 task.cancel()
             } else {
                 connectionTasks[id] = task
