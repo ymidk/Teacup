@@ -274,7 +274,7 @@ import SwiftUI
     var streamDetails: AudioStreamDetails? {
         if renderer != nil {
             guard let relay = dlna.relay, let current else { return nil }
-            let rate = current.duration.flatMap { AudioStreamDetails.kbps(Double(relay.byteCount) * 8 / $0) }
+            let rate = current.duration.flatMap { AudioStreamDetails.kbps(Double(relay.sourceByteCount) * 8 / $0) }
             return AudioStreamDetails(format: sourceDetails?.format, kilobitsPerSecond: rate)
         }
         return macCurrentItem == nil ? nil : macStreamDetails
@@ -1289,7 +1289,8 @@ import SwiftUI
         let token = playback.allocateToken()
         playback.phase = .starting(.init(token: token, entry: entry, resumeAt: 0, length: length, waking: false))
         dlna.wakeLock.update(casting: playback.holdsWakeLock)
-        dispatch(.startConfirmed(token: token, stream: started.stream, sample: started.sample, resumed: started.resumed))
+        dispatch(.startConfirmed(token: token, stream: started.stream, sample: started.sample,
+                                 resumed: started.resumed, streamOffset: started.streamOffset))
         if case .active(var s) = playback.phase { s.length = length; playback.phase = .active(s) }
     }
     @discardableResult

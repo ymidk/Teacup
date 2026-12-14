@@ -103,7 +103,7 @@ struct DLNAPlaybackSample: Sendable {
 
     let state: String?
     let trackURI: String?
-    let position: Double?
+    var position: Double?
     let duration: Double?
     var sampledAt: ContinuousClock.Instant = .now
     var sampleUncertainty: Double = 0
@@ -172,6 +172,19 @@ struct DLNAPlaybackSample: Sendable {
         let upperBound = lastKnown + Double(elapsed.components.seconds) + 3
         guard let position, position <= upperBound else { return lastKnown }
         return max(lastKnown, position)
+    }
+
+    func offsettingPosition(by offset: Double) -> DLNAPlaybackSample {
+        guard offset > 0 else { return self }
+        var copy = self
+        if let p = position { copy.position = p + offset }
+        if let prior = priorPosition {
+            copy.priorPosition = PriorPosition(
+                position: prior.position + offset, sampledAt: prior.sampledAt,
+                uncertainty: prior.uncertainty, quantized: prior.quantized
+            )
+        }
+        return copy
     }
 }
 
@@ -434,6 +447,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
     }
 
     private func waitForPlayback(_ stream: URL, from requestedTime: Double,
+                                 alternateStartTime: Double? = nil,
                                  relay: DLNARelay? = nil, window: Duration = .seconds(8),
                                  retryEarly: Bool = false,
                                  clock: any AppClock = ContinuousClock()) async throws -> DLNAPlaybackSample {
@@ -462,7 +476,12 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
                     // several seconds buffering a stream that replaces one already playing.
                     deadline = start.advanced(by: .seconds(10))
                 }
-                if sample.confirmsStart(of: stream, at: requestedTime, elapsed: start.duration(to: clock.now)) {
+                let checkElapsed = start.duration(to: clock.now)
+                let confirmedPrimary = sample.confirmsStart(of: stream, at: requestedTime, elapsed: checkElapsed)
+                let confirmedAlternate = alternateStartTime.map {
+                    sample.confirmsStart(of: stream, at: $0, elapsed: checkElapsed)
+                } ?? false
+                if confirmedPrimary || confirmedAlternate {
                     if let relay {
                         playbackLog.notice("Stream \(relay.traceID, privacy: .public) confirmed PLAYING at \(sample.position ?? 0, privacy: .public)s.")
                     }
@@ -499,14 +518,27 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         throw DLNAStartTimeout(receiver: name, sample: lastSample, stream: stream)
     }
 
-    private func play(_ url: URL, mime: String, title: String, artist: String?, relay: DLNARelay) async throws {
+    @discardableResult
+    private func play(_ url: URL, mime: String, title: String, artist: String?, relay: DLNARelay,
+                      preSeekTo: Double = 0) async throws -> Bool {
         let description = metadata(url, mime: mime, title: title, artist: artist)
         playbackLog.notice("Stream \(relay.traceID, privacy: .public) sending SetAVTransportURI.")
         _ = try await call("SetAVTransportURI", [("CurrentURI", url.absoluteString), ("CurrentURIMetaData", description)], timeout: 2.5)
         try Task.checkCancellation()
+        var preSeekAccepted = false
+        if preSeekTo >= 1 && relay.startOffset == 0 {
+            do {
+                _ = try await call("Seek", [("Unit", "REL_TIME"), ("Target", dlnaClock(preSeekTo))], timeout: 2.0)
+                preSeekAccepted = true
+                playbackLog.notice("Stream \(relay.traceID, privacy: .public) accepted pre-Play Seek to \(dlnaClock(preSeekTo), privacy: .public).")
+            } catch {
+                try Task.checkCancellation()
+            }
+        }
         playbackLog.notice("Stream \(relay.traceID, privacy: .public) URI acknowledged; sending Play.")
         _ = try await call("Play", [("Speed", "1")], timeout: 2.5)
         playbackLog.notice("Stream \(relay.traceID, privacy: .public) Play acknowledged.")
+        return preSeekAccepted
     }
 
     var supportsDenonWake: Bool {
@@ -599,7 +631,11 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
                 if sample.belongs(to: stream), sample.state == "PLAYING" || sample.state == "TRANSITIONING" {
                     lastSubmitSucceeded = true
                 }
-                if sample.confirmsStart(of: stream, at: 0, elapsed: firstSubmitted.duration(to: clock.now)) {
+                let coldElapsed = firstSubmitted.duration(to: clock.now)
+                let confirmedZero = sample.confirmsStart(of: stream, at: 0, elapsed: coldElapsed)
+                let confirmedOffset = relay.startOffset > 0
+                    && sample.confirmsStart(of: stream, at: relay.startOffset, elapsed: coldElapsed)
+                if confirmedZero || confirmedOffset {
                     let total = durationSeconds(wokeAt.duration(to: clock.now))
                     playbackLog.notice("Denon cold start confirmed with advancing position in \(total, format: .fixed(precision: 1), privacy: .public)s.")
                     return sample.withPrior(previous, for: stream)
@@ -631,7 +667,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
 
     func startPlayback(_ url: URL, mime: String, title: String, artist: String?, resumeAt: Double,
                        relay: DLNARelay, clock: any AppClock = ContinuousClock()) async throws
-        -> (sample: DLNAPlaybackSample, resumed: Bool, relay: DLNARelay, stream: URL) {
+        -> (sample: DLNAPlaybackSample, resumed: Bool, relay: DLNARelay, stream: URL, streamOffset: Double) {
         var activeRelay = relay
         var stream = url
         var succeeded = false
@@ -639,22 +675,46 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             if activeRelay !== relay && !succeeded { activeRelay.stop() }
         }
 
-        try await play(stream, mime: mime, title: title, artist: artist, relay: activeRelay)
+        let preSeekTarget = activeRelay.startOffset > 0 ? 0 : resumeAt
+        let startWatch = clock.now
+        var preSeekAccepted = try await play(stream, mime: mime, title: title, artist: artist,
+                                             relay: activeRelay, preSeekTo: preSeekTarget)
+        let alternateStart: Double? = activeRelay.startOffset > 0
+            ? activeRelay.startOffset
+            : (preSeekAccepted ? resumeAt : nil)
         let started: DLNAPlaybackSample
         do {
-            started = try await waitForPlayback(stream, from: 0, relay: relay, window: .seconds(4), retryEarly: true, clock: clock)
+            started = try await waitForPlayback(stream, from: 0, alternateStartTime: alternateStart,
+                                                relay: activeRelay, window: .seconds(4), retryEarly: true, clock: clock)
         } catch let failure as DLNAStartTimeout {
             guard let sample = failure.sample, sample.allowsStartRetry(for: stream) else { throw failure }
             try Task.checkCancellation()
             playbackLog.notice("Retrying receiver startup with a fresh URL for the prepared audio.")
             activeRelay = try relay.freshListener()
             stream = try await activeRelay.start()
-            try await play(stream, mime: mime, title: title, artist: artist, relay: activeRelay)
-            started = try await waitForPlayback(stream, from: 0, relay: activeRelay, window: .seconds(6), clock: clock)
+            preSeekAccepted = try await play(stream, mime: mime, title: title, artist: artist,
+                                             relay: activeRelay, preSeekTo: preSeekTarget)
+            let retryAlt: Double? = activeRelay.startOffset > 0
+                ? activeRelay.startOffset
+                : (preSeekAccepted ? resumeAt : nil)
+            started = try await waitForPlayback(stream, from: 0, alternateStartTime: retryAlt,
+                                                relay: activeRelay, window: .seconds(6), clock: clock)
+        }
+        if activeRelay.startOffset > 0 {
+            let effectiveOffset = (started.position ?? 0) < max(1, activeRelay.startOffset - 2)
+                ? activeRelay.startOffset : 0
+            playbackLog.notice("Stream \(activeRelay.traceID, privacy: .public) started at FLAC offset \(activeRelay.startOffset, format: .fixed(precision: 2), privacy: .public)s (effectiveOffset=\(effectiveOffset, format: .fixed(precision: 2), privacy: .public)s, no post-Play Seek).")
+            succeeded = true
+            return (started, true, activeRelay, stream, effectiveOffset)
+        }
+        if preSeekAccepted, resumeAt >= 1,
+           started.confirmsStart(of: stream, at: resumeAt, elapsed: startWatch.duration(to: clock.now)) {
+            succeeded = true
+            return (started, true, activeRelay, stream, 0)
         }
         let (sample, resumed) = try await resumePlayback(stream, from: started, at: resumeAt, clock: clock)
         succeeded = true
-        return (sample, resumed, activeRelay, stream)
+        return (sample, resumed, activeRelay, stream, 0)
     }
 
     func resumePlayback(_ stream: URL, from started: DLNAPlaybackSample, at time: Double,
@@ -1294,7 +1354,13 @@ final class DLNARelay: Sendable {
     private let peer: String
     private let local: String
     private let audio: DLNAAudioFile
-    var byteCount: UInt64 { audio.length }
+    private let slice: FLACStreamSlice?
+    var startOffset: Double { slice?.startSeconds ?? 0 }
+    var sourceByteCount: UInt64 { audio.length }
+    var byteCount: UInt64 {
+        if let slice { return UInt64(slice.header.count) + (audio.length - slice.bodyOffset) }
+        return audio.length
+    }
 
     func waveform(publishPreview: @escaping @Sendable (AudioLevelTrace) async -> Void) async
         -> (trace: AudioLevelTrace?, complete: Bool) {
@@ -1318,6 +1384,7 @@ final class DLNARelay: Sendable {
     #endif
 
     static func prepare(resource: DLNAResource, peer: String, fullyBuffered: Bool = false,
+                        resumeAt: Double = 0,
                         stallLimit: Duration = .seconds(10),
                         headerTimeout: DispatchTimeInterval = .seconds(5),
                         clock: any AppClock = ContinuousClock()) async throws -> DLNARelay {
@@ -1337,7 +1404,12 @@ final class DLNARelay: Sendable {
                 return prepared
             }
         }
-        return try DLNARelay(audio: audio, mime: resource.mime, suffix: resource.suffix, peer: peer,
+        let slice: FLACStreamSlice? = if !fullyBuffered, resumeAt >= 1, resource.suffix == "flac" {
+            await FLACStreamSlice.prepare(from: audio, targetSeconds: resumeAt)
+        } else {
+            nil
+        }
+        return try DLNARelay(audio: audio, slice: slice, mime: resource.mime, suffix: resource.suffix, peer: peer,
                              stallLimit: stallLimit, headerTimeout: headerTimeout)
     }
 
@@ -1373,17 +1445,26 @@ final class DLNARelay: Sendable {
         state.withLock { $0.lastReceiverProgress = .now }
     }
 
+    func freshListener(resumeAt: Double) async throws -> DLNARelay {
+        let nextSlice = (resumeAt >= 1 && suffix == "flac")
+            ? await FLACStreamSlice.prepare(from: audio, targetSeconds: resumeAt)
+            : nil
+        return try DLNARelay(audio: audio, slice: nextSlice, mime: mime, suffix: suffix, peer: peer,
+                             stallLimit: stallLimit, headerTimeout: headerTimeout)
+    }
+
     func freshListener() throws -> DLNARelay {
-        try DLNARelay(audio: audio, mime: mime, suffix: suffix, peer: peer,
+        try DLNARelay(audio: audio, slice: slice, mime: mime, suffix: suffix, peer: peer,
                       stallLimit: stallLimit, headerTimeout: headerTimeout)
     }
 
-    private init(audio: DLNAAudioFile, mime: String, suffix: String, peer: String,
+    private init(audio: DLNAAudioFile, slice: FLACStreamSlice? = nil, mime: String, suffix: String, peer: String,
                  stallLimit: Duration, headerTimeout: DispatchTimeInterval) throws {
         guard let local = sourceAddress(for: peer) else {
             throw DLNAError(message: "Couldn’t find a network route to the DLNA device.")
         }
         self.audio = audio
+        self.slice = slice
         self.mime = mime
         self.suffix = suffix
         self.peer = peer
@@ -1515,7 +1596,7 @@ final class DLNARelay: Sendable {
         }
         let range = lines.first { $0.lowercased().hasPrefix("range:") }?
             .dropFirst("range:".count).trimmingCharacters(in: .whitespaces)
-        let length = audio.length
+        let length = byteCount
         guard let bytes = ByteSpan(range: range, length: length) else {
             try await writeHeader("416 Range Not Satisfiable", [
                 "Content-Range": "bytes */\(length)", "Content-Length": "0"
@@ -1543,7 +1624,7 @@ final class DLNARelay: Sendable {
             let readStarted = ContinuousClock.now
             let data: Data
             do {
-                data = try await audio.read(at: offset, count: Int(min(endOffset - offset, 65_536)))
+                data = try await readStream(at: offset, count: Int(min(endOffset - offset, 65_536)))
             } catch {
                 let failure = error as NSError
                 PlaybackDiagnostics.shared.record(.sourceReadFailed, stream: traceID, byteOffset: offset)
@@ -1569,6 +1650,17 @@ final class DLNARelay: Sendable {
             if offset == bytes.start { state.withLock { $0.sentAudio = true } }
             offset += UInt64(data.count)
         }
+    }
+
+    private func readStream(at offset: UInt64, count: Int) async throws -> Data {
+        guard let slice else { return try await audio.read(at: offset, count: count) }
+        let headerLength = UInt64(slice.header.count)
+        if offset < headerLength {
+            let start = Int(offset)
+            let end = Int(min(headerLength, offset + UInt64(count)))
+            return slice.header[start..<end]
+        }
+        return try await audio.read(at: slice.bodyOffset + (offset - headerLength), count: count)
     }
 
     // A receiver with a full buffer routinely leaves a write waiting a second or two.
@@ -1756,5 +1848,404 @@ struct ByteSpan: Equatable, Sendable {
             start = from
             count = to - from + 1
         }
+    }
+}
+
+/// Constructs a valid FLAC stream header + exact proven frame-boundary byte offset
+/// so a DLNA receiver can resume mid-track with no audible 0:00 blip or post-Play Seek.
+struct FLACStreamSlice: Sendable {
+    let header: Data
+    let bodyOffset: UInt64
+    let startSeconds: Double
+    let totalDuration: Double
+
+    private struct StreamInfo {
+        let raw: Data
+        let minBlockSize: UInt16
+        let maxBlockSize: UInt16
+        let maxFrameSize: UInt32
+        let sampleRate: UInt32
+        let channels: Int
+        let bitsPerSample: Int
+        let totalSamples: UInt64
+    }
+
+    private struct SeekPoint {
+        let sampleNumber: UInt64
+        let streamOffset: UInt64
+        let frameSamples: UInt16
+    }
+
+    private struct FrameHeader {
+        let sampleNumber: UInt64
+        let blockSize: UInt64
+        let headerEnd: Int
+    }
+
+    private static let crc8Table: [UInt8] = (0..<256).map { i in
+        var c = UInt8(i)
+        for _ in 0..<8 { c = (c & 0x80) != 0 ? ((c << 1) ^ 0x07) : (c << 1) }
+        return c
+    }
+
+    private static let crc16Table: [UInt16] = (0..<256).map { i in
+        var c = UInt16(i) << 8
+        for _ in 0..<8 { c = (c & 0x8000) != 0 ? ((c << 1) ^ 0x8005) : (c << 1) }
+        return c
+    }
+
+    private static func crc8(_ bytes: UnsafeBufferPointer<UInt8>, from start: Int, to end: Int) -> UInt8 {
+        var c: UInt8 = 0
+        for i in start..<end { c = crc8Table[Int(c ^ bytes[i])] }
+        return c
+    }
+
+    private static func crc16(_ bytes: UnsafeBufferPointer<UInt8>, from start: Int, to end: Int) -> UInt16 {
+        var c: UInt16 = 0
+        for i in start..<end {
+            c = (c << 8) ^ crc16Table[Int((c >> 8) ^ UInt16(bytes[i]))]
+        }
+        return c
+    }
+
+    private static func be16(_ b: UnsafeBufferPointer<UInt8>, _ i: Int) -> UInt16 {
+        (UInt16(b[i]) << 8) | UInt16(b[i + 1])
+    }
+
+    private static func be24(_ b: UnsafeBufferPointer<UInt8>, _ i: Int) -> UInt32 {
+        (UInt32(b[i]) << 16) | (UInt32(b[i + 1]) << 8) | UInt32(b[i + 2])
+    }
+
+    private static func be64(_ b: UnsafeBufferPointer<UInt8>, _ i: Int) -> UInt64 {
+        var v: UInt64 = 0
+        for k in 0..<8 { v = (v << 8) | UInt64(b[i + k]) }
+        return v
+    }
+
+    private static func parseFrameHeader(_ b: UnsafeBufferPointer<UInt8>, at i: Int, info: StreamInfo) -> FrameHeader? {
+        guard i + 6 < b.count else { return nil }
+        guard b[i] == 0xFF, (b[i + 1] & 0xFE) == 0xF8, (b[i + 3] & 0x01) == 0 else { return nil }
+        let variableBlockSize = (b[i + 1] & 0x01) != 0
+        let bsCode = b[i + 2] >> 4
+        let srCode = b[i + 2] & 0x0F
+        let chCode = b[i + 3] >> 4
+        let ssCode = (b[i + 3] >> 1) & 0x07
+        guard bsCode != 0, srCode != 15, chCode <= 10, ssCode != 3, ssCode != 7 else { return nil }
+
+        let frameChannels = chCode <= 7 ? Int(chCode) + 1 : 2
+        guard frameChannels == info.channels else { return nil }
+
+        let frameBits: Int = switch ssCode {
+        case 0: info.bitsPerSample
+        case 1: 8
+        case 2: 12
+        case 4: 16
+        case 5: 20
+        case 6: 24
+        default: -1
+        }
+        guard frameBits == info.bitsPerSample else { return nil }
+
+        var p = i + 4
+        let first = b[p]
+        let utf8Len: Int
+        var coded: UInt64
+        if first < 0x80 { utf8Len = 1; coded = UInt64(first) }
+        else if (first & 0xE0) == 0xC0 { utf8Len = 2; coded = UInt64(first & 0x1F) }
+        else if (first & 0xF0) == 0xE0 { utf8Len = 3; coded = UInt64(first & 0x0F) }
+        else if (first & 0xF8) == 0xF0 { utf8Len = 4; coded = UInt64(first & 0x07) }
+        else if (first & 0xFC) == 0xF8 { utf8Len = 5; coded = UInt64(first & 0x03) }
+        else if (first & 0xFE) == 0xFC { utf8Len = 6; coded = UInt64(first & 0x01) }
+        else if first == 0xFE && variableBlockSize { utf8Len = 7; coded = 0 }
+        else { return nil }
+
+        guard p + utf8Len + 5 <= b.count else { return nil }
+        for k in 1..<utf8Len {
+            let cont = b[p + k]
+            guard (cont & 0xC0) == 0x80 else { return nil }
+            coded = (coded << 6) | UInt64(cont & 0x3F)
+        }
+        p += utf8Len
+
+        let blockSize: UInt64
+        switch bsCode {
+        case 1: blockSize = 192
+        case 2...5: blockSize = UInt64(576) << UInt64(bsCode - 2)
+        case 6: blockSize = UInt64(b[p]) + 1; p += 1
+        case 7: blockSize = UInt64(be16(b, p)) + 1; p += 2
+        default: blockSize = UInt64(256) << UInt64(bsCode - 8)
+        }
+
+        let sampleRate: UInt32
+        switch srCode {
+        case 0: sampleRate = info.sampleRate
+        case 1: sampleRate = 88_200
+        case 2: sampleRate = 176_400
+        case 3: sampleRate = 192_000
+        case 4: sampleRate = 8_000
+        case 5: sampleRate = 16_000
+        case 6: sampleRate = 22_050
+        case 7: sampleRate = 24_000
+        case 8: sampleRate = 32_000
+        case 9: sampleRate = 44_100
+        case 10: sampleRate = 48_000
+        case 11: sampleRate = 96_000
+        case 12: sampleRate = UInt32(b[p]) * 1_000; p += 1
+        case 13: sampleRate = UInt32(be16(b, p)); p += 2
+        case 14: sampleRate = UInt32(be16(b, p)) * 10; p += 2
+        default: return nil
+        }
+        guard sampleRate == info.sampleRate, p < b.count else { return nil }
+        guard crc8(b, from: i, to: p) == b[p] else { return nil }
+
+        let sampleNumber: UInt64
+        if variableBlockSize {
+            sampleNumber = coded
+        } else {
+            guard info.minBlockSize > 0 else { return nil }
+            let (prod, overflow) = coded.multipliedReportingOverflow(by: UInt64(info.minBlockSize))
+            guard !overflow else { return nil }
+            sampleNumber = prod
+        }
+        guard sampleNumber < info.totalSamples else { return nil }
+        return FrameHeader(sampleNumber: sampleNumber, blockSize: blockSize, headerEnd: p + 1)
+    }
+
+    private static func findBestProvenFrame(
+        in data: Data, bufferOrigin: UInt64, fileLength: UInt64,
+        info: StreamInfo, maxFrameBytes: Int, targetSample: UInt64
+    ) -> (fileOffset: UInt64, sampleNumber: UInt64)? {
+        data.withUnsafeBytes { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            guard b.count >= 16 else { return nil }
+            let atEOF = bufferOrigin + UInt64(b.count) == fileLength
+
+            func verifyFrame(at i: Int, header f1: FrameHeader) -> (nextOffset: Int, nextHeader: FrameHeader?)? {
+                let searchEnd = min(b.count, i + maxFrameBytes + 16)
+                var j = f1.headerEnd + 2
+                while j < searchEnd {
+                    if b[j] == 0xFF, j + 1 < b.count, (b[j + 1] & 0xFE) == 0xF8,
+                       let f2 = parseFrameHeader(b, at: j, info: info),
+                       f2.sampleNumber == f1.sampleNumber + f1.blockSize {
+                        let storedCRC = be16(b, j - 2)
+                        if crc16(b, from: i, to: j - 2) == storedCRC {
+                            return (j, f2)
+                        }
+                    }
+                    j += 1
+                }
+                if atEOF, f1.sampleNumber + f1.blockSize == info.totalSamples, b.count - i >= 10 {
+                    let storedCRC = be16(b, b.count - 2)
+                    if crc16(b, from: i, to: b.count - 2) == storedCRC {
+                        return (b.count, nil)
+                    }
+                }
+                return nil
+            }
+
+            let firstScanLimit = min(b.count - 8, maxFrameBytes + 16)
+            var i = 0
+            while i < firstScanLimit {
+                if b[i] == 0xFF, (b[i + 1] & 0xFE) == 0xF8,
+                   let f1 = parseFrameHeader(b, at: i, info: info),
+                   let verified = verifyFrame(at: i, header: f1) {
+                    var bestOffset = i
+                    var bestSample = f1.sampleNumber
+                    var nextPos = verified.nextOffset
+                    var nextHdr = verified.nextHeader
+                    while let nh = nextHdr, nh.sampleNumber <= targetSample {
+                        bestOffset = nextPos
+                        bestSample = nh.sampleNumber
+                        guard let step = verifyFrame(at: nextPos, header: nh) else { break }
+                        nextPos = step.nextOffset
+                        nextHdr = step.nextHeader
+                    }
+                    return (bufferOrigin + UInt64(bestOffset), bestSample)
+                }
+                i += 1
+            }
+            return nil
+        }
+    }
+
+    private static func readExact(_ audio: DLNAAudioFile, at offset: UInt64, count: Int) async -> Data? {
+        guard count > 0, offset + UInt64(count) <= audio.length else { return nil }
+        var result = Data()
+        result.reserveCapacity(count)
+        var pos = offset
+        let end = offset + UInt64(count)
+        while pos < end {
+            guard let chunk = try? await audio.read(at: pos, count: Int(end - pos)), !chunk.isEmpty else { return nil }
+            result.append(chunk)
+            pos += UInt64(chunk.count)
+        }
+        return result
+    }
+
+    fileprivate static func prepare(from audio: DLNAAudioFile, targetSeconds: Double) async -> FLACStreamSlice? {
+        guard targetSeconds.isFinite, targetSeconds >= 1, audio.length >= 64 else { return nil }
+        guard let magic = await readExact(audio, at: 0, count: 4),
+              magic.elementsEqual([0x66, 0x4C, 0x61, 0x43]) else { return nil }
+
+        var pos: UInt64 = 4
+        var streamInfo: StreamInfo?
+        var seekPoints: [SeekPoint] = []
+        let metadataCap = min(audio.length, 16 * 1024 * 1024)
+
+        while pos + 4 <= metadataCap {
+            guard let hdr = await readExact(audio, at: pos, count: 4) else { return nil }
+            let isLast = (hdr[0] & 0x80) != 0
+            let blockType = hdr[0] & 0x7F
+            let blockLength = UInt64(hdr[1]) << 16 | UInt64(hdr[2]) << 8 | UInt64(hdr[3])
+            pos += 4
+            guard pos + blockLength <= audio.length else { return nil }
+
+            if blockType == 0, blockLength == 34 {
+                guard let body = await readExact(audio, at: pos, count: 34) else { return nil }
+                let parsed: StreamInfo? = body.withUnsafeBytes { raw in
+                    let b = raw.bindMemory(to: UInt8.self)
+                    let minBS = be16(b, 0)
+                    let maxBS = be16(b, 2)
+                    let maxFS = be24(b, 7)
+                    let packed = be64(b, 10)
+                    let sr = UInt32((packed >> 44) & 0xFFFFF)
+                    let ch = Int((packed >> 41) & 0x07) + 1
+                    let bps = Int((packed >> 36) & 0x1F) + 1
+                    let total = packed & ((UInt64(1) << 36) - 1)
+                    guard sr > 0, (1...8).contains(ch), (4...32).contains(bps), total > 0 else { return nil }
+                    return StreamInfo(raw: body, minBlockSize: minBS, maxBlockSize: maxBS,
+                                      maxFrameSize: maxFS, sampleRate: sr, channels: ch,
+                                      bitsPerSample: bps, totalSamples: total)
+                }
+                guard let parsed else { return nil }
+                streamInfo = parsed
+            } else if blockType == 3, blockLength > 0, blockLength % 18 == 0, blockLength <= 1_048_576 {
+                if let body = await readExact(audio, at: pos, count: Int(blockLength)) {
+                    body.withUnsafeBytes { raw in
+                        let b = raw.bindMemory(to: UInt8.self)
+                        var p = 0
+                        while p + 18 <= b.count {
+                            let sample = be64(b, p)
+                            let offset = be64(b, p + 8)
+                            let count = be16(b, p + 16)
+                            if sample != UInt64.max {
+                                seekPoints.append(SeekPoint(sampleNumber: sample, streamOffset: offset, frameSamples: count))
+                            }
+                            p += 18
+                        }
+                    }
+                }
+            }
+            pos += blockLength
+            if isLast { break }
+        }
+
+        guard let info = streamInfo else { return nil }
+        let firstFrameOffset = pos
+        guard firstFrameOffset < audio.length else { return nil }
+
+        let totalDuration = Double(info.totalSamples) / Double(info.sampleRate)
+        let targetSample = UInt64(max(0, targetSeconds) * Double(info.sampleRate))
+        guard targetSample < info.totalSamples,
+              info.totalSamples - targetSample >= UInt64(info.sampleRate) else { return nil }
+
+        let maxFrameBytes = min(max(Int(info.maxFrameSize), 65_536), 262_144)
+        let windowBytes = min(maxFrameBytes * 2 + 16_384, 262_144)
+
+        var lowByte = firstFrameOffset
+        var lowSample: UInt64 = 0
+        var highByte = audio.length
+        var highSample = info.totalSamples
+        for sp in seekPoints {
+            let fileOff = firstFrameOffset + sp.streamOffset
+            guard fileOff < audio.length else { continue }
+            if sp.sampleNumber <= targetSample, sp.sampleNumber >= lowSample {
+                lowSample = sp.sampleNumber
+                lowByte = fileOff
+            } else if sp.sampleNumber > targetSample, sp.sampleNumber < highSample {
+                highSample = sp.sampleNumber
+                highByte = fileOff
+            }
+        }
+
+        var best: (fileOffset: UInt64, sampleNumber: UInt64)?
+        let toleranceSamples = UInt64(info.sampleRate)
+
+        for iteration in 0..<6 {
+            guard lowByte < highByte else { break }
+            let guess: UInt64
+            if iteration == 0, lowSample > 0, targetSample - lowSample <= toleranceSamples {
+                guess = lowByte
+            } else {
+                let sampleSpan = max(UInt64(1), highSample > lowSample ? highSample - lowSample : 1)
+                let frac = min(1.0, max(0.0, Double(targetSample - min(targetSample, lowSample)) / Double(sampleSpan)))
+                let byteSpan = highByte - lowByte
+                let estimated = lowByte + UInt64(Double(byteSpan) * frac)
+                let back = UInt64(min(maxFrameBytes / 2, Int(estimated - lowByte)))
+                guess = max(lowByte, estimated - back)
+            }
+            let readLen = Int(min(UInt64(windowBytes), audio.length - guess))
+            guard readLen >= 16, let window = await readExact(audio, at: guess, count: readLen) else { break }
+            guard let found = findBestProvenFrame(in: window, bufferOrigin: guess, fileLength: audio.length,
+                                                  info: info, maxFrameBytes: maxFrameBytes, targetSample: targetSample) else {
+                break
+            }
+            if found.sampleNumber <= targetSample {
+                if best == nil || found.sampleNumber > best!.sampleNumber { best = found }
+                if targetSample - found.sampleNumber <= toleranceSamples { break }
+                if found.fileOffset <= lowByte { break }
+                lowByte = found.fileOffset
+                lowSample = found.sampleNumber
+            } else {
+                if found.fileOffset >= highByte { break }
+                highByte = found.fileOffset
+                highSample = found.sampleNumber
+            }
+        }
+
+        guard let chosen = best, chosen.fileOffset >= firstFrameOffset, chosen.sampleNumber < info.totalSamples else {
+            return nil
+        }
+
+        var newInfo = info.raw
+        let remainingSamples = info.totalSamples - chosen.sampleNumber
+        let origPacked: UInt64 = newInfo.withUnsafeBytes { be64($0.bindMemory(to: UInt8.self), 10) }
+        let mask36: UInt64 = (UInt64(1) << 36) - 1
+        let updatedPacked = (origPacked & ~mask36) | (remainingSamples & mask36)
+        for k in 0..<8 {
+            newInfo[10 + k] = UInt8((updatedPacked >> UInt64((7 - k) * 8)) & 0xFF)
+        }
+        for k in 18..<34 { newInfo[k] = 0 }
+
+        let chosenRelOffset = chosen.fileOffset - firstFrameOffset
+        let shiftedSeek = seekPoints.compactMap { sp -> SeekPoint? in
+            guard sp.sampleNumber >= chosen.sampleNumber, sp.streamOffset >= chosenRelOffset else { return nil }
+            return SeekPoint(sampleNumber: sp.sampleNumber - chosen.sampleNumber,
+                             streamOffset: sp.streamOffset - chosenRelOffset,
+                             frameSamples: sp.frameSamples)
+        }
+
+        var header = Data()
+        header.reserveCapacity(4 + 38 + (shiftedSeek.isEmpty ? 0 : 4 + shiftedSeek.count * 18))
+        header.append(contentsOf: [0x66, 0x4C, 0x61, 0x43])
+        header.append(contentsOf: [shiftedSeek.isEmpty ? 0x80 : 0x00, 0x00, 0x00, 34])
+        header.append(newInfo)
+        if !shiftedSeek.isEmpty {
+            let len = shiftedSeek.count * 18
+            header.append(contentsOf: [0x83, UInt8((len >> 16) & 0xFF), UInt8((len >> 8) & 0xFF), UInt8(len & 0xFF)])
+            for sp in shiftedSeek {
+                for k in 0..<8 { header.append(UInt8((sp.sampleNumber >> UInt64((7 - k) * 8)) & 0xFF)) }
+                for k in 0..<8 { header.append(UInt8((sp.streamOffset >> UInt64((7 - k) * 8)) & 0xFF)) }
+                header.append(UInt8((sp.frameSamples >> 8) & 0xFF))
+                header.append(UInt8(sp.frameSamples & 0xFF))
+            }
+        }
+
+        return FLACStreamSlice(
+            header: header,
+            bodyOffset: chosen.fileOffset,
+            startSeconds: Double(chosen.sampleNumber) / Double(info.sampleRate),
+            totalDuration: totalDuration
+        )
     }
 }

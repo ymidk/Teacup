@@ -247,7 +247,8 @@ extension Library {
             switch result {
             case .success(let confirmed):
                 self.dispatch(.startConfirmed(token: token, stream: confirmed.stream,
-                                              sample: confirmed.sample, resumed: confirmed.resumed))
+                                              sample: confirmed.sample, resumed: confirmed.resumed,
+                                              streamOffset: confirmed.streamOffset))
             case .failure(let error):
                 self.dispatch(.startFailed(token: token, message: error.localizedDescription))
             }

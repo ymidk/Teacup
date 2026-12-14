@@ -258,6 +258,8 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("dlnaSilentStallTransferTimeoutCheck") { try await dlnaSilentStallTransferTimeoutCheck(origin) },
             CheckCase("dlnaSilentStallStoppedCheck") { try await dlnaSilentStallStoppedCheck(origin) },
             CheckCase("dlnaDelayedNextArmCheck") { try await dlnaDelayedNextArmCheck(origin) },
+            CheckCase(parallel: "flacOffsetSliceCheck") { try await flacOffsetSliceCheck() },
+            CheckCase("dlnaOffsetResumeCheck") { try await dlnaOffsetResumeCheck(origin) },
             CheckCase(parallel: "equalizerTapSafetyCheck") { try equalizerTapSafetyCheck() },
             CheckCase(parallel: "collaborationCreditsCheck") { try collaborationCreditsCheck() },
             CheckCase(parallel: "collaborationLyricsCheck") { try await collaborationLyricsCheck() },
@@ -818,6 +820,7 @@ func release(_ origin: URL, route: String) async throws {
         let nextLoads: Int
         let pauses: Int
         let polls: Int
+        let seeks: Int
     }
 
     static func counts(_ origin: URL, route: String) async throws -> Counts {
@@ -1686,6 +1689,149 @@ func release(_ origin: URL, route: String) async throws {
         try require(armed && lateCounts.nextLoads == 1 && library.dlna.armed?.entry.track.id == second.id,
                     "Approaching the end of a DLNA track must prepare and arm SetNextAVTransportURI once.")
         print("DLNA delays next-track preparation and SetNextAVTransportURI until approaching track end.")
+    }
+
+    static func flacOffsetSliceCheck() async throws {
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        let resource = DLNAResource(source: flac, contentType: "audio/flac", suffix: "flac")
+        let target = 13.5
+        let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1", resumeAt: target)
+        defer { relay.stop() }
+        try require(relay.startOffset >= 12.5 && relay.startOffset <= target,
+                    "FLAC slice must start at a frame boundary at or just before \(target)s, got \(relay.startOffset)s.")
+        try require(relay.byteCount < relay.sourceByteCount && relay.byteCount > 0,
+                    "Sliced FLAC relay must serve fewer bytes than the original file.")
+
+        let streamURL = try await relay.start()
+        let (slicedData, response) = try await URLSession.shared.data(from: streamURL)
+        let http = response as? HTTPURLResponse
+        try require(http?.statusCode == 200 && UInt64(slicedData.count) == relay.byteCount,
+                    "Sliced FLAC HTTP response must match relay.byteCount.")
+
+        // Also verify HTTP Range 206 across the header/body boundary.
+        var rangeReq = URLRequest(url: streamURL)
+        rangeReq.setValue("bytes=0-127", forHTTPHeaderField: "Range")
+        let (partialData, partialResp) = try await URLSession.shared.data(for: rangeReq)
+        try require((partialResp as? HTTPURLResponse)?.statusCode == 206 && partialData == slicedData.prefix(128),
+                    "Sliced FLAC Range 206 across header/body boundary must match full GET bytes.")
+
+        // Verify macOS CoreAudio / AVAssetReader decodes the sliced FLAC cleanly with exact remaining duration.
+        let tempURL = flac.deletingLastPathComponent().appendingPathComponent("sliced-decode-check.flac")
+        try slicedData.write(to: tempURL, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let asset = AVURLAsset(url: tempURL)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard let audioTrack = tracks.first else { throw CheckFailure("Sliced FLAC had no decodable audio track.") }
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ])
+        reader.add(output)
+        try require(reader.startReading(), "AVAssetReader failed to start reading sliced FLAC.")
+        var totalDecodedBytes = 0
+        while let sampleBuffer = output.copyNextSampleBuffer() {
+            if let block = CMSampleBufferGetDataBuffer(sampleBuffer) {
+                totalDecodedBytes += CMBlockBufferGetDataLength(block)
+            }
+        }
+        try require(reader.status == .completed,
+                    "AVAssetReader failed decoding sliced FLAC: \(String(describing: reader.error)).")
+        let decodedSeconds = Double(totalDecodedBytes) / (44_100.0 * 4.0)
+        let expectedRemaining = 27.0 - relay.startOffset
+        try require(abs(decodedSeconds - expectedRemaining) < 0.05,
+                    "Decoded sliced FLAC duration \(decodedSeconds)s != expected \(expectedRemaining)s.")
+        print("FLAC frame-boundary slice decodes bit-accurately with exact remaining duration.")
+    }
+
+    @MainActor static func dlnaOffsetResumeCheck(_ origin: URL) async throws {
+        let suiteName = "local.teacup.offset-resume-fixture"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw CheckFailure("No fixture preferences available.")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        // 1. Option (a): Real FLAC resume via frame-boundary slice (ZERO Seek SOAP calls!).
+        do {
+            let route = "flac-slice-resume"
+            let testClock = TestClock()
+            let receiver = try await renderer(origin, route: route)
+            let library = Library(settings: Settings(defaults: defaults), clock: testClock)
+            defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+            let track = Track(id: flac.absoluteString, title: "Sliced FLAC", duration: 27)
+            library.files = [track]
+            library.addDiscoveredOutput(receiver)
+            library.play([track])
+            let macReady = try await waitUntil(timeout: .seconds(4)) { library.playing }
+            try require(macReady, "Must start on Mac before seeking and switching to DLNA.")
+            library.seek(12)
+            _ = try await waitUntil(timeout: .seconds(4)) { !library.playback.isLocalSeeking }
+
+            library.selectOutput(receiver)
+            let resumedOnDLNA = try await drive(testClock, origin: origin, route: route) {
+                library.renderer == receiver && library.playing && !library.outputBusy
+            }
+            let c1 = try await counts(origin, route: route)
+            let offset = library.dlna.relay?.startOffset ?? 0
+            try require(resumedOnDLNA && c1.loads == 1 && c1.plays == 1 && c1.seeks == 0
+                        && offset >= 11 && offset <= 12.5 && library.position >= 12,
+                        "FLAC resume on DLNA must use offset slice with 0 Seek calls (seeks=\(c1.seeks), offset=\(offset), pos=\(library.position)).")
+
+            // Forward seek (>= streamOffset) sends a relative Seek to the receiver and maps back to true position.
+            library.seek(20)
+            let soughtForward = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(6)) {
+                !library.outputBusy && library.expectedSeekPosition == nil && library.position >= 19
+            }
+            let c2 = try await counts(origin, route: route)
+            try require(soughtForward && c2.seeks == 1 && c2.loads == 1,
+                        "Forward seek on sliced stream must send 1 relative Seek without reloading (seeks=\(c2.seeks), loads=\(c2.loads)).")
+
+            // Backward seek (< streamOffset) restarts cleanly via a fresh FLAC slice at 3s with NO extra Seek call.
+            library.seek(3)
+            let soughtBack = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(8)) {
+                library.playing && !library.outputBusy && library.position < 8
+            }
+            let c3 = try await counts(origin, route: route)
+            let newOffset = library.dlna.relay?.startOffset ?? 0
+            try require(soughtBack && c3.loads == 2 && c3.seeks == 1 && newOffset >= 2 && newOffset <= 3.5,
+                        "Backward seek before slice start must re-slice cleanly without Seek (loads=\(c3.loads), seeks=\(c3.seeks), offset=\(newOffset)).")
+        }
+
+        // 2. Option (b) fallback: Non-FLAC / unslicable file uses pre-Play Seek if accepted,
+        // and falls back cleanly to post-Play Seek if rejected with UPnP 701.
+        let fakeAudio = URL(fileURLWithPath: CommandLine.arguments[2])
+        for (route, expectedSeeks) in [("pre-seek", 1), ("reject-pre-seek", 2)] {
+            defaults.removePersistentDomain(forName: suiteName)
+            let testClock = TestClock()
+            let receiver = try await renderer(origin, route: route)
+            let library = Library(settings: Settings(defaults: defaults), clock: testClock)
+            defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+            let track = Track(id: fakeAudio.absoluteString, title: "Fallback Track", duration: 30)
+            library.files = [track]
+            library.addDiscoveredOutput(receiver)
+            library.selectOutput(receiver)
+            // Restore paused at 12s then press Play to trigger resumeAt = 12s on unslicable audio.
+            let entry = PlaybackQueue.Entry(track: track)
+            var q = PlaybackQueue()
+            _ = q.replace(with: [track], startingAt: 0, shuffle: false)
+            library.dispatch(.restoreCheckpoint(PlaybackCheckpoint(queue: q, serverID: nil, position: 12, repeatMode: .off, shuffle: false)))
+            _ = entry
+            library.toggle()
+            let started = try await drive(testClock, origin: origin, route: route) {
+                library.playing && !library.outputBusy
+            }
+            let c = try await counts(origin, route: route)
+            try require(started && c.loads == 1 && c.plays == 1 && c.seeks == expectedSeeks && library.position >= 12,
+                        "Fallback resume (\(route)) expected seeks=\(expectedSeeks), got seeks=\(c.seeks), pos=\(library.position).")
+        }
+        print("DLNA resume uses FLAC offset slicing (0 seeks) and pre-Play Seek fallback cleanly.")
     }
 
     static func equalizerTapSafetyCheck() throws {

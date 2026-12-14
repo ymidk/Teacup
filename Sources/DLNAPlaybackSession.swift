@@ -54,6 +54,7 @@ import OSLog
         let sample: DLNAPlaybackSample
         let resumed: Bool
         let stream: URL
+        var streamOffset: Double = 0
     }
 
     @MainActor final class Upcoming {
@@ -141,18 +142,20 @@ import OSLog
             let prepareAudio = Task { () async throws -> (DLNARelay, URL) in
                 let audio: DLNARelay
                 if let prepared, let prefetched = await prepared.task?.value {
-                    if prepared.stream != nil {
+                    if prepared.stream != nil || resumeAt >= 1 {
                         defer { prefetched.stop() }
-                        audio = try prefetched.freshListener()
+                        audio = try await prefetched.freshListener(resumeAt: resumeAt)
                     } else {
                         audio = prefetched
                     }
                 } else {
                     #if TEACUP_TEST
                     audio = try await DLNARelay.prepare(resource: resource, peer: device.address,
+                                                        resumeAt: resumeAt,
                                                         stallLimit: self.relayStallLimit, clock: self.clock)
                     #else
-                    audio = try await DLNARelay.prepare(resource: resource, peer: device.address, clock: self.clock)
+                    audio = try await DLNARelay.prepare(resource: resource, peer: device.address,
+                                                        resumeAt: resumeAt, clock: self.clock)
                     #endif
                 }
                 if Task.isCancelled { audio.stop(); throw CancellationError() }
@@ -196,8 +199,14 @@ import OSLog
                         stream, mime: resource.mime, title: entry.track.title,
                         artist: entry.track.artist, relay: audio, wokeAt: wakeStarted, clock: clock
                     ) { submitted = true }
-                    let (sample, resumed) = try await device.resumePlayback(stream, from: started, at: resumeAt, clock: clock)
-                    result = Started(sample: sample, resumed: resumed, stream: stream)
+                    if audio.startOffset > 0 {
+                        let effectiveOffset = (started.position ?? 0) < max(1, audio.startOffset - 2)
+                            ? audio.startOffset : 0
+                        result = Started(sample: started, resumed: true, stream: stream, streamOffset: effectiveOffset)
+                    } else {
+                        let (sample, resumed) = try await device.resumePlayback(stream, from: started, at: resumeAt, clock: clock)
+                        result = Started(sample: sample, resumed: resumed, stream: stream)
+                    }
                 } else {
                     submitted = true
                     let confirmed = try await device.startPlayback(
@@ -209,7 +218,8 @@ import OSLog
                         throw CancellationError()
                     }
                     if confirmed.relay !== audio { audio.stop(); relay = confirmed.relay }
-                    result = Started(sample: confirmed.sample, resumed: confirmed.resumed, stream: confirmed.stream)
+                    result = Started(sample: confirmed.sample, resumed: confirmed.resumed,
+                                     stream: confirmed.stream, streamOffset: confirmed.streamOffset)
                 }
                 try Task.checkCancellation()
                 lastConfirmedAwake = clock.now

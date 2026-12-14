@@ -24,10 +24,11 @@ class Renderer:
     def __init__(self):
         self.lock = threading.Lock()
         self.gate = threading.Event()
-        self.loads = self.plays = self.stops = self.next_loads = self.pauses = self.polls = 0
+        self.loads = self.plays = self.stops = self.next_loads = self.pauses = self.polls = self.seeks = 0
         self.uri = "http://127.0.0.1/previous-track"
         self.started = None
         self.virtual_offset = 0.0
+        self.pre_seek_offset = None
         self.next_uri = None
         self.provisional_play = False
         self.report_false_start = False
@@ -104,6 +105,7 @@ class Renderer:
                 self.uri = fields["CurrentURI"]
                 self.started = None
                 self.virtual_offset = 0.0
+                self.pre_seek_offset = None
                 self.provisional_play = False
                 self.paused = False
                 self.frozen_position = None
@@ -131,19 +133,29 @@ class Renderer:
                     return ("none", 0), {}
                 self.paused = False
                 self.started = time.monotonic()
-                self.virtual_offset = 0.0
+                if self.pre_seek_offset is not None:
+                    self.virtual_offset = self.pre_seek_offset
+                    self.pre_seek_offset = None
+                else:
+                    self.virtual_offset = 0.0
                 if mode == "lost-reply" and self.plays == 1:
                     return ("sleep", 0.4), {}
                 if mode in SILENT_STALL_CASES and self.loads == 1:
                     return ("stream-stall", self.uri), {}
             elif action == "Seek":
+                self.seeks += 1
+                if mode == "reject-pre-seek" and self.started is None:
+                    return ("none", 0), {"errorCode": "701"}
                 target = fields.get("Target", "")
                 parts = target.split(":")
                 if len(parts) == 3:
                     try:
                         seconds = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
-                        self.started = time.monotonic()
-                        self.virtual_offset = seconds
+                        if self.started is None:
+                            self.pre_seek_offset = seconds
+                        else:
+                            self.started = time.monotonic()
+                            self.virtual_offset = seconds
                     except ValueError:
                         pass
             elif action == "Pause":
@@ -157,6 +169,7 @@ class Renderer:
                 self.stops += 1
                 self.started = None
                 self.virtual_offset = 0.0
+                self.pre_seek_offset = None
                 self.frozen_position = None
                 self.stalled_state = None
                 self.stalled_uri = None
@@ -210,7 +223,7 @@ class Renderer:
 
     def counts(self):
         with self.lock:
-            return {"loads": self.loads, "plays": self.plays, "stops": self.stops, "playedOld": self.played_old, "nextLoads": self.next_loads, "pauses": self.pauses, "polls": self.polls}
+            return {"loads": self.loads, "plays": self.plays, "stops": self.stops, "playedOld": self.played_old, "nextLoads": self.next_loads, "pauses": self.pauses, "polls": self.polls, "seeks": self.seeks}
 
 
 class DenonTelnetStub:
@@ -277,7 +290,7 @@ class DenonTelnetStub:
 
 class Fixture(BaseHTTPRequestHandler):
     denon_telnet = DenonTelnetStub()
-    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "end-clock-reset-silence", "denon-wake", "switch-loop", "delayed-arm", *CANCELLATION_CASES, *SILENT_STALL_CASES)}
+    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "end-clock-reset-silence", "denon-wake", "switch-loop", "delayed-arm", "flac-slice-resume", "pre-seek", "reject-pre-seek", *CANCELLATION_CASES, *SILENT_STALL_CASES)}
 
     def log_message(self, *_):
         pass

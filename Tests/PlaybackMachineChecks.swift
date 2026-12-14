@@ -10,6 +10,7 @@ enum PlaybackMachineChecks {
         CheckCase(parallel: "playbackMachineMacTrackEndProperty") { try macNaturalEndProperty() },
         CheckCase(parallel: "playbackMachineStalledPlayingProperty") { try stalledPlayingProperty() },
         CheckCase(parallel: "playbackMachineNextArmTimingProperty") { try nextArmTimingProperty() },
+        CheckCase(parallel: "playbackMachineOffsetStreamProperty") { try offsetStreamProperty() },
     ]
 
     // MARK: - Shared Helpers & Invariant Oracle
@@ -1188,6 +1189,117 @@ enum PlaybackMachineChecks {
             let macEffects = reduce(&macState, .request(.catalog([t1, t2], index: 0, openQueue: false)), now: now)
             let macPrepared = macEffects.contains { if case .prepareNext(let e) = $0 { return e?.track.id == t2.id }; return false }
             try require(macPrepared, "Mac output must continue preparing the next track immediately.")
+        }
+    }
+
+    // MARK: - 9. Offset Stream Position, Seek, ListenTracker, and Interrupt Mapping Property (Issue C)
+
+    private struct OffsetCase: Sendable, CustomStringConvertible {
+        let streamOffset: Int
+        let extraLength: Int
+        let advanceSeconds: Int
+        let forwardSeekDelta: Int
+        let backSeekTarget: Int
+
+        var description: String {
+            "offset=\(streamOffset)s, len=\(streamOffset + extraLength)s, adv=\(advanceSeconds)s, fwd=+\(forwardSeekDelta)s, back=\(backSeekTarget)s"
+        }
+    }
+
+    static func offsetStreamProperty() throws {
+        let gen = Gen.zip(
+            Gen.int(in: 10...120),
+            Gen.int(in: 40...120),
+            Gen.int(in: 5...20),
+            Gen.int(in: 5...25),
+            Gen.int(in: 0...9)
+        ).map {
+            OffsetCase(streamOffset: $0, extraLength: $1, advanceSeconds: $2,
+                       forwardSeekDelta: $3, backSeekTarget: $4)
+        }
+
+        try forAll("playbackMachineOffsetStreamProperty", iterations: 200, gen) { c in
+            let fullLength = Double(c.streamOffset + c.extraLength)
+            let offset = Double(c.streamOffset)
+            let slicedDur = Double(c.extraLength)
+            let track = Track(id: "offset-track", title: "Offset Track", duration: fullLength)
+
+            var state = PlaybackState()
+            var now = ContinuousClock.now
+            _ = reduce(&state, .selectOutput(denonDLNA, prewake: false, hasPendingCleanup: false, playedOnPrevious: false), now: now)
+            _ = reduce(&state, .request(.catalog([track], index: 0, openQueue: false)), now: now)
+            guard let token = state.activeToken else { throw CheckFailure("Expected starting token.") }
+
+            // Receiver reports slice-relative RelTime = 1s and sliced TrackDuration.
+            let startSample = DLNAPlaybackSample(state: "PLAYING", trackURI: streamA.absoluteString,
+                                                 position: 1, duration: slicedDur, sampledAt: now)
+            let startFx = reduce(&state, .startConfirmed(token: token, stream: streamA, sample: startSample,
+                                                         resumed: true, streamOffset: offset), now: now)
+            try assertInvariants(state, effects: startFx, context: "offset startConfirmed")
+            try require(abs(state.position - (offset + 1)) < 0.001 && abs(state.length - fullLength) < 0.001,
+                        "startConfirmed with streamOffset must map position to \(offset + 1) and preserve length \(fullLength).")
+            // Skipped 0..<offset must NOT count as listened time or trigger scrobble!
+            let prematureScrobble = startFx.contains { if case .scrobbleListen = $0 { return true }; return false }
+            try require(!prematureScrobble, "Resuming via streamOffset must not scrobble skipped prefix.")
+
+            // Advance real playback; verify true position mapping and ListenTracker accumulation.
+            for step in 2...c.advanceSeconds {
+                now = now.advanced(by: .seconds(1))
+                let s = DLNAPlaybackSample(state: "PLAYING", trackURI: streamA.absoluteString,
+                                           position: Double(step), duration: slicedDur, sampledAt: now)
+                let fx = reduce(&state, .outputSampled(token: token, sample: s, armedEntry: nil, armedStream: nil, hasQueueUpdate: false), now: now)
+                try assertInvariants(state, effects: fx, context: "offset advance \(step)")
+                try require(abs(state.position - (offset + Double(step))) < 0.001 && abs(state.length - fullLength) < 0.001,
+                            "Advancing sample on offset stream must map to true position and full length.")
+            }
+
+            // Forward seek (>= streamOffset) must send receiver-relative seek target (target - offset).
+            let fwdTarget = min(fullLength - 5, offset + Double(c.advanceSeconds + c.forwardSeekDelta))
+            let fwdFx = reduce(&state, .seek(fwdTarget), now: now)
+            try assertInvariants(state, effects: fwdFx, context: "offset forward seek")
+            let sentRelativeSeek = fwdFx.contains { effect in
+                if case .sendOutputCommand(_, _, .seek(let rawTarget)) = effect {
+                    return abs(rawTarget - (fwdTarget - offset)) < 0.001
+                }
+                return false
+            }
+            try require(sentRelativeSeek && abs(state.position - fwdTarget) < 0.001,
+                        "Forward seek on offset stream must send relative target \(fwdTarget - offset) while state.position == \(fwdTarget).")
+            if case .active(let s) = state.phase, let cmd = s.pendingCommand {
+                _ = reduce(&state, .commandSucceeded(token: token, commandToken: cmd.token), now: now)
+            }
+            now = now.advanced(by: .seconds(1))
+            let settledSample = DLNAPlaybackSample(state: "PLAYING", trackURI: streamA.absoluteString,
+                                                   position: fwdTarget - offset, duration: slicedDur, sampledAt: now)
+            _ = reduce(&state, .outputSampled(token: token, sample: settledSample, armedEntry: nil, armedStream: nil, hasQueueUpdate: false), now: now)
+            try require(state.expectedSeekPosition == nil && abs(state.position - fwdTarget) < 0.001,
+                        "Forward seek must settle when receiver reports relative position \(fwdTarget - offset).")
+
+            // Mid-track STOPPED must interrupt at true position (not raw receiver RelTime).
+            var stopState = state
+            var stopNow = now
+            for _ in 0..<2 {
+                stopNow = stopNow.advanced(by: .seconds(1))
+                let stopped = DLNAPlaybackSample(state: "STOPPED", trackURI: streamA.absoluteString,
+                                                 position: fwdTarget - offset, duration: slicedDur, sampledAt: stopNow)
+                _ = reduce(&stopState, .outputSampled(token: token, sample: stopped, armedEntry: nil, armedStream: nil, hasQueueUpdate: false), now: stopNow)
+            }
+            try require(!stopState.isPlaying && stopState.interruptedPosition.map { abs($0 - fwdTarget) < 0.001 } == true,
+                        "STOPPED on offset stream must interrupt at true position \(fwdTarget), got \(String(describing: stopState.interruptedPosition)).")
+
+            // Backward seek (< streamOffset) while playing must restart via .startOutput(resumeAt: backTarget), NOT .seek.
+            let backTarget = Double(c.backSeekTarget)
+            let backFx = reduce(&state, .seek(backTarget), now: now)
+            try assertInvariants(state, effects: backFx, context: "offset backward seek")
+            let restartedAtBack = backFx.contains { effect in
+                if case .startOutput(_, _, let resumeAt, true, nil) = effect {
+                    return abs(resumeAt - backTarget) < 0.001
+                }
+                return false
+            }
+            let sentSeekCmd = backFx.contains { if case .sendOutputCommand(_, _, .seek) = $0 { return true }; return false }
+            try require(restartedAtBack && !sentSeekCmd,
+                        "Backward seek before streamOffset must restart via startOutput(resumeAt: \(backTarget)) without UPnP Seek.")
         }
     }
 }
