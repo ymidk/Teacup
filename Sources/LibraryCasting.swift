@@ -31,6 +31,12 @@ extension Library {
         observe(NSWorkspace.screensDidWakeNotification) { $0.systemDidWake(displayAwake: true) }
     }
 
+    func clearSleepPause() {
+        sleepResume?.cancel()
+        sleepResume = nil
+        sleepPause = nil
+    }
+
     func systemWillSleep() {
         PlaybackDiagnostics.shared.record(.systemSleep, stream: dlna.relay?.traceID)
         sleepResume?.cancel()
@@ -178,6 +184,7 @@ extension Library {
     }
 
     func activateOutput(_ destination: DLNARenderer?, prewake: Bool) {
+        clearSleepPause()
         let wasPreparing = preparingCast
         cancelCast()
         dlna.resetWake()

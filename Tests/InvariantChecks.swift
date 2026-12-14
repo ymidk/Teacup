@@ -1557,5 +1557,168 @@ enum InvariantChecks {
                         "Adopting trackB at 1.0s must never scrobble trackB using trackA's ListenTracker.")
             try assertLibraryInvariants(library, context: "after adoptReceiverTrack")
         }
+
+        // Counterexample 6b: manual toggle() or switching output to Mac after systemWillSleep()
+        // must clear sleepPause so a later systemDidWake(displayAwake: true) cannot resume playback
+        // or leave sleepPause != nil while renderer == nil.
+        do {
+            let library = Library(clock: clock)
+            defer { library.selectOutput(nil); library.stopRelay(); library.clearNextCast() }
+            library.addDiscoveredOutput(device)
+            library.selectOutput(device)
+            let localTrack = Track(id: file.absoluteString, title: "Sleep Track", duration: 30)
+            library.files = [localTrack]
+            library.play(library.files)
+            let started = try await drive(clock) { library.playing && !library.outputBusy }
+            try require(started, "Track must be playing on DLNA before systemWillSleep.")
+            try assertLibraryInvariants(library, context: "before systemWillSleep")
+
+            library.systemWillSleep()
+            try require(!library.playing && library.sleepPause != nil, "systemWillSleep must pause and record sleepPause.")
+            try assertLibraryInvariants(library, allowSleepWakeLockReleased: true, context: "after systemWillSleep")
+
+            // User manually resumes and then manually pauses before screensDidWake arrives.
+            library.toggle()
+            let resumed = try await drive(clock) { library.playing && !library.outputBusy }
+            try require(resumed, "Manual toggle() should resume.")
+            library.toggle()
+            let repaused = try await drive(clock) { !library.playing && !library.outputBusy }
+            try require(repaused, "Second manual toggle() should pause.")
+            try require(library.sleepPause == nil, "Manual toggle() must clear sleepPause.")
+
+            // A subsequent systemDidWake(displayAwake: true) must NOT unpause the manually paused track.
+            library.systemDidWake(displayAwake: true)
+            await clock.advance(by: .seconds(5))
+            try require(!library.playing, "Wake notification must not unpause a track the user manually paused.")
+
+            // Also verify switching output to Mac clears sleepPause (invariant: renderer == nil => sleepPause == nil).
+            library.toggle()
+            _ = try await drive(clock) { library.playing && !library.outputBusy }
+            library.systemWillSleep()
+            try require(library.sleepPause != nil, "Second sleep must set sleepPause.")
+            library.selectOutput(nil)
+            let switchedToMac = try await drive(clock) { library.renderer == nil && !library.outputBusy }
+            try require(switchedToMac, "Should switch back to Mac output.")
+            try assertLibraryInvariants(library, context: "after switching from DLNA sleepPause to Mac")
+        }
+
+        // Expected transport/seek state & revert invariants, deferred skip counting, and
+        // seeded randomized Library playback walk (50 operations across DLNA & Mac).
+        do {
+            let library = Library(clock: clock)
+            defer { library.selectOutput(nil); library.stopRelay(); library.clearNextCast() }
+            library.autoplayEnabled = false
+            let t1 = Track(id: file.absoluteString, title: "One", duration: 30)
+            let t2 = Track(id: file.absoluteString + "#2", title: "Two", duration: 30)
+            let t3 = Track(id: file.absoluteString + "#3", title: "Three", duration: 30)
+            library.files = [t1, t2, t3]
+            library.addDiscoveredOutput(device)
+            library.selectOutput(device)
+            library.play([t1, t2, t3])
+            try require(library.preparingCast && library.outputBusy && !library.playing,
+                        "Immediately after DLNA play, preparingCast & outputBusy must hold.")
+            try assertLibraryInvariants(library, context: "during preparingCast")
+            let started = try await drive(clock) { library.playing && !library.outputBusy }
+            try require(started, "Track 1 should start playing on DLNA.")
+            try assertLibraryInvariants(library, context: "playing track 1")
+
+            // Pause failure must revert playing=true and clear expectedTransportState.
+            fakeServer.lock.withLock { fakeServer.state.failPause = true }
+            library.toggle()
+            try require(library.outputBusy && library.outputCommandQuiet && library.deferringPlaybackRequests
+                        && library.expectedTransportState?.playing == false,
+                        "Optimistic DLNA Pause must set outputBusy, outputCommandQuiet, deferring, and expectedTransportState.")
+            try assertLibraryInvariants(library, context: "mid-Pause command")
+            let pauseReverted = try await drive(clock) { !library.outputBusy }
+            fakeServer.lock.withLock { fakeServer.state.failPause = false }
+            try require(pauseReverted && library.playing && library.expectedTransportState == nil,
+                        "Failed DLNA Pause must revert playing=true and clear expectedTransportState.")
+            try assertLibraryInvariants(library, context: "after Pause revert")
+
+            // Seek failure must revert position and clear expectedSeekPosition.
+            let posBeforeSeek = library.position
+            fakeServer.lock.withLock { fakeServer.state.failSeek = true }
+            library.seek(18)
+            try require(library.outputBusy && library.expectedSeekPosition?.target == 18,
+                        "Optimistic DLNA Seek must set expectedSeekPosition.")
+            try assertLibraryInvariants(library, context: "mid-Seek command")
+            let seekReverted = try await drive(clock) { !library.outputBusy }
+            fakeServer.lock.withLock { fakeServer.state.failSeek = false }
+            try require(seekReverted && library.position == posBeforeSeek && library.expectedSeekPosition == nil,
+                        "Failed DLNA Seek must revert position and clear expectedSeekPosition.")
+            try assertLibraryInvariants(library, context: "after Seek revert")
+
+            // Deferred rapid skip accumulation: gate SetNextAVTransportURI so deferringPlaybackRequests == true,
+            // press next() twice -> pendingSkipCount advances to 2 and lands on Track 3!
+            library.dlna.clearUpcoming()
+            library.dlna.prepareUpcoming(library.queue[1], resource: fileResource, device: device)
+            _ = try await waitUntil(timeout: .seconds(5)) { library.dlna.hasQueueUpdate }
+            let nextLoadsBefore = fakeServer.lock.withLock { () -> Int in
+                fakeServer.state.gateNextLoad = true
+                return fakeServer.state.nextLoads
+            }
+            let queueUpdateTask = Task { @MainActor in await library.updateReceiverQueue(device) }
+            let hitGate = try await waitUntil(timeout: .seconds(5)) {
+                fakeServer.lock.withLock { fakeServer.state.nextLoads > nextLoadsBefore }
+            }
+            try require(hitGate && library.deferringPlaybackRequests && library.outputBusy && library.canRequestPlayback,
+                        "updateReceiverQueue must set deferringPlaybackRequests & outputBusy.")
+            try assertLibraryInvariants(library, context: "during updateReceiverQueue")
+            library.next()
+            try require(library.canAdvance, "After 1st deferred skip, Track 3 should still be reachable.")
+            library.next()
+            try require(!library.canAdvance, "After 2nd deferred skip (at tail of 3-track queue with repeat off), canAdvance must be false.")
+            fakeServer.releaseGate()
+            await queueUpdateTask.value
+            let landedOnThird = try await drive(clock) {
+                library.current?.id == t3.id && library.playing && !library.outputBusy
+            }
+            try require(landedOnThird && !library.deferringPlaybackRequests && library.pendingPlaybackRequest == nil,
+                        "Two deferred skips must land cleanly on Track 3.")
+            try assertLibraryInvariants(library, context: "after deferred double skip")
+
+            // Seeded randomized Library playback walk (50 operations mixing DLNA & Mac controls).
+            let seed: UInt64 = 0x51A7_B006_2026_0006
+            var rng = SplitMix64(seed: seed)
+            let tracks = [t1, t2, t3]
+            for step in 0..<50 {
+                let ctx = "seed=\(seed) step=\(step)"
+                switch rng.nextInt(in: 0...9) {
+                case 0:
+                    let idx = rng.nextInt(in: 0...2)
+                    library.play(tracks, at: idx)
+                case 1:
+                    library.toggle()
+                case 2:
+                    library.seek(rng.nextDouble(in: -5...35))
+                case 3:
+                    library.next()
+                case 4:
+                    library.previous()
+                case 5:
+                    library.enqueue([tracks[rng.nextInt(in: 0...2)]], next: rng.nextBool())
+                case 6:
+                    library.clearUpcomingQueue()
+                case 7:
+                    library.cycleRepeat()
+                case 8:
+                    library.toggleShuffle()
+                default:
+                    if library.canSelectOutput {
+                        if library.renderer == nil {
+                            library.addDiscoveredOutput(device)
+                            library.selectOutput(device)
+                        } else {
+                            library.selectOutput(nil)
+                        }
+                    }
+                }
+                try assertLibraryInvariants(library, context: "\(ctx) immediate")
+                if library.outputBusy {
+                    _ = try await drive(clock, maxVirtual: .seconds(4)) { !library.outputBusy }
+                }
+                try assertLibraryInvariants(library, context: "\(ctx) settled")
+            }
+        }
     }
 }

@@ -1043,6 +1043,7 @@ import UniformTypeIdentifiers
 
     private func clearRemotePlayback() {
         guard queue.contains(where: { $0.track.localURL == nil }) else { return }
+        clearSleepPause()
         resetAutoplay()
         clearNextCast()
         stopRelay()
@@ -1210,6 +1211,7 @@ import UniformTypeIdentifiers
 
     private func start(_ entry: PlaybackQueue.Entry, url: URL) {
         guard playbackQueue.select(entry.id) else { return }
+        clearSleepPause()
         recordedCurrentTrack = false
         listenTracker = ListenTracker()
         waitingForAutoplay = false
@@ -1441,8 +1443,7 @@ import UniformTypeIdentifiers
     }
 
     func toggle() {
-        sleepResume?.cancel()
-        sleepResume = nil
+        clearSleepPause()
         if preparingCast { cancelCast(); return }
         guard canStartPlayback else { return }
         guard let current else {
@@ -1543,6 +1544,7 @@ import UniformTypeIdentifiers
 
     func finishTrack() {
         guard playbackQueue.currentID != nil else { return }
+        clearSleepPause()
         if canStartPlayback, nextPlaybackEntry(automatic: true) != nil {
             advanceQueue(automatic: true)
             return
