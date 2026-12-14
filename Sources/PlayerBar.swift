@@ -158,9 +158,18 @@ struct AirPlayPicker: NSViewRepresentable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var enabled
     @FocusState private var focused: Bool
+    @State private var pointerFocused = false
     @State private var hovered = false
     @State private var dragging = false
     @State private var position = 0.0
+
+    nonisolated static func visualState(
+        enabled: Bool, hovered: Bool, dragging: Bool, focused: Bool, pointerFocused: Bool
+    ) -> (halo: Bool, focusRing: Bool) {
+        guard enabled else { return (false, false) }
+        let keyboardFocused = focused && !pointerFocused
+        return (halo: hovered || dragging || keyboardFocused, focusRing: keyboardFocused)
+    }
 
     private func clamped(_ input: Double) -> Double { min(range.upperBound, max(range.lowerBound, input)) }
 
@@ -169,24 +178,25 @@ struct AirPlayPicker: NSViewRepresentable {
             let inset = 6.0, width = max(1, geometry.size.width - inset * 2), span = range.upperBound - range.lowerBound
             let fraction = (clamped(position) - range.lowerBound) / span
             let base = neutral.map { (clamped($0) - range.lowerBound) / span } ?? 0
-            let active = enabled && (hovered || focused || dragging)
+            let visuals = Self.visualState(enabled: enabled, hovered: hovered, dragging: dragging,
+                                           focused: focused, pointerFocused: pointerFocused)
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.15)).frame(width: width, height: 3).offset(x: inset)
                 Capsule().fill(selection).frame(width: width * abs(fraction - base), height: 3)
                     .offset(x: inset + width * min(fraction, base))
-                Circle().fill(selection.opacity(active ? 0.25 : 0))
-                    .overlay { if focused { Circle().stroke(selection, lineWidth: 2) } }
+                Circle().fill(selection.opacity(visuals.halo ? 0.25 : 0))
+                    .overlay { if visuals.focusRing { Circle().stroke(selection, lineWidth: 2) } }
                     .frame(width: 18, height: 18).offset(x: inset + width * fraction - 9)
                 Circle().fill(selection).frame(width: 10, height: 10).offset(x: inset + width * fraction - 5)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .opacity(enabled ? 1 : 0.40).contentShape(Rectangle())
             .onHover { hovered = $0 }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: active)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: visuals.halo)
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { change in
                     guard enabled else { return }
-                    if !dragging { focused = true; dragging = true; onEditingChanged(true) }
+                    if !dragging { pointerFocused = true; focused = true; dragging = true; onEditingChanged(true) }
                     let target = clamped(range.lowerBound + (change.location.x - inset) / width * span)
                     position = target; value = target
                 }
@@ -196,6 +206,7 @@ struct AirPlayPicker: NSViewRepresentable {
                 })
         }
         .frame(height: 19).focusable().focused($focused).focusEffectDisabled()
+        .onChange(of: focused) { _, isFocused in if !isFocused { pointerFocused = false } }
         .onKeyPress(.leftArrow) { adjust(-step) }.onKeyPress(.downArrow) { adjust(-step) }
         .onKeyPress(.rightArrow) { adjust(step) }.onKeyPress(.upArrow) { adjust(step) }
         .accessibilityRepresentation { Slider(value: $value, in: range, step: step).accessibilityLabel(label) }
@@ -207,6 +218,7 @@ struct AirPlayPicker: NSViewRepresentable {
 
     private func adjust(_ amount: Double) -> KeyPress.Result {
         guard enabled else { return .ignored }
+        pointerFocused = false
         value = clamped(value + amount)
         return .handled
     }

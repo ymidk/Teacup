@@ -256,6 +256,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase(parallel: "equalizerTapSafetyCheck") { try equalizerTapSafetyCheck() },
             CheckCase(parallel: "collaborationCreditsCheck") { try collaborationCreditsCheck() },
             CheckCase(parallel: "collaborationLyricsCheck") { try await collaborationLyricsCheck() },
+            CheckCase(parallel: "sliderFocusVisualCheck") { try sliderFocusVisualCheck() },
             CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
             CheckCase(parallel: "bufferedWaveformCheck", lane: "waveform") { try await bufferedWaveformCheck(origin) },
             CheckCase("denonWakeCheck") { try await denonWakeCheck(origin) },
@@ -1646,6 +1647,30 @@ func release(_ origin: URL, route: String) async throws {
             throw CheckFailure("Lyrics search fallback must match differently separated collaboration credits.")
         }
         try require(searchQueries == ["GENER8ION"], "Search must stop on first matching candidate.")
+    }
+
+    static func sliderFocusVisualCheck() throws {
+        // Active pointer drag shows halo but no keyboard focus ring.
+        let whileDragging = AccentSlider.visualState(enabled: true, hovered: true, dragging: true, focused: true, pointerFocused: true)
+        try require(whileDragging.halo && !whileDragging.focusRing,
+                    "Active mouse drag should show halo without keyboard focus ring.")
+
+        // After pointer drag ends and pointer leaves, both halo and focus ring must clear!
+        let afterDragLeft = AccentSlider.visualState(enabled: true, hovered: false, dragging: false, focused: true, pointerFocused: true)
+        try require(!afterDragLeft.halo && !afterDragLeft.focusRing,
+                    "After mouse drag ends and pointer leaves, halo and focus ring must disappear.")
+
+        // Hovering without focus shows halo only.
+        let hovering = AccentSlider.visualState(enabled: true, hovered: true, dragging: false, focused: false, pointerFocused: false)
+        try require(hovering.halo && !hovering.focusRing, "Hovering should show halo without focus ring.")
+
+        // Keyboard Tab focus (pointerFocused == false) shows both halo and focus ring.
+        let keyboardTab = AccentSlider.visualState(enabled: true, hovered: false, dragging: false, focused: true, pointerFocused: false)
+        try require(keyboardTab.halo && keyboardTab.focusRing, "Keyboard focus must show both halo and focus ring.")
+
+        // Disabled slider never shows halo or focus ring.
+        let disabled = AccentSlider.visualState(enabled: false, hovered: true, dragging: true, focused: true, pointerFocused: false)
+        try require(!disabled.halo && !disabled.focusRing, "Disabled slider must not show halo or focus ring.")
     }
 
     static func bufferedWaveformCheck(_ origin: URL) async throws {
