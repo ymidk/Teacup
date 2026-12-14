@@ -2,10 +2,10 @@ import Foundation
 
 enum PlaybackMachineChecks {
     static let all: [CheckCase] = [
-        CheckCase("playbackMachineModelCheck") { try modelProperty() },
-        CheckCase("playbackMachineStalePausedSampleProperty") { try stalePausedSampleProperty() },
-        CheckCase("playbackMachineCapabilitiesProperty") { try capabilitiesProperty() },
-        CheckCase("playbackMachineFinalIntentProperty") { try finalIntentProperty() },
+        CheckCase(parallel: "playbackMachineModelCheck") { try modelProperty() },
+        CheckCase(parallel: "playbackMachineStalePausedSampleProperty") { try stalePausedSampleProperty() },
+        CheckCase(parallel: "playbackMachineCapabilitiesProperty") { try capabilitiesProperty() },
+        CheckCase(parallel: "playbackMachineFinalIntentProperty") { try finalIntentProperty() },
     ]
 
     // MARK: - Shared Helpers & Invariant Oracle

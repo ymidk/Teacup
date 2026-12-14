@@ -14,14 +14,27 @@ struct CheckTimeout: LocalizedError {
     var errorDescription: String? { "Check '\(name)' timed out after \(timeout)." }
 }
 
-struct CheckCase {
+struct CheckCase: Sendable {
     let name: String
     let timeout: Duration
-    let run: @MainActor () async throws -> Void
+    let parallel: Bool
+    let lane: String?
+    let run: @Sendable () async throws -> Void
 
     init(_ name: String, timeout: Duration = .seconds(15), _ run: @escaping @MainActor () async throws -> Void) {
         self.name = name
         self.timeout = timeout
+        self.parallel = false
+        self.lane = nil
+        self.run = { try await run() }
+    }
+
+    init(parallel name: String, lane: String? = nil, timeout: Duration = .seconds(15),
+         _ run: @escaping @Sendable () async throws -> Void) {
+        self.name = name
+        self.timeout = timeout
+        self.parallel = true
+        self.lane = lane
         self.run = run
     }
 }
@@ -171,10 +184,10 @@ func release(_ origin: URL, route: String) async throws {
 }
 
 @main struct Checks {
-    @MainActor static func runWithTimeout(_ check: CheckCase) async throws {
-        let work = Task { @MainActor in
-            try await check.run()
-        }
+    static func runWithTimeout(_ check: CheckCase) async throws {
+        let work = check.parallel
+            ? Task.detached { try await check.run() }
+            : Task { @MainActor in try await check.run() }
         let settled = OSAllocatedUnfairLock(initialState: false)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let finish: @Sendable (Result<Void, Error>) -> Void = { result in
@@ -210,17 +223,17 @@ func release(_ origin: URL, route: String) async throws {
         setvbuf(stdout, nil, _IOLBF, 0)
         let origin = URL(string: CommandLine.arguments[1])!
         let checks: [CheckCase] = [
-            CheckCase("testClockChecks") { try await testClockChecks() },
+            CheckCase(parallel: "testClockChecks") { try await testClockChecks() },
             CheckCase("settingsChecks") { try settingsChecks() },
-            CheckCase("connectionChecks") { try connectionChecks() },
-            CheckCase("metadataChecks") { try metadataChecks() },
-            CheckCase("automaticDropoutChecks") { try automaticDropoutChecks() },
+            CheckCase(parallel: "connectionChecks") { try connectionChecks() },
+            CheckCase(parallel: "metadataChecks") { try metadataChecks() },
+            CheckCase(parallel: "automaticDropoutChecks") { try automaticDropoutChecks() },
             CheckCase("castWakeLockChecks") { try await castWakeLockChecks() },
             CheckCase("listeningChecks") { try await listeningChecks(origin) },
-            CheckCase("autoplayChecks") { try autoplayChecks() },
+            CheckCase(parallel: "autoplayChecks") { try autoplayChecks() },
             CheckCase("autoplayLibraryCheck") { try await autoplayLibraryCheck(origin) },
-            CheckCase("relayChecks") { try await relayChecks() },
-            CheckCase("relayHandoffBackpressureCheck") { try await relayHandoffBackpressureCheck(origin) },
+            CheckCase(parallel: "relayChecks") { try await relayChecks() },
+            CheckCase(parallel: "relayHandoffBackpressureCheck") { try await relayHandoffBackpressureCheck(origin) },
             CheckCase("recoveryChecks") { try await recoveryChecks(origin) },
             CheckCase("replacementCheck") { try await replacementCheck(origin) },
             CheckCase("handoffCheck(playing: true)") { try await handoffCheck(origin, playing: true) },
@@ -236,16 +249,16 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("endClockResetCheck") { try await endClockResetCheck(origin) },
             CheckCase("pausedQueueRestoreCheck") { try await pausedQueueRestoreCheck(origin) },
             CheckCase("macPlaybackRetryCheck") { try await macPlaybackRetryCheck(origin) },
-            CheckCase("waveformCheck") { try await waveformCheck(origin) },
-            CheckCase("bufferedWaveformCheck") { try await bufferedWaveformCheck(origin) },
+            CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
+            CheckCase(parallel: "bufferedWaveformCheck", lane: "waveform") { try await bufferedWaveformCheck(origin) },
             CheckCase("denonWakeCheck") { try await denonWakeCheck(origin) },
             CheckCase("releaseResumeCheck") { try await releaseResumeCheck(origin) },
-            CheckCase("invariantPlaybackQueueChecks") { try InvariantChecks.playbackQueueChecks() },
-            CheckCase("invariantReleaseDateChecks") { try InvariantChecks.releaseDateChecks() },
-            CheckCase("invariantListenTrackerChecks") { try InvariantChecks.listenTrackerChecks() },
-            CheckCase("invariantByteSpanChecks") { try InvariantChecks.byteSpanChecks() },
-            CheckCase("invariantRemoteAudioRangesChecks") { try await InvariantChecks.remoteAudioRangesChecks() },
-            CheckCase("invariantDLNARelayChecks") { try await InvariantChecks.dlnaRelayChecks() },
+            CheckCase(parallel: "invariantPlaybackQueueChecks") { try InvariantChecks.playbackQueueChecks() },
+            CheckCase(parallel: "invariantReleaseDateChecks") { try InvariantChecks.releaseDateChecks() },
+            CheckCase(parallel: "invariantListenTrackerChecks") { try InvariantChecks.listenTrackerChecks() },
+            CheckCase(parallel: "invariantByteSpanChecks") { try InvariantChecks.byteSpanChecks() },
+            CheckCase(parallel: "invariantRemoteAudioRangesChecks") { try await InvariantChecks.remoteAudioRangesChecks() },
+            CheckCase(parallel: "invariantDLNARelayChecks") { try await InvariantChecks.dlnaRelayChecks() },
             CheckCase("invariantDLNAPlaybackSessionChecks") { try await InvariantChecks.dlnaPlaybackSessionChecks(origin) },
             CheckCase("invariantLibraryPlaybackStateChecks") { try await InvariantChecks.libraryPlaybackStateChecks(origin) },
         ] + PlaybackMachineChecks.all + regressionPropertyChecks
@@ -260,10 +273,59 @@ func release(_ origin: URL, route: String) async throws {
             exit(1)
         }
 
+        let freeParallel = selected.filter { $0.parallel && $0.lane == nil }
+        let lanedParallel = Dictionary(grouping: selected.filter { $0.parallel && $0.lane != nil }) { $0.lane! }
+        let sequentialChecks = selected.filter { !$0.parallel }
         var passed = 0
         var failures: [(name: String, message: String)] = []
         let suiteStart = ContinuousClock.now
-        for check in selected {
+
+        let parallelTask = Task.detached { () -> (Int, [(String, String)]) in
+            await withTaskGroup(of: [(String, Int64, String?)].self) { group in
+                for check in freeParallel {
+                    group.addTask {
+                        let start = ContinuousClock.now
+                        do {
+                            try await runWithTimeout(check)
+                            return [(check.name, durationMillis(start.duration(to: .now)), nil)]
+                        } catch {
+                            return [(check.name, durationMillis(start.duration(to: .now)), error.localizedDescription)]
+                        }
+                    }
+                }
+                for laneChecks in lanedParallel.values {
+                    group.addTask {
+                        var results: [(String, Int64, String?)] = []
+                        for check in laneChecks {
+                            let start = ContinuousClock.now
+                            do {
+                                try await runWithTimeout(check)
+                                results.append((check.name, durationMillis(start.duration(to: .now)), nil))
+                            } catch {
+                                results.append((check.name, durationMillis(start.duration(to: .now)), error.localizedDescription))
+                            }
+                        }
+                        return results
+                    }
+                }
+                var ok = 0
+                var failed: [(String, String)] = []
+                for await batch in group {
+                    for (name, ms, error) in batch {
+                        if let error {
+                            failed.append((name, error))
+                            print("FAIL [\(name)] (\(ms)ms): \(error)")
+                        } else {
+                            ok += 1
+                            print("PASS [\(name)] (\(ms)ms)")
+                        }
+                    }
+                }
+                return (ok, failed)
+            }
+        }
+
+        for check in sequentialChecks {
             let checkStart = ContinuousClock.now
             do {
                 try await runWithTimeout(check)
@@ -277,6 +339,9 @@ func release(_ origin: URL, route: String) async throws {
                 print("FAIL [\(check.name)] (\(ms)ms): \(message)")
             }
         }
+        let (parallelPassed, parallelFailures) = await parallelTask.value
+        passed += parallelPassed
+        failures += parallelFailures
         let totalMs = durationMillis(suiteStart.duration(to: .now))
         print("Summary: \(passed) passed, \(failures.count) failed out of \(selected.count) checks in \(totalMs)ms.")
         if !failures.isEmpty {
@@ -747,26 +812,38 @@ func release(_ origin: URL, route: String) async throws {
         return try JSONDecoder().decode(Counts.self, from: body)
     }
 
-    @MainActor static func recoveryChecks(_ origin: URL) async throws {
+    @MainActor private static func runRecoveryRoute(
+        _ origin: URL, resource: DLNAResource, route: String, loads: Int, plays: Int
+    ) async throws {
+        let clock = TestClock()
+        let device = try await renderer(origin, route: route)
+        let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1", clock: clock)
+        defer { relay.stop() }
+        let stream = try await relay.start()
+        let sample = try await driveTask(clock, origin: origin, route: route) {
+            try await device.startAfterDenonWake(stream, mime: resource.mime, title: "Fixture", artist: nil,
+                relay: relay, wokeAt: clock.now.advanced(by: .seconds(-15)),
+                commandTimeout: 0.2, clock: clock, didSubmit: {})
+        }
+        let count = try await counts(origin, route: route)
+        try require(sample.belongs(to: stream) && (sample.position ?? 0) > 0,
+                    "Recovery must verify advancing position for the chosen stream.")
+        try require(count.loads == loads && count.plays == plays && !count.playedOld,
+                    "Unexpected commands or the wrong stream played in \(route).")
+        print("Receiver recovery passed:", route)
+    }
+
+    static func recoveryChecks(_ origin: URL) async throws {
         let file = URL(fileURLWithPath: CommandLine.arguments[2])
         let resource = DLNAResource(source: file, contentType: "audio/flac", suffix: "flac")
-        for (route, loads, plays) in [("missing-uri", 2, 1), ("missing-play", 1, 2), ("lost-reply", 1, 1)] {
-            let clock = TestClock()
-            let device = try await renderer(origin, route: route)
-            let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1", clock: clock)
-            defer { relay.stop() }
-            let stream = try await relay.start()
-            let sample = try await driveTask(clock, origin: origin, route: route) {
-                try await device.startAfterDenonWake(stream, mime: resource.mime, title: "Fixture", artist: nil,
-                    relay: relay, wokeAt: clock.now.advanced(by: .seconds(-15)),
-                    commandTimeout: 0.2, clock: clock, didSubmit: {})
+        let cases: [(String, Int, Int)] = [("missing-uri", 2, 1), ("missing-play", 1, 2), ("lost-reply", 1, 1)]
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for (route, loads, plays) in cases {
+                group.addTask {
+                    try await runRecoveryRoute(origin, resource: resource, route: route, loads: loads, plays: plays)
+                }
             }
-            let count = try await counts(origin, route: route)
-            try require(sample.belongs(to: stream) && (sample.position ?? 0) > 0,
-                        "Recovery must verify advancing position for the chosen stream.")
-            try require(count.loads == loads && count.plays == plays && !count.playedOld,
-                        "Unexpected commands or the wrong stream played in \(route).")
-            print("Receiver recovery passed:", route)
+            try await group.waitForAll()
         }
     }
 
