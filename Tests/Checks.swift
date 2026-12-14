@@ -253,6 +253,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("macPlaybackRetryCheck") { try await macPlaybackRetryCheck(origin) },
             CheckCase("outputSwitchingIntegrationCheck") { try await outputSwitchingIntegrationCheck(origin) },
             CheckCase("dlnaLocalSilenceCheck") { try await dlnaLocalSilenceCheck(origin) },
+            CheckCase("macTestAudioMutedCheck") { try await macTestAudioMutedCheck() },
             CheckCase(parallel: "equalizerTapSafetyCheck") { try equalizerTapSafetyCheck() },
             CheckCase(parallel: "collaborationCreditsCheck") { try collaborationCreditsCheck() },
             CheckCase(parallel: "collaborationLyricsCheck") { try await collaborationLyricsCheck() },
@@ -1439,6 +1440,55 @@ func release(_ origin: URL, route: String) async throws {
                         "Across native DLNA handoff adoption, AVQueuePlayer must remain empty and paused.")
         }
         print("DLNA cast keeps local AVQueuePlayer empty and silent across natural track end and handoff.")
+    }
+
+    @MainActor static func macTestAudioMutedCheck() async throws {
+        let suiteName = "local.teacup.muted-audio-fixture"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw CheckFailure("No fixture preferences available.")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        let first = Track(id: flac.absoluteString, title: "Muted One", duration: 27,
+                          replayGain: Track.ReplayGain(trackGain: 3.0, trackPeak: nil))
+        let second = Track(id: flac.absoluteString + "#2", title: "Muted Two", duration: 27,
+                           replayGain: Track.ReplayGain(trackGain: -2.0, trackPeak: nil))
+
+        let library = Library(settings: Settings(defaults: defaults))
+        defer { library.stopMacOutput() }
+        try require(!library.audioOutputEnabled, "TEACUP_TEST builds must disable Mac audio output by default.")
+        library.files = [first, second]
+        library.macTransition = .crossfade
+        library.play([first, second])
+
+        let started = try await waitUntil(timeout: .seconds(4)) {
+            library.playing && library.macAudioPlayer.timeControlStatus != .paused
+        }
+        try require(started, "Mac playback scenario must start playing.")
+        try require(library.ownedMacPlayersForTesting.count == 2,
+                    "Crossfade playback must create both the main and overlap AVQueuePlayer.")
+
+        // Exercise volume, ReplayGain, seek, and pause/resume to ensure nothing can unmute test players.
+        library.volume = 1.0
+        library.adjustVolume(by: -0.1)
+        library.replayGainEnabled.toggle()
+        library.replayGainEnabled.toggle()
+        library.seek(5)
+        library.toggle()
+        library.toggle()
+
+        let players = library.ownedMacPlayersForTesting
+        try require(!players.isEmpty && players.allSatisfy { $0.isMuted && $0.volume == 0 },
+                    "Every AVPlayer owned by Library in TEACUP_TEST must stay muted with volume 0.")
+
+        // Production path (audioOutputEnabled: true) remains unmuted without playing any item.
+        let prod = Library(settings: Settings(defaults: defaults), audioOutputEnabled: true)
+        try require(!prod.macAudioPlayer.isMuted && prod.macAudioPlayer.volume > 0,
+                    "Production audioOutputEnabled path must keep AVPlayer unmuted.")
+        print("Test builds mute every Library AVPlayer across Mac playback, crossfade, volume, and ReplayGain.")
     }
 
     static func equalizerTapSafetyCheck() throws {

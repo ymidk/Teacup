@@ -209,7 +209,14 @@ import SwiftUI
     var previousRendererForStop: DLNARenderer?
     var lastObservedTransferFault = Date.distantPast
 
-    var player = AVQueuePlayer()
+    #if TEACUP_TEST
+    static let defaultAudioOutputEnabled = false
+    #else
+    static let defaultAudioOutputEnabled = true
+    #endif
+
+    let audioOutputEnabled: Bool
+    var player: AVQueuePlayer
     var macAudioPlayer: AVPlayer { player }
     private struct MacUpcoming {
         let entry: PlaybackQueue.Entry
@@ -272,10 +279,13 @@ import SwiftUI
         return macCurrentItem == nil ? nil : macStreamDetails
     }
 
-    init(settings: Settings = .standard, persistsCheckpoint: Bool = false, clock: any AppClock = ContinuousClock()) {
+    init(settings: Settings = .standard, persistsCheckpoint: Bool = false, clock: any AppClock = ContinuousClock(),
+         audioOutputEnabled: Bool = Library.defaultAudioOutputEnabled) {
         self.settings = settings
         self.persistsCheckpoint = persistsCheckpoint
         self.appClock = clock
+        self.audioOutputEnabled = audioOutputEnabled
+        self.player = Self.makeMacPlayer(audioOutputEnabled: audioOutputEnabled)
         self.dlna = DLNAPlaybackSession(clock: clock)
         self.replayGainEnabled = settings.replayGainEnabled
         self.reportsPlays = settings.reportsPlays
@@ -347,7 +357,12 @@ import SwiftUI
         case .pauseLocal: player.pause(); macUpcoming?.overlap?.pause()
         case .resumeLocal:
             guard renderer == nil, !playback.capabilities.relay else { return }
-            player.play(); if fadeBeginning != nil { macUpcoming?.overlap?.play() }
+            enforceMacAudioMute(on: player)
+            player.play()
+            if fadeBeginning != nil, let overlap = macUpcoming?.overlap {
+                enforceMacAudioMute(on: overlap)
+                overlap.play()
+            }
         case .seekLocal(let token, let seekToken, let target):
             guard renderer == nil, !playback.capabilities.relay else { return }
             seekMacOutput(token: token, seekToken: seekToken, target: target)
@@ -557,6 +572,21 @@ import SwiftUI
         }
     }
 
+    private static func makeMacPlayer(items: [AVPlayerItem] = [], audioOutputEnabled: Bool) -> AVQueuePlayer {
+        let player = items.isEmpty ? AVQueuePlayer() : AVQueuePlayer(items: items)
+        if !audioOutputEnabled {
+            player.isMuted = true
+            player.volume = 0
+        }
+        return player
+    }
+
+    private func enforceMacAudioMute(on target: AVPlayer) {
+        guard !audioOutputEnabled else { return }
+        target.isMuted = true
+        target.volume = 0
+    }
+
     private func startMacOutput(_ url: URL, token: PlaybackToken, at time: Double, autoplay: Bool, seekToken: PlaybackToken?) {
         guard renderer == nil, !playback.capabilities.relay else { return }
         clearMacUpcoming(); macActiveToken = token; updateMacVolume()
@@ -564,6 +594,7 @@ import SwiftUI
         configureEqualizer(for: item); macCurrentItem = item; observeMacItem(item, token: token)
         player.removeAllItems(); player.insert(item, after: nil)
         if time > 0, let seekToken { performMacSeek(to: time, token: token, seekToken: seekToken) }
+        enforceMacAudioMute(on: player)
         if autoplay { player.play() } else { player.pause() }
     }
 
@@ -576,11 +607,17 @@ import SwiftUI
     }
 
     private func macGain(_ track: Track?) -> Float {
+        guard audioOutputEnabled else { return 0 }
         let gain = replayGainEnabled ? track?.replayGain?.multiplier ?? 1 : 1
         return Float(min(1, max(0, volume * gain)))
     }
 
     private func updateMacVolume() {
+        guard audioOutputEnabled else {
+            enforceMacAudioMute(on: player)
+            if let overlap = macUpcoming?.overlap { enforceMacAudioMute(on: overlap) }
+            return
+        }
         if let fadeBeginning, let overlap = macUpcoming?.overlap, let upcoming = macUpcoming {
             let progress = min(1, max(0, (position - fadeBeginning) / fadeDuration))
             player.volume = macGain(current) * Float(cos(progress * .pi / 2))
@@ -607,7 +644,7 @@ import SwiftUI
         let item = AVPlayerItem(url: url)
         configureEqualizer(for: item)
         if crossfade {
-            let overlap = AVQueuePlayer(items: [item])
+            let overlap = Self.makeMacPlayer(items: [item], audioOutputEnabled: audioOutputEnabled)
             overlap.actionAtItemEnd = .pause; overlap.allowsExternalPlayback = false; overlap.volume = 0
             macUpcoming = MacUpcoming(entry: next, item: item, overlap: overlap)
         } else if player.canInsert(item, after: player.currentItem) {
@@ -625,6 +662,7 @@ import SwiftUI
             let fade = min(max(1, crossfadeSeconds), max(1, length / 2))
             guard length > 0, remaining <= fade, remaining > 0.25, pending.item.status == .readyToPlay else { return }
             fadeBeginning = time; fadeDuration = remaining
+            enforceMacAudioMute(on: overlap)
             overlap.play()
         }
         if overlap.timeControlStatus == .playing { updateMacVolume() }
@@ -655,6 +693,7 @@ import SwiftUI
                 if let timeObserver { player.removeTimeObserver(timeObserver) }
                 player.pause(); player.removeAllItems()
                 player = overlap; player.allowsExternalPlayback = true
+                enforceMacAudioMute(on: player)
                 attachMacObservers()
                 adoptMacItem(pending)
                 return
@@ -1222,6 +1261,9 @@ import SwiftUI
     }
 
     #if TEACUP_TEST
+    var ownedMacPlayersForTesting: [AVPlayer] {
+        [player] + (macUpcoming?.overlap.map { [$0] } ?? [])
+    }
     func beginDeferredSyncForTesting() -> PlaybackToken {
         let token = playback.allocateToken(); dispatch(.beginSyncNext(commandToken: token)); return token
     }
