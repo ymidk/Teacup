@@ -239,7 +239,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("bufferedWaveformCheck") { try await bufferedWaveformCheck(origin) },
             CheckCase("denonWakeCheck") { try await denonWakeCheck(origin) },
             CheckCase("releaseResumeCheck") { try await releaseResumeCheck(origin) },
-        ]
+        ] + regressionPropertyChecks
         let argFilter = CommandLine.arguments.dropFirst(3).first { !$0.isEmpty }
         let envFilter = ProcessInfo.processInfo.environment["TEACUP_CHECKS"].flatMap { $0.isEmpty ? nil : $0 }
         let filter = argFilter ?? envFilter

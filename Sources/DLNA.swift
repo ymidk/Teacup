@@ -1523,7 +1523,7 @@ final class DLNARelay: @unchecked Sendable {
 
     /// Whether a blocked write should keep its connection: the receiver is holding the stream on purpose
     /// or was confirmed playing moments ago.
-    private func retainsBlockedWrite(logging: Bool = true) -> Bool {
+    func retainsBlockedWrite(logging: Bool = true) -> Bool {
         let (retain, wait) = lock.withLock { () -> (Bool, String?) in
             var wait: String?
             if logging, awaitingHandoff, !loggedPrefetchWait {
