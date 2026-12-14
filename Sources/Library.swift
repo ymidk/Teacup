@@ -1061,6 +1061,8 @@ import UniformTypeIdentifiers
         player.removeAllItems()
         macCurrentItem = nil
         playbackQueue = PlaybackQueue()
+        recordedCurrentTrack = false
+        listenTracker = ListenTracker()
         position = 0
         playbackPosition.syncIndicator(to: 0, advancing: false, easing: false)
         length = 0
@@ -1208,13 +1210,13 @@ import UniformTypeIdentifiers
 
     private func start(_ entry: PlaybackQueue.Entry, url: URL) {
         guard playbackQueue.select(entry.id) else { return }
-        position = 0
-        playbackPosition.syncIndicator(to: 0, advancing: false, easing: false)
-        length = entry.track.duration ?? 0
-        savePlaybackCheckpoint()
         recordedCurrentTrack = false
         listenTracker = ListenTracker()
         waitingForAutoplay = false
+        length = entry.track.duration ?? 0
+        position = 0
+        playbackPosition.syncIndicator(to: 0, advancing: false, easing: false)
+        savePlaybackCheckpoint()
         if let renderer {
             cast(entry.track, origin: url, to: renderer)
         } else {
@@ -1344,11 +1346,12 @@ import UniformTypeIdentifiers
         macCurrentItem = pending.item
         macSeekToken += 1
         macSeeking = false
-        position = pending.item.currentTime().seconds.isFinite ? pending.item.currentTime().seconds : 0
-        length = current?.duration ?? 0
-        savePlaybackCheckpoint()
         recordedCurrentTrack = false
         listenTracker = ListenTracker()
+        length = current?.duration ?? 0
+        let itemTime = pending.item.currentTime().seconds
+        position = itemTime.isFinite ? max(0, itemTime) : 0
+        savePlaybackCheckpoint()
         observeMacItem(pending.item)
         updateMacVolume()
         if player.timeControlStatus == .playing { recordListening() }

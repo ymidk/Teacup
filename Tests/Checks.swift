@@ -246,6 +246,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("invariantRemoteAudioRangesChecks") { try await InvariantChecks.remoteAudioRangesChecks() },
             CheckCase("invariantDLNARelayChecks") { try await InvariantChecks.dlnaRelayChecks() },
             CheckCase("invariantDLNAPlaybackSessionChecks") { try await InvariantChecks.dlnaPlaybackSessionChecks(origin) },
+            CheckCase("invariantLibraryPlaybackStateChecks") { try await InvariantChecks.libraryPlaybackStateChecks(origin) },
         ]
         let argFilter = CommandLine.arguments.dropFirst(3).first { !$0.isEmpty }
         let envFilter = ProcessInfo.processInfo.environment["TEACUP_CHECKS"].flatMap { $0.isEmpty ? nil : $0 }

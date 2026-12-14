@@ -1417,4 +1417,145 @@ enum InvariantChecks {
             try assertNoLeakedRelays("final cleanup")
         }
     }
+
+    // MARK: - Library playback state
+
+    @MainActor static func assertLibraryInvariants(_ library: Library, allowSleepWakeLockReleased: Bool = false, context: String) throws {
+        try assertQueueInvariants(library.playbackQueue, context: "\(context) [queue]")
+        try assertSessionInvariants(library.dlna, context: "\(context) [dlna]")
+
+        // L1: playing implies current != nil.
+        if library.playing {
+            try require(library.current != nil, "\(context): playing is true while current is nil.")
+        }
+
+        // L2: preparingCast implies outputBusy && !playing && renderer != nil && current != nil.
+        if library.preparingCast {
+            try require(library.outputBusy && !library.playing && library.renderer != nil && library.current != nil,
+                        "\(context): preparingCast violated (outputBusy=\(library.outputBusy), playing=\(library.playing), renderer=\(library.renderer != nil), current=\(library.current != nil)).")
+        }
+
+        // L3: outputCommandQuiet implies outputBusy.
+        if library.outputCommandQuiet {
+            try require(library.outputBusy, "\(context): outputCommandQuiet is true while outputBusy is false.")
+        }
+
+        // L4 & L5: pendingPlaybackRequest implies deferringPlaybackRequests implies outputBusy && !preparingCast.
+        if library.pendingPlaybackRequest != nil {
+            try require(library.deferringPlaybackRequests, "\(context): pendingPlaybackRequest set while not deferring.")
+        }
+        if library.deferringPlaybackRequests {
+            try require(library.outputBusy && !library.preparingCast,
+                        "\(context): deferringPlaybackRequests requires outputBusy && !preparingCast.")
+        }
+
+        // L6: Mac output (renderer == nil) has no DLNA-only state.
+        if library.renderer == nil {
+            try require(!library.preparingCast, "\(context): preparingCast must be false when renderer == nil.")
+            try require(library.expectedTransportState == nil, "\(context): expectedTransportState must be nil when renderer == nil.")
+            try require(library.expectedSeekPosition == nil, "\(context): expectedSeekPosition must be nil when renderer == nil.")
+            try require(library.dlna.relay == nil && library.dlna.armed == nil,
+                        "\(context): dlna relay/armed must be nil when renderer == nil.")
+            try require(library.sleepPause == nil, "\(context): sleepPause must be nil when renderer == nil.")
+        }
+
+        // L7: CastWakeLock held whenever casting (outside system sleep).
+        if !allowSleepWakeLockReleased && library.renderer != nil && (library.playing || library.preparingCast) {
+            try require(library.dlna.wakeLock.isHeld, "\(context): CastWakeLock must be held while casting.")
+        }
+
+        // L8: finite non-negative position/length; zeroed when current == nil.
+        try require(library.position.isFinite && library.position >= 0, "\(context): position invalid (\(library.position)).")
+        try require(library.length.isFinite && library.length >= 0, "\(context): length invalid (\(library.length)).")
+        if library.current == nil {
+            try require(library.position == 0 && library.length == 0 && !library.playing,
+                        "\(context): empty current must have position=0, length=0, playing=false.")
+        }
+    }
+
+    @MainActor static func libraryPlaybackStateChecks(_ origin: URL) async throws {
+        let clock = TestClock()
+        let file = URL(fileURLWithPath: CommandLine.arguments[2])
+        let fileResource = DLNAResource(source: file, contentType: "audio/flac", suffix: "flac")
+        let fakeServer = try FakeDLNARendererServer()
+        let device = try await fakeServer.start()
+        defer { fakeServer.stop() }
+
+        // Counterexample 6a: adopting the next track must reset ListenTracker BEFORE updating position,
+        // so the previous track's accumulated listening time cannot scrobble the new track at t=1s.
+        do {
+            let subsonic = try Server(address: origin.absoluteString, username: "inv-scrobble",
+                                      password: "fixture-password", allowLocalHTTP: true)
+            let suiteName = "local.teacup.invariant.scrobble.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let trackA = Track(id: "inv-scrobble-a", title: "Track A", duration: 200)
+            let trackB = Track(id: "inv-scrobble-b", title: "Track B", duration: 180)
+            var seedQueue = PlaybackQueue()
+            seedQueue.replace(with: [trackA, trackB], startingAt: 0, shuffle: false)
+            let checkpoint = PlaybackCheckpoint(queue: seedQueue, serverID: subsonic.historyKey,
+                                                position: 0, repeatMode: .off, shuffle: false)
+            defaults.set(try JSONEncoder().encode(checkpoint), forKey: PlaybackCheckpoint.key)
+
+            let library = Library(checkpointDefaults: defaults, clock: clock)
+            defer { library.selectOutput(nil); library.stopRelay(); library.clearNextCast() }
+            library.autoplayEnabled = false
+            library.reportsPlays = true
+            try await library.connect(subsonic, remember: false)
+            library.addDiscoveredOutput(device)
+            library.selectOutput(device)
+            try require(library.current?.id == trackA.id, "Checkpoint should restore trackA as current.")
+
+            _ = try await driveTask(clock) {
+                try await withCheckedThrowingContinuation { continuation in
+                    library.dlna.start(library.queue[0], resource: fileResource, on: device, at: 0) {
+                        continuation.resume(with: $0)
+                    }
+                }
+            }
+            library.playing = true
+            library.length = 200
+            library.dlna.clearUpcoming()
+            library.dlna.prepareUpcoming(library.queue[1], resource: fileResource, device: device)
+            let armedReady = try await waitUntil(timeout: .seconds(5)) { library.dlna.hasQueueUpdate }
+            try require(armedReady,
+                        "Track B did not prepare (relay=\(library.dlna.relay != nil), upcoming=\(library.dlna.upcoming != nil), upRelay=\(library.dlna.upcoming?.relay != nil), armed=\(library.dlna.armed != nil)).")
+            await library.dlna.updateQueue(on: device)
+            guard let armed = library.dlna.armed, let nextStream = armed.stream else {
+                throw CheckFailure("Track B did not arm on fake renderer (relay=\(library.dlna.relay != nil), upcoming=\(library.dlna.upcoming != nil), upRelay=\(library.dlna.upcoming?.relay != nil)).")
+            }
+
+            // Accumulate 99.5s on trackA's listenTracker, then seek back to 0.5s (still unsubmitted: 99.5 < 100).
+            var p = 0.0
+            _ = library.listenTracker.advance(to: 0, length: 200, playing: true)
+            for _ in 0..<19 {
+                p += 5.0
+                _ = library.listenTracker.advance(to: p, length: 200, playing: true)
+            }
+            _ = library.listenTracker.advance(to: p + 4.5, length: 200, playing: true) // 99.5s
+            _ = library.listenTracker.advance(to: 0.5, length: 200, playing: true) // lastPosition = 0.5
+            try require(!library.listenTracker.isSubmitted && abs(library.listenTracker.listened - 99.5) < 1e-6,
+                        "Precondition: trackA listenTracker must be at 99.5s and unsubmitted.")
+
+            // Receiver hands off natively to trackB at 1.0s.
+            let sample = DLNAPlaybackSample(state: "PLAYING", trackURI: nextStream.absoluteString,
+                                            position: 1.0, duration: 180)
+            let adopted = library.adoptReceiverTrack(armed, sample: sample)
+            try require(adopted && library.current?.id == trackB.id, "Track B should be adopted.")
+            // Wait until the legitimate now-playing (submission=false) request for trackB lands on the fixture server.
+            let sawNowPlaying = try await waitUntil(timeout: .seconds(3)) {
+                let (body, _) = try await URLSession.shared.data(from: origin.appendingPathComponent("scrobbles"))
+                let sent = try JSONDecoder().decode([String].self, from: body)
+                return sent.contains { $0.contains("id=inv-scrobble-b") && $0.contains("submission=false") }
+            }
+            try require(sawNowPlaying, "Expected now-playing scrobble for adopted trackB.")
+            let (body, _) = try await URLSession.shared.data(from: origin.appendingPathComponent("scrobbles"))
+            let badScrobbles = try JSONDecoder().decode([String].self, from: body)
+                .filter { $0.contains("id=inv-scrobble-b") && $0.contains("submission=true") }
+            try require(badScrobbles.isEmpty,
+                        "Adopting trackB at 1.0s must never scrobble trackB using trackA's ListenTracker.")
+            try assertLibraryInvariants(library, context: "after adoptReceiverTrack")
+        }
+    }
 }
