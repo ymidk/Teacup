@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// Tiny seeded PRNG (SplitMix64) for deterministic randomized invariant checks.
 fileprivate struct SplitMix64: RandomNumberGenerator {
@@ -940,5 +941,480 @@ enum InvariantChecks {
         fresh.stop()
         try require(fresh.isStopped && fresh.activeConnectionCount == 0 && fresh.trackedTaskCount == 0,
                     "Stopped freshListener() must clear all connections and tasks.")
+    }
+
+    // MARK: - In-process fake DLNA renderer for deterministic session & Library invariant tests
+
+    private final class FakeDLNARendererServer: @unchecked Sendable {
+        struct State {
+            var transportState = "STOPPED"
+            var trackURI = ""
+            var nextURI = ""
+            var relTimeSeconds = 0.0
+            var durationSeconds = 30.0
+            var loads = 0
+            var plays = 0
+            var pauses = 0
+            var stops = 0
+            var nextLoads = 0
+            var gateNextLoad = false
+            var gateWaiters: [CheckedContinuation<Void, Never>] = []
+            var failSetNext = false
+            var failPause = false
+            var failSeek = false
+        }
+
+        private let listener: NWListener
+        private let queue = DispatchQueue(label: "local.teacup.fake-dlna")
+        private let udn = UUID()
+        let lock = NSLock()
+        var state = State()
+        private(set) var port: UInt16 = 0
+
+        init() throws {
+            let params = NWParameters.tcp
+            params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+            listener = try NWListener(using: params)
+        }
+
+        func start() async throws -> DLNARenderer {
+            let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
+                listener.newConnectionHandler = { [weak self] conn in
+                    self?.handle(conn)
+                }
+                listener.stateUpdateHandler = { [weak self] st in
+                    guard let self else { return }
+                    switch st {
+                    case .ready:
+                        self.listener.stateUpdateHandler = nil
+                        let p = self.listener.port?.rawValue ?? 0
+                        self.port = p
+                        continuation.resume(returning: p)
+                    case .failed(let err):
+                        self.listener.stateUpdateHandler = nil
+                        continuation.resume(throwing: err)
+                    default: break
+                    }
+                }
+                listener.start(queue: queue)
+            }
+            let descURL = URL(string: "http://127.0.0.1:\(boundPort)/desc.xml")!
+            guard let renderer = await DLNARenderer.reconnect(descURL, expectedID: udn.uuidString) else {
+                throw CheckFailure("Failed to connect to in-process FakeDLNARendererServer.")
+            }
+            return renderer
+        }
+
+        func stop() {
+            releaseGate()
+            listener.cancel()
+        }
+
+        func releaseGate() {
+            let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                state.gateNextLoad = false
+                let w = state.gateWaiters
+                state.gateWaiters = []
+                return w
+            }
+            waiters.forEach { $0.resume() }
+        }
+
+        private func handle(_ conn: NWConnection) {
+            conn.start(queue: queue)
+            Task {
+                defer { conn.cancel() }
+                guard let raw = try? await readHTTPRequest(conn) else { return }
+                let (status, body) = await process(raw)
+                let response = "HTTP/1.1 \(status)\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                await sendAll(Data(response.utf8), on: conn)
+            }
+        }
+
+        private func readHTTPRequest(_ conn: NWConnection) async throws -> String {
+            var buf = Data()
+            let headerEnd = Data("\r\n\r\n".utf8)
+            var contentLength = 0
+            var bodyStart: Int?
+            while buf.count < 65_536 {
+                let chunk: Data = try await withCheckedThrowingContinuation { cont in
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, isComplete, err in
+                        if let err { cont.resume(throwing: err) }
+                        else { cont.resume(returning: data ?? (isComplete ? Data() : Data())) }
+                    }
+                }
+                if chunk.isEmpty { break }
+                buf.append(chunk)
+                if bodyStart == nil, let range = buf.range(of: headerEnd) {
+                    bodyStart = range.upperBound
+                    let headerText = String(decoding: buf[..<range.lowerBound], as: UTF8.self)
+                    for line in headerText.components(separatedBy: "\r\n") {
+                        if line.lowercased().hasPrefix("content-length:"),
+                           let len = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) {
+                            contentLength = len
+                        }
+                    }
+                }
+                if let start = bodyStart, buf.count >= start + contentLength { break }
+            }
+            return String(decoding: buf, as: UTF8.self)
+        }
+
+        private func sendAll(_ data: Data, on conn: NWConnection) async {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                conn.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                    cont.resume()
+                })
+            }
+        }
+
+        private func extractTag(_ name: String, from xml: String) -> String? {
+            guard let open = xml.range(of: "<\(name)>"),
+                  let close = xml.range(of: "</\(name)>", range: open.upperBound..<xml.endIndex) else { return nil }
+            return String(xml[open.upperBound..<close.lowerBound])
+                .replacingOccurrences(of: "&amp;", with: "&")
+        }
+
+        private func process(_ raw: String) async -> (String, String) {
+            let parts = raw.components(separatedBy: "\r\n\r\n")
+            let head = parts.first ?? ""
+            let body = parts.dropFirst().joined(separator: "\r\n\r\n")
+            let firstLine = head.components(separatedBy: "\r\n").first ?? ""
+            if firstLine.hasPrefix("GET /desc.xml") {
+                let xml = """
+                <?xml version="1.0"?>
+                <root xmlns="urn:schemas-upnp-org:device-1-0"><device>
+                <friendlyName>Fake Invariant Renderer</friendlyName>
+                <UDN>uuid:\(udn.uuidString)</UDN>
+                <serviceList><service>
+                <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                <controlURL>/control</controlURL>
+                </service></serviceList>
+                </device></root>
+                """
+                return ("200 OK", xml)
+            }
+            let actionLine = head.components(separatedBy: "\r\n")
+                .first { $0.lowercased().hasPrefix("soapaction:") } ?? ""
+            let action = actionLine.split(separator: "#").last?
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\" \r\n")) ?? ""
+
+            var shouldGate = false
+            var responseFields: [(String, String)] = []
+            var failCode: String?
+            lock.withLock {
+                switch action {
+                case "SetAVTransportURI":
+                    state.loads += 1
+                    state.trackURI = extractTag("CurrentURI", from: body) ?? ""
+                    state.relTimeSeconds = 0
+                    state.transportState = "STOPPED"
+                case "SetNextAVTransportURI":
+                    state.nextLoads += 1
+                    if state.failSetNext {
+                        failCode = "501"
+                    } else {
+                        state.nextURI = extractTag("NextURI", from: body) ?? ""
+                        shouldGate = state.gateNextLoad
+                    }
+                case "Play":
+                    state.plays += 1
+                    state.transportState = "PLAYING"
+                    state.relTimeSeconds = max(1, state.relTimeSeconds)
+                case "Pause":
+                    state.pauses += 1
+                    if state.failPause { failCode = "701" }
+                    else { state.transportState = "PAUSED_PLAYBACK" }
+                case "Stop":
+                    state.stops += 1
+                    state.transportState = "STOPPED"
+                case "Seek":
+                    if state.failSeek { failCode = "711" }
+                    else if let target = extractTag("Target", from: body), let secs = dlnaSeconds(target) {
+                        state.relTimeSeconds = secs
+                    }
+                case "GetTransportInfo":
+                    responseFields = [
+                        ("CurrentTransportState", state.transportState),
+                        ("CurrentTransportStatus", "OK"),
+                        ("CurrentSpeed", "1")
+                    ]
+                case "GetPositionInfo":
+                    responseFields = [
+                        ("TrackURI", state.trackURI),
+                        ("RelTime", dlnaClock(state.relTimeSeconds)),
+                        ("TrackDuration", dlnaClock(state.durationSeconds))
+                    ]
+                default:
+                    break
+                }
+            }
+            if shouldGate {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    let resumeNow = lock.withLock { () -> Bool in
+                        if !state.gateNextLoad { return true }
+                        state.gateWaiters.append(cont)
+                        return false
+                    }
+                    if resumeNow { cont.resume() }
+                }
+            }
+            if let failCode {
+                let errXML = """
+                <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><detail><UPnPError><errorCode>\(failCode)</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>
+                """
+                return ("500 Internal Server Error", errXML)
+            }
+            let tags = responseFields.map { "<\($0.0)>\($0.1)</\($0.0)>" }.joined()
+            let replyXML = """
+            <?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:\(action)Response xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">\(tags)</u:\(action)Response></s:Body></s:Envelope>
+            """
+            return ("200 OK", replyXML)
+        }
+    }
+
+    // MARK: - DLNAPlaybackSession
+
+    @MainActor static func assertSessionInvariants(_ session: DLNAPlaybackSession, context: String) throws {
+        // Every held relay must be live (not stopped).
+        if let relay = session.relay {
+            try require(!relay.isStopped, "\(context): active relay must not be stopped.")
+        }
+        if let armed = session.armed {
+            try require(session.relay != nil, "\(context): armed upcoming exists while active relay is nil.")
+            try require(armed.relay != nil && !armed.relay!.isStopped, "\(context): armed relay is nil or stopped.")
+            try require(armed.stream != nil, "\(context): armed upcoming must have a bound stream URL.")
+            try require(session.relay !== armed.relay, "\(context): active relay must never equal armed relay.")
+        }
+        if let upcoming = session.upcoming, let upRelay = upcoming.relay {
+            try require(!upRelay.isStopped, "\(context): upcoming relay must not be stopped.")
+            try require(session.relay !== upRelay, "\(context): active relay must never equal upcoming relay.")
+            if let armed = session.armed, armed !== upcoming {
+                try require(armed.relay !== upRelay, "\(context): distinct armed and upcoming must not share a relay.")
+            }
+        }
+        if session.relay == nil {
+            try require(session.armed == nil, "\(context): armed must be nil when relay is nil.")
+            try require(session.interruptedPosition == nil, "\(context): interruptedPosition must be nil when relay is nil.")
+        }
+    }
+
+    @MainActor static func dlnaPlaybackSessionChecks(_ origin: URL) async throws {
+        let clock = TestClock()
+        let file = URL(fileURLWithPath: CommandLine.arguments[2])
+        let resource = DLNAResource(source: file, contentType: "audio/flac", suffix: "flac")
+        let t1 = PlaybackQueue.Entry(track: Track(id: "s1", title: "First"))
+        let t2 = PlaybackQueue.Entry(track: Track(id: "s2", title: "Second"))
+        let t3 = PlaybackQueue.Entry(track: Track(id: "s3", title: "Third"))
+
+        let server = try FakeDLNARendererServer()
+        let device = try await server.start()
+        defer { server.stop() }
+
+        // Counterexample 5a & 5b: adopt() on unarmed upcoming leaks armed relay; stopTransport() leaves
+        // upcoming pointing at a stopped relay when armed === upcoming.
+        do {
+            let session = DLNAPlaybackSession(clock: clock)
+            defer { session.stopTransport(); session.clearUpcoming() }
+            try assertSessionInvariants(session, context: "fresh session")
+
+            _ = try await driveTask(clock) {
+                try await withCheckedThrowingContinuation { continuation in
+                    session.start(t1, resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
+                }
+            }
+            try assertSessionInvariants(session, context: "after start t1")
+
+            session.prepareUpcoming(t2, resource: resource, device: device)
+            let t2Ready = try await waitUntil(timeout: .seconds(5)) { session.hasQueueUpdate }
+            try require(t2Ready, "t2 upcoming did not prepare.")
+            await session.updateQueue(on: device)
+            guard let armedT2 = session.armed, let relayT2 = armedT2.relay else {
+                throw CheckFailure("t2 was not armed.")
+            }
+            try assertSessionInvariants(session, context: "after arming t2")
+
+            // Replace upcoming with t3 without running updateQueue: armed is still t2, upcoming is t3.
+            session.prepareUpcoming(t3, resource: resource, device: device)
+            let t3Ready = try await waitUntil(timeout: .seconds(5)) { session.upcoming?.relay != nil }
+            try require(t3Ready, "t3 upcoming did not prepare.")
+            try assertSessionInvariants(session, context: "armed=t2 upcoming=t3")
+            guard let upcomingT3 = session.upcoming else { throw CheckFailure("t3 upcoming missing.") }
+            // Adopting unarmed t3 must be rejected and must NOT leak armed t2's relay.
+            try require(!session.adopt(upcomingT3), "adopt() must reject an upcoming item that is not armed.")
+            try require(!relayT2.isStopped && session.armed === armedT2,
+                        "Rejected adopt() must leave armed t2 intact.")
+            try assertSessionInvariants(session, context: "after rejected adopt(t3)")
+
+            // Now arm t3 -> armedT2's relay must be stopped; then stopTransport() must not leave upcoming holding a stopped relay.
+            await session.updateQueue(on: device)
+            try require(relayT2.isStopped, "Replacing armed t2 with t3 must stop t2's relay.")
+            try require(session.armed === upcomingT3 && session.upcoming === upcomingT3, "t3 should now be armed.")
+            try assertSessionInvariants(session, context: "after arming t3")
+
+            session.stopTransport()
+            try assertSessionInvariants(session, context: "after stopTransport while armed === upcoming")
+        }
+
+        // Counterexample 5c: clearing upcoming while updateQueue is awaiting device.setNext(...)
+        // must not arm a stopped relay or leave armed != nil after stopTransport().
+        do {
+            let session = DLNAPlaybackSession(clock: clock)
+            defer { session.stopTransport(); session.clearUpcoming() }
+
+            _ = try await driveTask(clock) {
+                try await withCheckedThrowingContinuation { continuation in
+                    session.start(t1, resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
+                }
+            }
+            session.prepareUpcoming(t2, resource: resource, device: device)
+            let ready = try await waitUntil(timeout: .seconds(5)) { session.hasQueueUpdate }
+            try require(ready, "t2 did not prepare for gated setNext.")
+
+            let loadsBefore = server.lock.withLock { () -> Int in
+                server.state.gateNextLoad = true
+                return server.state.nextLoads
+            }
+            let updateTask = Task { @MainActor in await session.updateQueue(on: device) }
+            let hitSetNext = try await waitUntil(timeout: .seconds(5)) {
+                server.lock.withLock { server.state.nextLoads > loadsBefore }
+            }
+            try require(hitSetNext, "updateQueue did not reach SetNextAVTransportURI.")
+            let staleRelay = session.upcoming?.relay
+            session.clearUpcoming()
+            server.releaseGate()
+            await updateTask.value
+            try require(staleRelay?.isStopped == true, "Cleared upcoming relay must be stopped.")
+            try require(session.armed == nil, "updateQueue must not arm an item cleared mid-SetNextAVTransportURI.")
+            try assertSessionInvariants(session, context: "after clearUpcoming mid-updateQueue")
+        }
+
+        // Counterexample 5d: stopTransport() mid-SetNextAVTransportURI must not leave armed != nil while relay == nil.
+        do {
+            let session = DLNAPlaybackSession(clock: clock)
+            defer { session.stopTransport(); session.clearUpcoming() }
+
+            _ = try await driveTask(clock) {
+                try await withCheckedThrowingContinuation { continuation in
+                    session.start(t1, resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
+                }
+            }
+            session.prepareUpcoming(t2, resource: resource, device: device)
+            _ = try await waitUntil(timeout: .seconds(5)) { session.hasQueueUpdate }
+            let loadsBefore = server.lock.withLock { () -> Int in
+                server.state.gateNextLoad = true
+                return server.state.nextLoads
+            }
+            let updateTask = Task { @MainActor in await session.updateQueue(on: device) }
+            _ = try await waitUntil(timeout: .seconds(5)) { server.lock.withLock { server.state.nextLoads > loadsBefore } }
+            let activeBefore = session.relay
+            let pendingRelay = session.upcoming?.relay
+            session.stopTransport()
+            server.releaseGate()
+            await updateTask.value
+            try require(activeBefore?.isStopped == true && pendingRelay?.isStopped == true,
+                        "Both active and abandoned next relays must be stopped after stopTransport mid-updateQueue.")
+            try require(session.relay == nil && session.armed == nil,
+                        "relay and armed must remain nil after stopTransport mid-updateQueue.")
+            try assertSessionInvariants(session, context: "after stopTransport mid-updateQueue")
+        }
+
+        // SetNextAVTransportURI failure must stop the failed upcoming relay, clear next.relay, and clear prior armed.
+        do {
+            let session = DLNAPlaybackSession(clock: clock)
+            defer {
+                server.lock.withLock { server.state.failSetNext = false }
+                session.stopTransport()
+                session.clearUpcoming()
+            }
+            _ = try await driveTask(clock) {
+                try await withCheckedThrowingContinuation { continuation in
+                    session.start(t1, resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
+                }
+            }
+            session.prepareUpcoming(t2, resource: resource, device: device)
+            _ = try await waitUntil(timeout: .seconds(5)) { session.hasQueueUpdate }
+            await session.updateQueue(on: device)
+            let armedRelay = session.armed?.relay
+            try require(armedRelay != nil, "t2 should be armed before failure test.")
+
+            server.lock.withLock { server.state.failSetNext = true }
+            session.prepareUpcoming(t3, resource: resource, device: device)
+            _ = try await waitUntil(timeout: .seconds(5)) { session.upcoming?.relay != nil }
+            let failedRelay = session.upcoming?.relay
+            await session.updateQueue(on: device)
+            server.lock.withLock { server.state.failSetNext = false }
+            try require(failedRelay?.isStopped == true && session.upcoming?.relay == nil && session.upcoming?.stream == nil,
+                        "Failed SetNextAVTransportURI must stop and clear the failed upcoming relay.")
+            try require(session.armed != nil && armedRelay?.isStopped == false,
+                        "When clearNext also fails, prior armed relay must stay live so the receiver's NextURI remains served.")
+            try assertSessionInvariants(session, context: "after failed SetNextAVTransportURI + failed clearNext")
+
+            // Once the receiver accepts SetNextAVTransportURI again, updateQueue clears and stops the stale armed relay.
+            await session.updateQueue(on: device)
+            try require(session.armed == nil && armedRelay?.isStopped == true,
+                        "Once clearNext succeeds, prior armed relay must be cleared and stopped.")
+            try assertSessionInvariants(session, context: "after clearNext recovers")
+        }
+
+        // Seeded randomized session lifecycle check (60 operations): verifies all session invariants
+        // and zero leaked relays across start, prepareUpcoming, updateQueue, clearUpcoming, adopt, stopTransport.
+        do {
+            let seed: UInt64 = 0x51A7_B005_2026_0005
+            var rng = SplitMix64(seed: seed)
+            let pool = [t1, t2, t3]
+            let session = DLNAPlaybackSession(clock: clock)
+            var observedRelays: [DLNARelay] = []
+
+            func recordRelays() {
+                for r in [session.relay, session.armed?.relay, session.upcoming?.relay].compactMap({ $0 }) {
+                    if !observedRelays.contains(where: { $0 === r }) { observedRelays.append(r) }
+                }
+            }
+
+            func assertNoLeakedRelays(_ ctx: String) throws {
+                let held = [session.relay, session.armed?.relay, session.upcoming?.relay].compactMap { $0 }
+                for r in observedRelays where !held.contains(where: { $0 === r }) {
+                    try require(r.isStopped, "\(ctx): unreferenced relay \(r.traceID) was leaked (not stopped).")
+                }
+            }
+
+            defer { session.stopTransport(); session.clearUpcoming() }
+            for step in 0..<60 {
+                let ctx = "seed=\(seed) step=\(step)"
+                switch rng.nextInt(in: 0...5) {
+                case 0:
+                    let entry = pool[rng.nextInt(in: 0...2)]
+                    _ = try await driveTask(clock) {
+                        try await withCheckedThrowingContinuation { continuation in
+                            session.start(entry, resource: resource, on: device, at: 0) { continuation.resume(with: $0) }
+                        }
+                    }
+                case 1:
+                    let entry = pool[rng.nextInt(in: 0...2)]
+                    session.prepareUpcoming(entry, resource: resource, device: device)
+                    _ = try await waitUntil(timeout: .seconds(5)) { session.upcoming?.relay != nil }
+                case 2:
+                    await session.updateQueue(on: device)
+                case 3:
+                    session.clearUpcoming()
+                case 4:
+                    if let candidate = session.upcoming {
+                        let expectedOK = (session.armed === candidate && candidate.relay != nil)
+                        let ok = session.adopt(candidate)
+                        try require(ok == expectedOK, "\(ctx): adopt() returned \(ok), expected \(expectedOK).")
+                    }
+                default:
+                    session.stopTransport()
+                }
+                recordRelays()
+                try assertSessionInvariants(session, context: ctx)
+                try assertNoLeakedRelays(ctx)
+            }
+            session.stopTransport()
+            session.clearUpcoming()
+            try assertSessionInvariants(session, context: "final cleanup")
+            try assertNoLeakedRelays("final cleanup")
+        }
     }
 }
