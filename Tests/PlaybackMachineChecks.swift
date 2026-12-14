@@ -9,6 +9,7 @@ enum PlaybackMachineChecks {
         CheckCase(parallel: "playbackMachineOutputSwitchProperty") { try outputSwitchSequenceProperty() },
         CheckCase(parallel: "playbackMachineMacTrackEndProperty") { try macNaturalEndProperty() },
         CheckCase(parallel: "playbackMachineStalledPlayingProperty") { try stalledPlayingProperty() },
+        CheckCase(parallel: "playbackMachineNextArmTimingProperty") { try nextArmTimingProperty() },
     ]
 
     // MARK: - Shared Helpers & Invariant Oracle
@@ -1083,6 +1084,110 @@ enum PlaybackMachineChecks {
             let expectedTFPos = Double(c.position)
             try require(!tfState.isPlaying && tfState.interruptedPosition == expectedTFPos && tfState.position == expectedTFPos,
                         "outputTransferFailed must interrupt at last confirmed position \(expectedTFPos), not cruised \(tfState.position).")
+        }
+    }
+
+    // MARK: - 8. DLNA Next-Track Arming Timing Property (Issue C)
+
+    private struct ArmTimingCase: Sendable, CustomStringConvertible {
+        let trackDuration: Int     // 0 = unknown, or 60...300
+        let resumeAt: Int          // 0 or mid-track resume
+        let earlyElapsedSec: Int   // 1...14
+
+        var description: String {
+            "dur=\(trackDuration)s, resumeAt=\(resumeAt)s, earlyElapsed=\(earlyElapsedSec)s"
+        }
+    }
+
+    static func nextArmTimingProperty() throws {
+        let gen = Gen.zip(
+            Gen.element(of: [0, 60, 120, 180, 240, 300]),
+            Gen.int(in: 0...100),
+            Gen.int(in: 1...14)
+        ).map { dur, rawResume, early in
+            let resume = dur == 0 ? 0 : min(rawResume, max(0, dur - 60))
+            return ArmTimingCase(trackDuration: dur, resumeAt: resume, earlyElapsedSec: early)
+        }
+
+        try forAll("playbackMachineNextArmTimingProperty", iterations: 200, gen) { c in
+            let t1 = Track(id: "arm-1", title: "Track 1", duration: c.trackDuration > 0 ? Double(c.trackDuration) : nil)
+            let t2 = Track(id: "arm-2", title: "Track 2", duration: 180)
+
+            var state = PlaybackState()
+            var now = ContinuousClock.now
+            _ = reduce(&state, .selectOutput(denonDLNA, prewake: false, hasPendingCleanup: false, playedOnPrevious: false), now: now)
+            _ = reduce(&state, .request(.catalog([t1, t2], index: 0, openQueue: false)), now: now)
+            guard let token = state.activeToken else { throw CheckFailure("Expected starting token.") }
+
+            let startPos = Double(max(1, c.resumeAt))
+            let startSample = DLNAPlaybackSample(
+                state: "PLAYING", trackURI: streamA.absoluteString, position: startPos,
+                duration: c.trackDuration > 0 ? Double(c.trackDuration) : nil, sampledAt: now
+            )
+            let startEffects = reduce(&state, .startConfirmed(token: token, stream: streamA, sample: startSample, resumed: true), now: now)
+            try assertInvariants(state, effects: startEffects, context: "startConfirmed arm timing")
+            let preparedAtStart = startEffects.contains { if case .prepareNext = $0 { return true }; return false }
+            try require(!preparedAtStart,
+                        "DLNA startConfirmed must not emit .prepareNext immediately when remaining > 15s (case: \(c)).")
+
+            // Early polls (elapsed < 15s, remaining > 45s) must NOT emit .prepareNext or .syncNextOnOutput.
+            now = now.advanced(by: .seconds(c.earlyElapsedSec))
+            let earlyPos = startPos + Double(c.earlyElapsedSec)
+            let earlySample = DLNAPlaybackSample(
+                state: "PLAYING", trackURI: streamA.absoluteString, position: earlyPos,
+                duration: c.trackDuration > 0 ? Double(c.trackDuration) : nil, sampledAt: now
+            )
+            let earlyEffects = reduce(&state, .outputSampled(token: token, sample: earlySample, armedEntry: nil, armedStream: nil, hasQueueUpdate: true), now: now)
+            try assertInvariants(state, effects: earlyEffects, context: "early poll arm timing")
+            let earlyArmed = earlyEffects.contains {
+                switch $0 { case .prepareNext, .syncNextOnOutput, .syncNextIfNeeded: return true; default: return false }
+            }
+            try require(!earlyArmed,
+                        "DLNA must not prepare or arm SetNextAVTransportURI early in playback (case: \(c)).")
+
+            // Once elapsed >= 15s and remaining <= 45s (or elapsed >= 30s for unknown duration),
+            // both .prepareNext and .syncNextOnOutput MUST fire.
+            let targetPos: Double
+            let advanceBy: Int
+            if c.trackDuration > 0 {
+                targetPos = Double(max(Int(earlyPos) + 1, c.trackDuration - 35))
+                advanceBy = max(16, Int(targetPos - earlyPos))
+            } else {
+                targetPos = earlyPos + 30
+                advanceBy = 30
+            }
+            now = now.advanced(by: .seconds(advanceBy))
+            let lateSample = DLNAPlaybackSample(
+                state: "PLAYING", trackURI: streamA.absoluteString, position: targetPos,
+                duration: c.trackDuration > 0 ? Double(c.trackDuration) : nil, sampledAt: now
+            )
+            let lateEffects = reduce(&state, .outputSampled(token: token, sample: lateSample, armedEntry: nil, armedStream: nil, hasQueueUpdate: true), now: now)
+            try assertInvariants(state, effects: lateEffects, context: "late poll arm timing")
+            let latePrepared = lateEffects.contains { if case .prepareNext(let entry) = $0 { return entry?.track.id == t2.id }; return false }
+            let lateSynced = lateEffects.contains { if case .syncNextOnOutput = $0 { return true }; return false }
+            try require(latePrepared && lateSynced,
+                        "Approaching track end must emit .prepareNext and .syncNextOnOutput (case: \(c), prep=\(latePrepared), sync=\(lateSynced)).")
+
+            // Resuming near the end (remaining <= 15s) must still prepare immediately for gapless handoff.
+            if c.trackDuration >= 60 {
+                var nearEndState = PlaybackState()
+                let nearNow = ContinuousClock.now
+                _ = reduce(&nearEndState, .selectOutput(denonDLNA, prewake: false, hasPendingCleanup: false, playedOnPrevious: false), now: nearNow)
+                _ = reduce(&nearEndState, .request(.catalog([t1, t2], index: 0, openQueue: false)), now: nearNow)
+                if let tok = nearEndState.activeToken {
+                    let nearSample = DLNAPlaybackSample(state: "PLAYING", trackURI: streamA.absoluteString,
+                                                        position: Double(c.trackDuration - 10), duration: Double(c.trackDuration), sampledAt: nearNow)
+                    let nearFx = reduce(&nearEndState, .startConfirmed(token: tok, stream: streamA, sample: nearSample, resumed: true), now: nearNow)
+                    let preparedNearEnd = nearFx.contains { if case .prepareNext(let e) = $0 { return e?.track.id == t2.id }; return false }
+                    try require(preparedNearEnd, "Resuming within 15s of track end must prepare next track immediately.")
+                }
+            }
+
+            // Mac output must still emit .prepareNext immediately (unaffected by DLNA arming delay).
+            var macState = PlaybackState()
+            let macEffects = reduce(&macState, .request(.catalog([t1, t2], index: 0, openQueue: false)), now: now)
+            let macPrepared = macEffects.contains { if case .prepareNext(let e) = $0 { return e?.track.id == t2.id }; return false }
+            try require(macPrepared, "Mac output must continue preparing the next track immediately.")
         }
     }
 }

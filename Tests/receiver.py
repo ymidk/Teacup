@@ -192,7 +192,8 @@ class Renderer:
                         elapsed = 28
                     elif elapsed >= 4:
                         elapsed = 0
-                return ("none", 0), {"TrackURI": self.uri, "RelTime": f"00:00:{elapsed:02d}", "TrackDuration": "00:00:30"}
+                duration = "00:03:00" if mode == "delayed-arm" else "00:00:30"
+                return ("none", 0), {"TrackURI": self.uri, "RelTime": f"{elapsed // 3600:02d}:{(elapsed % 3600) // 60:02d}:{elapsed % 60:02d}", "TrackDuration": duration}
             return ("none", 0), {}
 
     def advance(self, *, playing):
@@ -276,7 +277,7 @@ class DenonTelnetStub:
 
 class Fixture(BaseHTTPRequestHandler):
     denon_telnet = DenonTelnetStub()
-    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "end-clock-reset-silence", "denon-wake", "switch-loop", *CANCELLATION_CASES, *SILENT_STALL_CASES)}
+    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "end-clock-reset-silence", "denon-wake", "switch-loop", "delayed-arm", *CANCELLATION_CASES, *SILENT_STALL_CASES)}
 
     def log_message(self, *_):
         pass

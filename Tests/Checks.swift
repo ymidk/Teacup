@@ -257,6 +257,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("dlnaSilentStallFrozenPlayingCheck") { try await dlnaSilentStallFrozenPlayingCheck(origin) },
             CheckCase("dlnaSilentStallTransferTimeoutCheck") { try await dlnaSilentStallTransferTimeoutCheck(origin) },
             CheckCase("dlnaSilentStallStoppedCheck") { try await dlnaSilentStallStoppedCheck(origin) },
+            CheckCase("dlnaDelayedNextArmCheck") { try await dlnaDelayedNextArmCheck(origin) },
             CheckCase(parallel: "equalizerTapSafetyCheck") { try equalizerTapSafetyCheck() },
             CheckCase(parallel: "collaborationCreditsCheck") { try collaborationCreditsCheck() },
             CheckCase(parallel: "collaborationLyricsCheck") { try await collaborationLyricsCheck() },
@@ -1649,6 +1650,42 @@ func release(_ origin: URL, route: String) async throws {
                         "Play after STOPPED (\(route)) must restart from \(clock(expectedPos)).")
         }
         print("Mid-track DLNA STOPPED (same URI and cleared URI) interrupts and resumes cleanly.")
+    }
+
+    @MainActor static func dlnaDelayedNextArmCheck(_ origin: URL) async throws {
+        let route = "delayed-arm"
+        let testClock = TestClock()
+        let receiver = try await renderer(origin, route: route)
+        let library = Library(clock: testClock)
+        defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+        let path = URL(fileURLWithPath: CommandLine.arguments[2]).absoluteString
+        let first = Track(id: path, title: "Long Track One", duration: 180)
+        let second = Track(id: path + "#2", title: "Long Track Two", duration: 180)
+        library.files = [first, second]
+        library.addDiscoveredOutput(receiver)
+        library.selectOutput(receiver)
+        library.play([first, second])
+
+        let started = try await drive(testClock, origin: origin, route: route) {
+            library.playing && !library.outputBusy
+        }
+        try require(started, "Long DLNA track must start playing.")
+
+        // Early in a 3-minute track (first 20s), Teacup must NOT prefetch or send SetNextAVTransportURI.
+        _ = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(20)) { false }
+        let earlyCounts = try await counts(origin, route: route)
+        try require(earlyCounts.nextLoads == 0 && library.dlna.upcoming == nil && library.dlna.armed == nil,
+                    "Early in a 3-minute DLNA track, SetNextAVTransportURI must not arm yet (nextLoads=\(earlyCounts.nextLoads)).")
+
+        // Seeking into the last 45s of the track (140s / 180s, after >15s elapsed) arms the next track cleanly.
+        library.seek(140)
+        let armed = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(10)) {
+            try await counts(origin, route: route).nextLoads > 0 && library.dlna.armed != nil
+        }
+        let lateCounts = try await counts(origin, route: route)
+        try require(armed && lateCounts.nextLoads == 1 && library.dlna.armed?.entry.track.id == second.id,
+                    "Approaching the end of a DLNA track must prepare and arm SetNextAVTransportURI once.")
+        print("DLNA delays next-track preparation and SetNextAVTransportURI until approaching track end.")
     }
 
     static func equalizerTapSafetyCheck() throws {

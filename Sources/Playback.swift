@@ -106,6 +106,11 @@ enum PlaybackPhase: Sendable {
             var cruising = false, showingControlWarning = false
         }
 
+        static let relayNextStartDelay: Duration = .seconds(15)
+        static let relayNextRemainingWindow: Double = 45
+        static let relayNextImmediateRemaining: Double = 15
+        static let relayNextUnknownLengthDelay: Duration = .seconds(30)
+
         let token: PlaybackToken
         let entry: PlaybackQueue.Entry
         var transport: Transport
@@ -119,6 +124,18 @@ enum PlaybackPhase: Sendable {
         var listenTracker = ListenTracker()
         var recordedListen = false
         var localSeekToken: PlaybackToken?
+        var startedAt: ContinuousClock.Instant
+        var preparedNextForRelay = false
+
+        func shouldArmNextRelay(at now: ContinuousClock.Instant) -> Bool {
+            let elapsed = startedAt.duration(to: now)
+            if length > 0 {
+                let remaining = max(0, length - position)
+                if remaining <= Self.relayNextImmediateRemaining { return true }
+                return elapsed >= Self.relayNextStartDelay && remaining <= Self.relayNextRemainingWindow
+            }
+            return elapsed >= Self.relayNextUnknownLengthDelay
+        }
     }
 
     case idle
@@ -658,7 +675,8 @@ private struct PlaybackReducer {
             effects.append(.prepareAutoplay)
         } else {
             let seekTok: PlaybackToken? = clamped > 0 ? state.allocateToken() : nil
-            var s = PlaybackPhase.ActiveSession(token: token, entry: entry, transport: autoplay ? .playing : .paused, position: clamped, length: len)
+            var s = PlaybackPhase.ActiveSession(token: token, entry: entry, transport: autoplay ? .playing : .paused,
+                                                position: clamped, length: len, startedAt: now)
             _ = s.listenTracker.advance(to: clamped, length: len, playing: autoplay)
             s.localSeekToken = seekTok
             state.phase = .active(s)
@@ -671,7 +689,8 @@ private struct PlaybackReducer {
         token: PlaybackToken, entry: PlaybackQueue.Entry, transport: PlaybackPhase.ActiveSession.Transport,
         position: Double, length: Double, polling: PlaybackPhase.ActiveSession.PollingState?, recordIf: Bool
     ) {
-        var session = PlaybackPhase.ActiveSession(token: token, entry: entry, transport: transport, position: position, length: length, polling: polling)
+        var session = PlaybackPhase.ActiveSession(token: token, entry: entry, transport: transport,
+                                                  position: position, length: length, polling: polling, startedAt: now)
         _ = session.listenTracker.advance(to: position, length: length, playing: transport.isPlaying)
         if recordIf { recordListeningIfNeeded(on: &session) }
         state.phase = .active(session)
@@ -752,8 +771,13 @@ private struct PlaybackReducer {
             let elapsed = max(0, durationSeconds(poll.lastPositionSample.duration(to: now)))
             let estimated = poll.clockPhase.position(at: now) ?? (sampled + elapsed)
             effects.append(.syncIndicator(position: s.length > 0 ? min(s.length, estimated) : estimated, at: now, advancing: true, easing: false))
+            let readyToArm = s.shouldArmNextRelay(at: now)
+            if state.capabilities.relay && readyToArm && !s.preparedNextForRelay {
+                s.preparedNextForRelay = true
+                effects.append(.prepareNext(state.nextEntry(automatic: true)))
+            }
             s.polling = poll; state.phase = .active(s)
-            if state.capabilities.nativeHandoff { effects.append(.syncNextIfNeeded(token: token)) }
+            if state.capabilities.nativeHandoff && readyToArm { effects.append(.syncNextIfNeeded(token: token)) }
             effects.append(.scheduleTimer(.poll(token), after: .seconds(1)))
             if checkFault { effects.append(.checkTransferFault(token: token)) }
             return
@@ -971,7 +995,13 @@ private struct PlaybackReducer {
                     && poll.stalledSamples == 0
                     && sample.position.map { $0 >= 5 && s.length - $0 > 15 } ?? false
             }
-            if state.capabilities.nativeHandoff && hasQueueUpdate && s.pendingCommand == nil {
+            let readyToArm = s.shouldArmNextRelay(at: now)
+            if state.capabilities.relay && s.transport.isPlaying && readyToArm && !s.preparedNextForRelay {
+                s.preparedNextForRelay = true
+                effects.append(.prepareNext(state.nextEntry(automatic: true)))
+            }
+            let canSyncNext = readyToArm || armedStream != nil
+            if state.capabilities.nativeHandoff && hasQueueUpdate && canSyncNext && s.pendingCommand == nil {
                 let cmd = state.allocateToken()
                 s.pendingCommand = .init(token: cmd, kind: .syncNext, deferred: nil)
                 effects.append(.syncNextOnOutput(token: token, commandToken: cmd))
@@ -1093,7 +1123,19 @@ private struct PlaybackReducer {
     }
 
     private mutating func emitPrepareNext() {
-        guard case .active = state.phase else { return }
+        guard case .active(var s) = state.phase else { return }
+        if state.capabilities.relay {
+            guard s.shouldArmNextRelay(at: now) else {
+                if s.preparedNextForRelay {
+                    s.preparedNextForRelay = false
+                    state.phase = .active(s)
+                }
+                effects.append(.clearNext)
+                return
+            }
+            s.preparedNextForRelay = true
+            state.phase = .active(s)
+        }
         effects.append(.prepareNext(state.nextEntry(automatic: true)))
     }
 

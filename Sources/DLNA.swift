@@ -203,6 +203,9 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
     private static let http = URLSession(
         configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil
     )
+    private static let prefetchHTTP = URLSession(
+        configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil
+    )
 
     static func discover(onFound: @escaping @Sendable (Self) async -> Void = { _ in }) async throws -> [Self] {
         let (responses, continuation) = AsyncThrowingStream.makeStream(of: (url: URL, peer: String).self)
@@ -1284,6 +1287,9 @@ final class DLNARelay: Sendable {
     private static let http = URLSession(
         configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil
     )
+    private static let prefetchHTTP = URLSession(
+        configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil
+    )
     private let listener: NWListener
     private let peer: String
     private let local: String
@@ -1316,11 +1322,12 @@ final class DLNARelay: Sendable {
                         headerTimeout: DispatchTimeInterval = .seconds(5),
                         clock: any AppClock = ContinuousClock()) async throws -> DLNARelay {
         let audio: DLNAAudioFile
+        let session = fullyBuffered ? prefetchHTTP : http
         if fullyBuffered || resource.source.isFileURL {
-            audio = try await DLNAAudioFile.prepare(resource.source, using: http, fullyBuffered: fullyBuffered)
+            audio = try await DLNAAudioFile.prepare(resource.source, using: session, fullyBuffered: fullyBuffered)
         } else {
             audio = try await withThrowingTaskGroup(of: DLNAAudioFile.self) { tasks in
-                tasks.addTask { try await DLNAAudioFile.prepare(resource.source, using: http, fullyBuffered: fullyBuffered) }
+                tasks.addTask { try await DLNAAudioFile.prepare(resource.source, using: session, fullyBuffered: fullyBuffered) }
                 tasks.addTask {
                     try await clock.sleep(for: .seconds(8))
                     throw DLNAError(message: "The music server took too long to open this track. Press Play to try again.")
