@@ -2196,6 +2196,23 @@ func release(_ origin: URL, route: String) async throws {
             Artist(id: id, name: name, coverArt: cover, albumCount: albums, musicBrainzId: nil)
         }
 
+        // 0. Multi-word library names stay whole inside a larger collaboration, and stay standalone themselves.
+        do {
+            let dir = ArtistDirectory(rawArtists: [
+                artist("ab", "Above & Beyond"),
+                artist("avb", "Armin van Buuren"),
+                artist("c", "Above & Beyond & Armin van Buuren"),
+                artist("sg", "Simon & Garfunkel")
+            ])
+            try require(dir.compoundIDs == ["c"],
+                        "Only the three-way collaboration is a compound; 'Above & Beyond' and 'Simon & Garfunkel' stay whole.")
+            try require(dir.artist(named: "Above") == nil && dir.artist(named: "Beyond") == nil,
+                        "Splitting must not invent 'Above' or 'Beyond' artists.")
+            try require(dir.sourceIDs(for: dir.artist(id: "ab")!) == ["ab", "c"]
+                        && dir.sourceIDs(for: dir.artist(id: "avb")!) == ["avb", "c"],
+                        "Both whole names must gain the collaboration's albums.")
+        }
+
         // 1. All supported collaboration separators split when at least one piece matches a standalone artist.
         let separators = [" & ", ", ", " x ", " X ", " + ", " vs ", " vs. ", " with ", " and "]
         for (idx, sep) in separators.enumerated() {

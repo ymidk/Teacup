@@ -232,6 +232,37 @@ struct ArtistDirectory: Sendable, Equatable {
             .filter { !$0.isEmpty }
     }
 
+    /// Splits like `splitCollaboration`, but keeps any run of adjacent pieces whose original text is a
+    /// name in `known` together, preferring the longest run, so "Above & Beyond & Armin van Buuren"
+    /// becomes ["Above & Beyond", "Armin van Buuren"] when "Above & Beyond" is in the library.
+    /// The whole string never counts as a run, since every compound is its own library entry.
+    static func splitCollaboration(_ raw: String, keeping known: Set<String>) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let separator = /(?i)(?:,\s+(?:(?:&|and)\s+)?|\s+(?:&|x|\+|vs\.?|with|and)\s+)/
+        var ranges: [Range<String.Index>] = []
+        var cursor = trimmed.startIndex
+        for match in trimmed.matches(of: separator) {
+            if match.range.lowerBound > cursor { ranges.append(cursor..<match.range.lowerBound) }
+            cursor = match.range.upperBound
+        }
+        if cursor < trimmed.endIndex { ranges.append(cursor..<trimmed.endIndex) }
+        guard ranges.count > 1 else { return ranges.isEmpty ? [] : [trimmed] }
+        var pieces: [String] = []
+        var i = 0
+        while i < ranges.count {
+            var end = i
+            for j in stride(from: ranges.count - 1, to: i, by: -1) where !(i == 0 && j == ranges.count - 1) {
+                let span = String(trimmed[ranges[i].lowerBound..<ranges[j].upperBound])
+                if known.contains(ReleaseCatalog.normalizedName(span)) { end = j; break }
+            }
+            pieces.append(String(trimmed[ranges[i].lowerBound..<ranges[end].upperBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines))
+            i = end + 1
+        }
+        return pieces.filter { !$0.isEmpty }
+    }
+
     private static func mergeAlbumCount(_ lhs: Int?, _ rhs: Int?) -> Int? {
         switch (lhs, rhs) {
         case (nil, nil): nil
@@ -242,17 +273,22 @@ struct ArtistDirectory: Sendable, Equatable {
     }
 
     init(rawArtists: [Artist]) {
-        // Pass 1: index all standalone artists (names that do not split on collaboration separators).
+        // Pass 1: an artist is standalone unless its name splits into pieces, at least one of which is
+        // another library artist. Multi-word names such as "Above & Beyond" stay standalone and can be
+        // matched as a whole piece of a larger collaboration.
+        let allNorms = Set(rawArtists.map { ReleaseCatalog.normalizedName($0.name) }.filter { !$0.isEmpty })
         var standaloneByNorm: [String: Artist] = [:]
         for artist in rawArtists {
-            let pieces = Self.splitCollaboration(artist.name)
-            if pieces.count == 1 {
-                let norm = ReleaseCatalog.normalizedName(pieces[0])
-                if !norm.isEmpty, standaloneByNorm[norm] == nil {
-                    standaloneByNorm[norm] = artist
-                }
+            let norm = ReleaseCatalog.normalizedName(artist.name)
+            guard !norm.isEmpty else { continue }
+            let pieces = Self.splitCollaboration(artist.name, keeping: allNorms)
+                .map(ReleaseCatalog.normalizedName)
+            let isCompound = Set(pieces).count > 1 && pieces.contains { $0 != norm && allNorms.contains($0) }
+            if !isCompound, standaloneByNorm[norm] == nil {
+                standaloneByNorm[norm] = artist
             }
         }
+        let standaloneNorms = Set(standaloneByNorm.keys)
 
         // Pass 2: detect collaborations whose pieces match at least one standalone artist.
         var hiddenIDs = Set<String>()
@@ -272,7 +308,7 @@ struct ArtistDirectory: Sendable, Equatable {
         var creditsByNorm: [String: [CreditedArtist]] = [:]
 
         for artist in rawArtists {
-            let pieces = Self.splitCollaboration(artist.name)
+            let pieces = Self.splitCollaboration(artist.name, keeping: standaloneNorms)
             guard pieces.count > 1 else { continue }
             var uniquePieces: [(name: String, norm: String)] = []
             var seenNorms = Set<String>()
