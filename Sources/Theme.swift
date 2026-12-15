@@ -47,10 +47,22 @@ extension View {
 enum CatalogCover {
     private static let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
 
+    private static func memoryKey(_ id: UUID, maxPixels: Int) -> String {
+        "cover-art-archive|\(id.uuidString)#\(maxPixels)"
+    }
+
+    @MainActor static func cachedArtwork(_ id: UUID, maxPixels: Int = 250) -> NSImage? {
+        ArtworkMemoryCache.shared.image(for: memoryKey(id, maxPixels: maxPixels))
+    }
+
     @MainActor static func artwork(_ id: UUID, maxPixels: Int = 250) async -> NSImage? {
+        let memKey = memoryKey(id, maxPixels: maxPixels)
+        if let cached = ArtworkMemoryCache.shared.image(for: memKey) { return cached }
         let key = "cover-art-archive|\(id.uuidString)"
         guard let cgImage = await CoverCache.shared.cgImage(for: key, maxPixels: maxPixels, load: { await download(id) }) else { return nil }
-        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        ArtworkMemoryCache.shared.store(image, for: memKey, cost: cgImage.width * cgImage.height * 4)
+        return image
     }
 
     private static func download(_ id: UUID, thumbnail: Bool = true) async -> Data? {
@@ -100,7 +112,7 @@ struct HoverZoomModifier: ViewModifier {
     }
 }
 
-struct RecordArt: View {
+@MainActor struct RecordArt: View {
     let id: String?
     let server: Server?
     var pixels = 360
@@ -108,6 +120,7 @@ struct RecordArt: View {
     var zoomsOnHover = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var artwork: NSImage?
+    @State private var loadedKey: String?
 
     private var artworkKey: String? {
         let local = server.flatMap { server in id.map { server.root.absoluteString + "|" + server.username + "|" + $0 + "|\(pixels)" } }
@@ -115,12 +128,23 @@ struct RecordArt: View {
         return parts.isEmpty ? nil : parts.joined(separator: "|")
     }
 
+    private var cachedImage: NSImage? {
+        if let id, let server, let local = server.cachedArtwork(id, size: pixels) {
+            return local
+        }
+        if let catalog = release?.catalog, let archived = CatalogCover.cachedArtwork(catalog.id, maxPixels: pixels) {
+            return archived
+        }
+        return nil
+    }
+
     var body: some View {
+        let displayed = (loadedKey == artworkKey ? artwork : nil) ?? cachedImage
         LinearGradient(colors: [chrome, surface],
                        startPoint: .topLeading, endPoint: .bottomTrailing)
             .overlay {
-                if let artwork {
-                    Image(nsImage: artwork)
+                if let displayed {
+                    Image(nsImage: displayed)
                         .resizable()
                         .scaledToFill()
                         .modifier(HoverZoomModifier(enabled: zoomsOnHover, reduceMotion: reduceMotion))
@@ -148,15 +172,61 @@ struct RecordArt: View {
             }
             .accessibilityHidden(true)
             .task(id: artworkKey) {
+                let key = artworkKey
+                if let cached = cachedImage {
+                    artwork = cached
+                    loadedKey = key
+                    return
+                }
                 artwork = nil
+                loadedKey = key
                 if let id, let server, let local = await server.artwork(id, size: pixels), !Task.isCancelled {
-                    artwork = local
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                        artwork = local
+                        loadedKey = key
+                    }
                     return
                 }
                 guard !Task.isCancelled, let catalog = release?.catalog,
                       let archived = await CatalogCover.artwork(catalog.id, maxPixels: pixels), !Task.isCancelled else { return }
-                artwork = archived
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                    artwork = archived
+                    loadedKey = key
+                }
             }
+    }
+}
+
+/// Shows a subtle progress indicator only after `delay` elapses so fast loads and cache hits never flash a spinner.
+@MainActor struct DelayedProgressView: View {
+    let title: String?
+    var delay: Duration = .milliseconds(180)
+    @Environment(\.appClock) private var clock
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var visible = false
+
+    init(_ title: String? = nil, delay: Duration = .milliseconds(180)) {
+        self.title = title
+        self.delay = delay
+    }
+
+    var body: some View {
+        Group {
+            if let title {
+                ProgressView(title).controlSize(.small)
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .opacity(visible ? 1 : 0)
+        .accessibilityHidden(!visible)
+        .task {
+            do { try await clock.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .easeIn(duration: 0.14)) {
+                visible = true
+            }
+        }
     }
 }
 

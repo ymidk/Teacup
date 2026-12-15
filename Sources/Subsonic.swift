@@ -3,6 +3,7 @@ import CoreAudio
 import CryptoKit
 import Darwin
 import ImageIO
+import os
 import Security
 
 struct Track: Codable, Identifiable, Sendable {
@@ -837,24 +838,114 @@ actor CoverCache {
     }
 }
 
+@MainActor final class ArtworkMemoryCache {
+    static let shared = ArtworkMemoryCache()
+    private let cache = NSCache<NSString, NSImage>()
+
+    private init() {
+        cache.totalCostLimit = 64 * 1024 * 1024
+    }
+
+    func image(for key: String) -> NSImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func store(_ image: NSImage, for key: String, cost: Int) {
+        cache.setObject(image, forKey: key as NSString, cost: max(1, cost))
+    }
+
+    func clear() {
+        cache.removeAllObjects()
+    }
+}
+
+enum CatalogPageLoader {
+    /// Reads paginated catalog batches while coalescing intermediate updates so fast loads publish once
+    /// without repeated re-sorting, while slow or very large catalogs still stream progressively.
+    static func load<Item: Identifiable & Sendable>(
+        pageSize: Int = 500,
+        clock: any AppClock = ContinuousClock(),
+        publishDelay: Duration = .milliseconds(350),
+        publishInterval: Duration = .milliseconds(450),
+        onPage: @MainActor ([Item]) -> Void,
+        fetchPage: @Sendable (Int, Int) async throws -> [Item]
+    ) async throws -> [Item] {
+        var items: [Item] = []
+        var seen = Set<Item.ID>()
+        var position = 0
+        let startedAt = clock.now
+        var lastPublishAt: ContinuousClock.Instant?
+        var publishedCount = -1
+        while true {
+            try Task.checkCancellation()
+            let rows = try await fetchPage(position, pageSize)
+            try Task.checkCancellation()
+            let fresh = rows.filter { seen.insert($0.id).inserted }
+            guard !fresh.isEmpty else { break }
+            items.append(contentsOf: fresh)
+            position += rows.count
+            let now = clock.now
+            let shouldPublish: Bool
+            if let lastPublishAt {
+                shouldPublish = lastPublishAt.duration(to: now) >= publishInterval
+            } else {
+                shouldPublish = startedAt.duration(to: now) >= publishDelay
+            }
+            if shouldPublish && items.count != publishedCount {
+                await onPage(items)
+                lastPublishAt = now
+                publishedCount = items.count
+            }
+        }
+        try Task.checkCancellation()
+        if items.count != publishedCount {
+            await onPage(items)
+        }
+        return items
+    }
+}
+
 actor AlbumDetailCache {
     static let shared = AlbumDetailCache()
+    private static let ttl: Duration = .seconds(90)
+    private static let capacity = 64
+    private let fastCache = OSAllocatedUnfairLock<[String: (value: Reply.AlbumDetail, time: ContinuousClock.Instant)]>(initialState: [:])
     private var saved: [String: (value: Reply.AlbumDetail, time: ContinuousClock.Instant)] = [:]
     private var pending: [String: Task<Reply.AlbumDetail?, Error>] = [:]
 
+    nonisolated func cachedDetail(on server: Server, id: String, now: ContinuousClock.Instant = .now) -> Reply.AlbumDetail? {
+        let key = server.historyKey + "|" + id
+        return fastCache.withLock { entries in
+            guard let entry = entries[key], entry.time.duration(to: now) < Self.ttl else { return nil }
+            return entry.value
+        }
+    }
+
+    func clear() {
+        saved.removeAll()
+        fastCache.withLock { $0.removeAll() }
+    }
+
     func detail(on server: Server, id: String) async throws -> Reply.AlbumDetail? {
         let key = server.historyKey + "|" + id
-        if let entry = saved[key], entry.time.duration(to: .now) < .seconds(90) { return entry.value }
+        if let entry = saved[key], entry.time.duration(to: .now) < Self.ttl { return entry.value }
         if let task = pending[key] { return try await task.value }
         let task = Task { try await server.request("getAlbum", ["id": id], timeout: 5).album }
         pending[key] = task
         defer { pending[key] = nil }
         let detail = try await task.value
         if let detail {
-            if saved.count >= 24, let oldest = saved.min(by: { $0.value.time < $1.value.time })?.key {
+            let now = ContinuousClock.now
+            if saved.count >= Self.capacity, let oldest = saved.min(by: { $0.value.time < $1.value.time })?.key {
                 saved[oldest] = nil
             }
-            saved[key] = (detail, .now)
+            saved[key] = (detail, now)
+            fastCache.withLock { entries in
+                if entries.count >= Self.capacity, let oldest = entries.min(by: { $0.value.time < $1.value.time })?.key {
+                    entries[oldest] = nil
+                }
+                entries[key] = (detail, now)
+            }
         }
         return detail
     }
@@ -1145,13 +1236,22 @@ struct Server: Codable, Sendable {
         }
     }
 
+    func topSongs(for artist: Artist, timeout: TimeInterval = 2.5) async -> [Track] {
+        var params = ["artist": artist.name, "count": "5"]
+        if !ArtistDirectory.isSyntheticID(artist.id) { params["id"] = artist.id }
+        let ranked = try? await request("getTopSongs", params, timeout: timeout).topSongs?.song
+        guard !Task.isCancelled else { return [] }
+        var seen = Set<String>()
+        return Array((ranked ?? []).filter { $0.isVideo != true && seen.insert($0.id).inserted }.prefix(5))
+    }
+
     func catalogTracks(from albums: [Album]) async throws -> [Track] {
         var tracks: [Track] = []
         var seen = Set<String>()
         for offset in stride(from: 0, to: albums.count, by: 4) {
             let batch = Array(albums[offset..<min(offset + 4, albums.count)])
             let group = try await concurrentTryMap(batch) { album -> [Track] in
-                guard let detail = try await request("getAlbum", ["id": album.id]).album else {
+                guard let detail = try await AlbumDetailCache.shared.detail(on: self, id: album.id) else {
                     throw MusicError(message: "The server didn’t return one of the artist’s albums.")
                 }
                 return detail.song ?? []
@@ -1183,9 +1283,21 @@ struct Server: Codable, Sendable {
         return await CoverCache.shared.cgImage(for: key, maxPixels: size) { await fetchCoverData(id, size: size) }
     }
 
+    private func artworkMemoryKey(_ id: String, size: Int) -> String {
+        historyKey + "|" + id + "|" + String(size)
+    }
+
+    @MainActor func cachedArtwork(_ id: String, size: Int) -> NSImage? {
+        ArtworkMemoryCache.shared.image(for: artworkMemoryKey(id, size: size))
+    }
+
     @MainActor func artwork(_ id: String, size: Int) async -> NSImage? {
+        let key = artworkMemoryKey(id, size: size)
+        if let cached = ArtworkMemoryCache.shared.image(for: key) { return cached }
         guard let cgImage = await artworkCGImage(id, size: size) else { return nil }
-        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        ArtworkMemoryCache.shared.store(image, for: key, cost: cgImage.width * cgImage.height * 4)
+        return image
     }
 }
 

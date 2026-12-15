@@ -1021,6 +1021,7 @@ enum AlphabeticalIndex {
 @MainActor struct AlphabeticalBrowser<Item: Identifiable & Sendable, Rows: View>: View {
     let title: String
     let items: [Item]
+    var contentVersion = 0
     let name: KeyPath<Item, String>
     let detail: (Item) -> String
     let active: Bool
@@ -1044,19 +1045,22 @@ enum AlphabeticalIndex {
     @State private var ordered: [Item] = []
     @State private var letters = Set<String>()
     @State private var filterRevision = 0
+    @State private var indexedVersion = -1
+
+    private var indexing: Bool { !items.isEmpty && indexedVersion != contentVersion }
+    private var isBusy: Bool { loading || indexing }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SearchBar(placeholder: "Search \(title.lowercased())", text: $query)
+            SearchBar(placeholder: "Search \(title.lowercased())", text: $query,
+                      searching: isBusy && !sections.isEmpty)
 
             if let failure { FailureBanner(message: failure, retry: retry) }
-            if loading {
-                ProgressView(items.isEmpty ? "Loading \(title.lowercased())…" : "Loading more \(title.lowercased())…")
-                    .controlSize(.small)
-            }
             if !sections.isEmpty {
                 results
-            } else if !loading && failure == nil {
+            } else if isBusy {
+                DelayedProgressView("Loading \(title.lowercased())…")
+            } else if failure == nil {
                 Text(query.isEmpty ? "No \(title.lowercased())" : "No matches")
                     .foregroundStyle(mutedText)
             }
@@ -1067,14 +1071,26 @@ enum AlphabeticalIndex {
         .padding(.bottom, 12)
         .frame(maxWidth: 1200, maxHeight: .infinity, alignment: .topLeading)
         .frame(maxWidth: .infinity)
-        .task(id: items.count) {
+        .task(id: contentVersion) {
+            if items.isEmpty {
+                index = []
+                filter()
+                indexedVersion = contentVersion
+                return
+            }
             let snapshot = items.map { ($0, $0[keyPath: name], detail($0)) }
-            let built = await Task.detached(priority: .userInitiated) {
-                AlphabeticalIndex.build(snapshot)
-            }.value
+            let built: [AlphabeticalIndex.Entry<Item>]
+            if snapshot.count <= 400 {
+                built = AlphabeticalIndex.build(snapshot)
+            } else {
+                built = await Task.detached(priority: .userInitiated) {
+                    AlphabeticalIndex.build(snapshot)
+                }.value
+            }
             guard !Task.isCancelled else { return }
             index = built
             filter()
+            indexedVersion = contentVersion
         }
         .task(id: query) {
             if !query.isEmpty {

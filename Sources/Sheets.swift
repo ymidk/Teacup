@@ -4,13 +4,27 @@ import SwiftUI
     @ObservedObject var library: Library
     let song: Track
     let added: (String) -> Void
-    @State private var playlists: [MusicPlaylist] = []
-    @State private var working = true
+    @State private var playlists: [MusicPlaylist]
+    @State private var working: Bool
+    @State private var saving = false
     @State private var failure: String?
+
+    init(library: Library, song: Track, added: @escaping (String) -> Void) {
+        self.library = library
+        self.song = song
+        self.added = added
+        if let server = library.server, let cached = library.cachedPlaylists {
+            _playlists = State(initialValue: cached.filter { $0.owner == nil || $0.owner == server.username })
+            _working = State(initialValue: false)
+        } else {
+            _playlists = State(initialValue: [])
+            _working = State(initialValue: true)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if working { ProgressView().controlSize(.small) }
+            if working && playlists.isEmpty { DelayedProgressView() }
             if let failure {
                 Text(failure).font(.callout).foregroundStyle(mutedText)
             } else if !working && playlists.isEmpty {
@@ -21,10 +35,10 @@ import SwiftUI
                     LazyVStack(alignment: .leading, spacing: 3) {
                         ForEach(playlists) { playlist in
                             Button {
-                                working = true
+                                saving = true
                                 failure = nil
                                 Task {
-                                    defer { working = false }
+                                    defer { saving = false }
                                     do {
                                         try await library.addToPlaylist(song, playlist: playlist)
                                         added(playlist.name)
@@ -39,7 +53,7 @@ import SwiftUI
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             .buttonStyle(SubtleButton(row: true))
-                            .disabled(working)
+                            .disabled(saving)
                         }
                     }
                 }
@@ -54,9 +68,10 @@ import SwiftUI
             do {
                 let result = try await server.request("getPlaylists").playlists?.playlist ?? []
                 try Task.checkCancellation()
+                library.cachePlaylists(result)
                 playlists = result.filter { $0.owner == nil || $0.owner == server.username }
             } catch {
-                if !Task.isCancelled { failure = error.localizedDescription }
+                if !Task.isCancelled && playlists.isEmpty { failure = error.localizedDescription }
             }
         }
     }

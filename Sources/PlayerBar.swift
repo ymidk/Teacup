@@ -452,16 +452,25 @@ struct AirPlayPicker: NSViewRepresentable {
             }
         }
         .frame(maxWidth: 1120, maxHeight: 780).onExitCommand(perform: close)
-        .onChange(of: library.current?.id) { playlistFeedback = nil }
+        .onChange(of: library.current?.id) {
+            playlistFeedback = nil
+            lyricsRetry = 0
+        }
         .task(id: LyricsRequest(songID: panel == .lyrics ? library.current?.id : nil, retry: lyricsRetry)) {
-            lyricsResult = nil; lyricsError = false; loading = false
-            guard panel == .lyrics, let song = library.current else { return }
-            loading = true
+            lyricsError = false
+            guard panel == .lyrics, let song = library.current else {
+                lyricsResult = nil; loading = false; return
+            }
+            let forceRefresh = lyricsRetry > 0
+            if !forceRefresh, let cached = LyricsCatalog.cachedResult(for: song, directory: library.artistDirectory) {
+                lyricsResult = cached; loading = false; return
+            }
+            lyricsResult = nil; loading = true
             do {
                 if library.server != nil && !library.hasLoadedArtistDirectory {
                     _ = try? await library.loadArtistDirectory()
                 }
-                let result = try await LyricsCatalog.lookup(song, directory: library.artistDirectory)
+                let result = try await LyricsCatalog.lookup(song, directory: library.artistDirectory, forceRefresh: forceRefresh)
                 try Task.checkCancellation(); lyricsResult = result
             } catch { if !Task.isCancelled { lyricsError = true } }
             if !Task.isCancelled { loading = false }
@@ -545,8 +554,11 @@ struct AirPlayPicker: NSViewRepresentable {
     }
 
     private var lyricPane: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if case .lyrics(let lyrics) = lyricsResult {
+        let resolvedLyrics = lyricsResult ?? (lyricsRetry == 0 ? library.current.flatMap {
+            LyricsCatalog.cachedResult(for: $0, directory: library.artistDirectory)
+        } : nil)
+        return VStack(alignment: .leading, spacing: 8) {
+            if case .lyrics(let lyrics) = resolvedLyrics {
                 PlaybackPositionReader(clock: library.playbackPosition) { position in
                     let active = lyrics.activeLine(at: position)
                     ScrollViewReader { scroll in
@@ -567,11 +579,11 @@ struct AirPlayPicker: NSViewRepresentable {
                     }
                 }
             } else if loading {
-                ProgressView("Loading lyrics…").controlSize(.small)
+                DelayedProgressView("Loading lyrics…")
             } else if lyricsError {
                 Text("Couldn’t reach the lyrics catalog.").foregroundStyle(mutedText)
                 Button("Retry Lyrics") { lyricsRetry += 1 }.buttonStyle(SubtleButton())
-            } else if case .instrumental = lyricsResult {
+            } else if case .instrumental = resolvedLyrics {
                 Text("Instrumental track").foregroundStyle(mutedText)
             } else {
                 Text("No matching lyrics found.").foregroundStyle(mutedText)

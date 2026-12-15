@@ -527,6 +527,29 @@ class Fixture(BaseHTTPRequestHandler):
             elif endpoint == "/rest/getRandomSongs.view":
                 fresh = {"id": "unplayed-library-song", "title": "Unplayed Song", "albumId": "unplayed-album"}
                 response["randomSongs"] = {"song": [repeat, fresh]}
+            elif endpoint == "/rest/getTopSongs.view":
+                artist_name = qs.get("artist", [""])[0].lower()
+                if artist_name == "deadmau5":
+                    response["topSongs"] = {"song": [
+                        {"id": "top-dm-1", "title": "Strobe", "artist": "Deadmau5", "album": "For Lack of a Better Name", "albumId": "al-dm-1", "duration": 637},
+                        {"id": "top-dm-1", "title": "Strobe (Duplicate)", "artist": "Deadmau5", "duration": 637},
+                        {"id": "top-dm-vid", "title": "Strobe Video", "artist": "Deadmau5", "isVideo": True, "duration": 637},
+                        {"id": "top-dm-2", "title": "Ghosts 'n' Stuff", "artist": "Deadmau5", "album": "For Lack of a Better Name", "albumId": "al-dm-1", "duration": 328},
+                    ]}
+                elif artist_name == "flume":
+                    response["status"] = "failed"
+                    response["error"] = {"code": 70, "message": "Top songs unavailable"}
+            elif endpoint == "/rest/getAlbumList2.view":
+                if qs.get("type", [""])[0] == "newest":
+                    response["albumList2"] = {"album": [
+                        {"id": "al-dm-lights", "name": "When the Summer Dies", "artist": "deadmau5 & Lights", "artistId": "ar-deadmau5-lights", "year": 2021},
+                        {"id": "al-sg-1", "name": "Bridge Over Troubled Water", "artist": "Simon & Garfunkel", "artistId": "ar-simon-garfunkel", "year": 1970},
+                    ]}
+            elif endpoint == "/rest/getPlaylists.view":
+                response["playlists"] = {"playlist": [
+                    {"id": "pl-1", "name": "Late Night", "owner": "loading-test"},
+                    {"id": "pl-2", "name": "Focus", "owner": "other-user"},
+                ]}
             self.reply(json.dumps({"subsonic-response": response}), "application/json")
             return
         if len(parts) != 2 or parts[0] not in self.renderers:

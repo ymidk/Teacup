@@ -29,6 +29,8 @@ import SwiftUI
     @State private var releaseCatalog: ReleaseCatalog.Result?
     @State private var checkingArtistReleases = false
     @State private var artistCatalogLoaded = false
+    @State private var artistSecondaryLoaded = false
+    @State private var loadingArtistExtras = false
     @State private var topArtistSongs: [Track] = []
     @State private var mostPlayedArtistSongs: [Track] = []
     @State private var featuredArtistAlbums: [Album] = []
@@ -39,22 +41,136 @@ import SwiftUI
     @State private var recentAlbums: [Album] = []
     @State private var homePlaylistError = false
     @State private var homePlaylistRetry = 0
+    @State private var homeLoadedHistorySignature: [String] = []
+    @State private var homeLoadedPlaylistRevision = -1
     @State private var genres: [LibraryGenre] = []
     @State private var decades: [Int] = []
     @State private var directories: [Artist] = []
     @State private var folderEntries: [Track] = []
     @State private var artists: [Artist] = []
     @State private var songs: [Track] = []
+    @State private var catalogVersion = 0
     @State private var offset = 0
     @State private var more = false
+    @State private var genreSongOffset = 0
+    @State private var genreMoreSongs = false
+    @State private var hasLoadedGenreAlbums = false
+    @State private var hasLoadedGenreSongs = false
     @State private var busy = false
+    @State private var loadingMore = false
     @State private var hasLoadedPage = false
+    @State private var refreshNonce = 0
     @State private var failure: String?
     @FocusState private var searchFocused: Bool
     @State private var searchSubmission = 0
     @State private var immediateSearch = false
+    @State private var searchInFlight = false
     @State private var resultsQuery: String?
     private let batch = 60
+
+    init(
+        library: Library,
+        route: Library.Route,
+        active: Bool,
+        motionVisible: Bool,
+        connect: @escaping () -> Void,
+        addFiles: @escaping () -> Void,
+        buildPlaylist: @escaping () -> Void
+    ) {
+        self.library = library
+        self.route = route
+        self.active = active
+        self.motionVisible = motionVisible
+        self.connect = connect
+        self.addFiles = addFiles
+        self.buildPlaylist = buildPlaylist
+
+        guard let server = library.server else { return }
+        switch route {
+        case .page(.home):
+            if let cached = library.cachedHome {
+                _recentAlbums = State(initialValue: cached.recentAlbums)
+                _albums = State(initialValue: cached.newestAlbums)
+                _playlists = State(initialValue: cached.playlists)
+                _homePlaylistError = State(initialValue: cached.playlistsFailed)
+                _homeLoadedHistorySignature = State(initialValue: cached.historySignature)
+                _homeLoadedPlaylistRevision = State(initialValue: cached.playlistRevision)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.artists):
+            if library.hasLoadedArtistDirectory {
+                _artists = State(initialValue: library.artistDirectory.artists)
+                _catalogVersion = State(initialValue: 1)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.albums):
+            if let cached = library.cachedAlbums {
+                _albums = State(initialValue: cached)
+                _catalogVersion = State(initialValue: 1)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.songs):
+            if let cached = library.cachedSongs {
+                _songs = State(initialValue: cached)
+                _catalogVersion = State(initialValue: 1)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.playlists):
+            if let cached = library.cachedPlaylists {
+                _playlists = State(initialValue: cached)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.genres):
+            if let cached = library.cachedGenres {
+                _genres = State(initialValue: cached)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.decades):
+            if let cached = library.cachedDecades {
+                _decades = State(initialValue: cached)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.folders):
+            if let cached = library.cachedDirectories {
+                _directories = State(initialValue: cached)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.favorites):
+            if let cached = library.cachedFavorites {
+                _songs = State(initialValue: cached)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .album(let album):
+            if let detail = AlbumDetailCache.shared.cachedDetail(on: server, id: album.id) {
+                let tracks = detail.song ?? []
+                _songs = State(initialValue: tracks)
+                _detailCoverID = State(initialValue: detail.record?.coverArt ?? tracks.first?.coverArt)
+                var seen = Set<String>()
+                _detailArtists = State(initialValue: (detail.record?.artists ?? []).filter { !$0.id.isEmpty && seen.insert($0.id).inserted })
+                if let id = detail.record?.artistId ?? album.artistId,
+                   let name = detail.record?.artist ?? album.artist, !id.isEmpty {
+                    _detailArtist = State(initialValue: Artist(id: id, name: name, coverArt: nil, albumCount: nil, musicBrainzId: nil))
+                }
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .artist(let artist):
+            if let cached = library.cachedArtistPage(for: artist) {
+                _detailArtist = State(initialValue: cached.artist)
+                _albums = State(initialValue: cached.albums)
+                _topArtistSongs = State(initialValue: cached.topSongs)
+                _featuredArtistAlbums = State(initialValue: cached.featuredAlbums)
+                _mostPlayedArtistSongs = State(initialValue: cached.mostPlayedSongs)
+                _similarArtists = State(initialValue: cached.similarArtists)
+                _similarFromGenres = State(initialValue: cached.similarFromGenres)
+                _releaseCatalog = State(initialValue: cached.releaseCatalog)
+                _artistCatalogLoaded = State(initialValue: true)
+                _artistSecondaryLoaded = State(initialValue: cached.secondaryLoaded)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        default:
+            break
+        }
+    }
 
     private var searchQuery: String {
         library.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -65,9 +181,29 @@ import SwiftUI
         let submission: Int
     }
 
+    private struct PageLoadKey: Equatable {
+        let subKey: Int
+        let refreshNonce: Int
+    }
+
+    private struct ArtistSecondaryKey: Equatable {
+        let loaded: Bool
+        let albumIDs: [String]
+        let refreshNonce: Int
+    }
+
     private var loadingPage: Bool {
         if route == .page(.home) { return !hasLoadedPage && library.server != nil }
-        return busy || (!hasLoadedPage && library.server != nil && route.needsServer)
+        if case .genre = route {
+            let tabLoaded = genreShowsSongs ? hasLoadedGenreSongs : hasLoadedGenreAlbums
+            return !tabLoaded && library.server != nil
+        }
+        return (!hasLoadedPage && library.server != nil && route.needsServer) || (busy && !hasLoadedPage)
+    }
+
+    private var currentMore: Bool {
+        if case .genre = route, genreShowsSongs { return genreMoreSongs }
+        return more
     }
 
     var body: some View {
@@ -81,6 +217,10 @@ import SwiftUI
         .background(canvas)
         .task(id: backdropCoverID) {
             guard let server = library.server, let cover = backdropCoverID else { return }
+            if let hiRes = server.cachedArtwork(cover, size: 1000) {
+                detailArtwork = hiRes
+                return
+            }
             if let preview = await server.artwork(cover, size: 360), !Task.isCancelled {
                 detailArtwork = preview
             }
@@ -99,15 +239,9 @@ import SwiftUI
                 }
             }
         }
-        .task { await loadArtistHighlights() }
-        .task { await loadArtistTopSongs() }
-        .task(id: artistCatalogLoaded ? albums.map(\.id) : nil) {
-            guard artistCatalogLoaded else { return }
-            await loadSimilarArtistsFromGenres()
-        }
-        .task(id: artistCatalogLoaded ? albums.map(\.id) : nil) {
-            guard artistCatalogLoaded else { return }
-            await loadArtistLibrarySections()
+        .task(id: artistSecondaryTaskKey) {
+            guard artistCatalogLoaded, !artistSecondaryLoaded else { return }
+            await loadArtistSecondarySections()
         }
         .task(id: route == .page(.search) ? SearchRequest(query: searchQuery, submission: searchSubmission) : nil) {
             if route == .page(.search) { await runSearch(searchQuery) }
@@ -190,64 +324,88 @@ import SwiftUI
                 standardPageScroll
             }
         }
-        .task(id: route == .page(.home) ? library.history.prefix(48).map(\.id) : []) {
-            guard route == .page(.home), let server = library.server else { return }
-            let albums = await server.recentlyPlayedAlbums(from: library.history)
-            if !Task.isCancelled { recentAlbums = albums }
+        .task(id: route == .page(.home) ? refreshNonce : -1) {
+            guard route == .page(.home), library.server != nil else { return }
+            if hasLoadedPage && refreshNonce == 0 { return }
+            await loadHomeCoordinated()
         }
-        .task(id: route == .page(.home) ? [library.playlistRevision, homePlaylistRetry] : []) {
-            guard route == .page(.home), let server = library.server else { return }
+        .task(id: route == .page(.home) && hasLoadedPage ? Array(library.history.prefix(48).map(\.id)) : []) {
+            guard route == .page(.home), hasLoadedPage, let server = library.server else { return }
+            let signature = Array(library.history.prefix(48).map(\.id))
+            guard signature != homeLoadedHistorySignature else { return }
+            let loaded = await server.recentlyPlayedAlbums(from: library.history)
+            if !Task.isCancelled {
+                recentAlbums = loaded
+                homeLoadedHistorySignature = signature
+                library.updateCachedHome(recentAlbums: loaded, historySignature: signature)
+            }
+        }
+        .task(id: route == .page(.home) && hasLoadedPage ? [library.playlistRevision, homePlaylistRetry] : []) {
+            guard route == .page(.home), hasLoadedPage, let server = library.server else { return }
+            if library.playlistRevision == homeLoadedPlaylistRevision && homePlaylistRetry == 0 && !homePlaylistError {
+                return
+            }
             homePlaylistError = false
             do {
                 let available = try await server.request("getPlaylists").playlists?.playlist ?? []
-                if !Task.isCancelled { playlists = available }
+                if !Task.isCancelled {
+                    playlists = available
+                    homeLoadedPlaylistRevision = library.playlistRevision
+                    library.cachePlaylists(available)
+                    library.updateCachedHome(playlists: available, playlistsFailed: false, playlistRevision: library.playlistRevision)
+                }
             } catch {
-                if !Task.isCancelled { homePlaylistError = true }
+                if !Task.isCancelled {
+                    homePlaylistError = true
+                    library.updateCachedHome(playlistsFailed: true)
+                }
             }
         }
         .task(id: artistAction) {
             if let artistAction { await performArtistAction(artistAction) }
         }
-        .task(id: active ? windowActive : nil) {
-            guard route == .page(.home), active, library.server != nil else { return }
+        .task(id: route == .page(.home) && hasLoadedPage && active ? windowActive : nil) {
+            guard route == .page(.home), hasLoadedPage, active, library.server != nil else { return }
             repeat {
-                while busy && !Task.isCancelled {
-                    try? await library.appClock.sleep(for: .milliseconds(25))
-                }
-                guard !Task.isCancelled else { return }
-                await refreshRecentlyAdded()
-                guard windowActive else { return }
                 do { try await library.appClock.sleep(for: .seconds(60)) }
                 catch { return }
+                guard !Task.isCancelled, windowActive else { return }
+                await refreshRecentlyAdded()
             } while !Task.isCancelled
         }
         .task(id: pageLoadKey) {
             guard route != .page(.search), route != .page(.home) else { return }
-            while busy && !Task.isCancelled {
-                try? await library.appClock.sleep(for: .milliseconds(25))
-            }
-            if !Task.isCancelled { await loadPage(more: false) }
+            await loadPage(more: false, forceRefresh: refreshNonce > 0)
         }
         .onChange(of: active) {
             if !active { searchFocused = false }
         }
     }
 
-    private var pageLoadKey: Int {
+    private var artistSecondaryTaskKey: ArtistSecondaryKey? {
+        guard case .artist = route, artistCatalogLoaded else { return nil }
+        return ArtistSecondaryKey(loaded: artistSecondaryLoaded, albumIDs: albums.map(\.id), refreshNonce: refreshNonce)
+    }
+
+    private var pageLoadKey: PageLoadKey {
+        let subKey: Int
         switch route {
-        case .genre: return genreShowsSongs ? 1 : 0
-        case .playlist, .page(.playlists): return library.playlistRevision
-        case .page(.favorites): return library.favoriteRevision
-        default: return 0
+        case .genre: subKey = genreShowsSongs ? 1 : 0
+        case .playlist, .page(.playlists): subKey = library.playlistRevision
+        case .page(.favorites): subKey = library.favoriteRevision
+        default: subKey = 0
         }
+        return PageLoadKey(subKey: subKey, refreshNonce: refreshNonce)
     }
 
     private func indexed<Item: Identifiable & Sendable, Rows: View>(
         _ items: [Item], name: KeyPath<Item, String>, detail: @escaping (Item) -> String = { _ in "" },
         @ViewBuilder rows: @escaping ([Item], [Item], Int) -> Rows
     ) -> some View {
-        AlphabeticalBrowser(title: route.title, items: items, name: name, detail: detail, active: active,
-                            loading: loadingPage, failure: failure, retry: { Task { await refresh() } }, rows: rows)
+        AlphabeticalBrowser(title: route.title, items: items, contentVersion: catalogVersion,
+                            name: name, detail: detail, active: active,
+                            loading: busy || (!hasLoadedPage && library.server != nil),
+                            failure: failure, retry: { refresh() }, rows: rows)
     }
 
     private var standardPageScroll: some View {
@@ -255,7 +413,7 @@ import SwiftUI
             VStack(alignment: .leading, spacing: 23) {
                 if let failure {
                     FailureBanner(message: failure, tinted: true,
-                                  retry: route == .page(.settings) ? nil : { Task { await refresh() } })
+                                  retry: route == .page(.settings) ? nil : { refresh() })
                 }
                 if route.needsServer && library.server == nil {
                     if library.restoring {
@@ -282,33 +440,37 @@ import SwiftUI
         switch route {
         case .page(.home):
             if library.server == nil {
-                disconnectedLibrary
-            } else if albums.isEmpty && !loadingPage && failure == nil {
-                EmptyState(title: "No albums yet", icon: "square.stack")
-                Button("Browse Albums") { library.navigate(.page(.albums)) }.buttonStyle(SubtleButton(framed: true))
-            }
-            if !recentAlbums.isEmpty {
-                SectionHeader("Recently Played") {
-                    seeAll(.page(.history))
-                    let remoteSeeds = library.history.prefix(6).filter { $0.localURL == nil }
-                    if !remoteSeeds.isEmpty {
-                        Button {
-                            if let seed = remoteSeeds.randomElement() { library.startRadio(seed) }
-                        } label: { Label("Discovery Mix", systemImage: "sparkles").font(.callout) }
-                        .buttonStyle(SubtleButton(framed: true))
-                        .disabled(!library.canRequestPlayback)
-                    }
+                if library.restoring {
+                    serverConnectionButton
+                } else {
+                    disconnectedLibrary
                 }
-                albumGrid(recentAlbums)
-            }
-            if !albums.isEmpty {
-                SectionHeader("Recently Added") { seeAll(.page(.albums)) }
-                albumGrid(albums)
-            } else if loadingPage && library.server != nil {
-                ProgressView("Loading library…").controlSize(.small)
-            }
-            if library.server != nil { newReleases(preview: true) }
-            if library.server != nil {
+            } else if !hasLoadedPage {
+                DelayedProgressView("Loading library…")
+            } else {
+                if albums.isEmpty && recentAlbums.isEmpty && failure == nil {
+                    EmptyState(title: "No albums yet", icon: "square.stack")
+                    Button("Browse Albums") { library.navigate(.page(.albums)) }.buttonStyle(SubtleButton(framed: true))
+                }
+                if !recentAlbums.isEmpty {
+                    SectionHeader("Recently Played") {
+                        seeAll(.page(.history))
+                        let remoteSeeds = library.history.prefix(6).filter { $0.localURL == nil }
+                        if !remoteSeeds.isEmpty {
+                            Button {
+                                if let seed = remoteSeeds.randomElement() { library.startRadio(seed) }
+                            } label: { Label("Discovery Mix", systemImage: "sparkles").font(.callout) }
+                            .buttonStyle(SubtleButton(framed: true))
+                            .disabled(!library.canRequestPlayback)
+                        }
+                    }
+                    albumGrid(recentAlbums)
+                }
+                if !albums.isEmpty {
+                    SectionHeader("Recently Added") { seeAll(.page(.albums)) }
+                    albumGrid(albums)
+                }
+                newReleases(preview: true)
                 SectionHeader("Playlists") {
                     seeAll(.page(.playlists))
                     Button(action: buildPlaylist) { Label("Build Playlist…", systemImage: "plus").font(.callout) }
@@ -321,7 +483,7 @@ import SwiftUI
                     library.navigate(.playlist($0))
                 }
             }
-            if !library.files.isEmpty {
+            if !library.files.isEmpty && (library.server == nil && !library.restoring || hasLoadedPage) {
                 SectionHeader("Local Files") { seeAll(.page(.files)) }
                 tracks(Array(library.files.prefix(5)))
             }
@@ -329,7 +491,7 @@ import SwiftUI
             newReleases(preview: false)
         case .page(.search):
             SearchBar(placeholder: "Song, artist, or album", text: $library.searchText,
-                      searching: library.server != nil && !searchQuery.isEmpty && resultsQuery != searchQuery && failure == nil,
+                      searching: library.server != nil && searchInFlight && failure == nil,
                       focus: $searchFocused, onSubmit: submitSearch, onClear: { searchFocused = true })
                 .defaultFocus($searchFocused, true)
                 .task(id: active ? library.searchFocusRequest : nil) {
@@ -349,10 +511,8 @@ import SwiftUI
                 if !artists.isEmpty { Text("Artists").font(.title3.bold()); artistList }
                 if !albums.isEmpty { Text("Albums").font(.title3.bold()); albumGrid(albums) }
                 if !songs.isEmpty { Text("Server Tracks").font(.title3.bold()); tracks(songs) }
-                if resultsQuery == searchQuery && matches.isEmpty && songs.isEmpty && artists.isEmpty && albums.isEmpty && failure == nil {
+                if resultsQuery == searchQuery && !searchInFlight && matches.isEmpty && songs.isEmpty && artists.isEmpty && albums.isEmpty && failure == nil {
                     EmptyState(title: "No matches", text: "Try another song, artist, or album.", icon: "magnifyingglass")
-                } else if resultsQuery != searchQuery && matches.isEmpty && songs.isEmpty && artists.isEmpty && albums.isEmpty && library.server != nil && failure == nil {
-                    ProgressView("Searching…").controlSize(.small)
                 }
             }
         case .page(.artists), .page(.albums), .page(.songs):
@@ -397,7 +557,6 @@ import SwiftUI
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(maxWidth: 220, alignment: .leading)
-            .disabled(busy)
             if genreShowsSongs {
                 if songs.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No songs in this genre", icon: "music.note") }
                 tracks(songs)
@@ -461,7 +620,7 @@ import SwiftUI
         case .album(let album):
             albumTitle(album)
             if loadingPage && songs.isEmpty {
-                ProgressView("Loading tracks…").controlSize(.small)
+                DelayedProgressView("Loading tracks…")
             } else if songs.isEmpty && failure == nil {
                 EmptyState(title: "No tracks in this album", icon: "music.note")
             }
@@ -484,16 +643,20 @@ import SwiftUI
                     }
                 }
             }
-            artistSongSection("Top Songs", songs: topArtistSongs)
-            artistNewReleases
-            artistDiscography(artist)
-            artistSongSection("Most Played", songs: mostPlayedArtistSongs)
-            artistSimilarSection
+            if hasLoadedPage {
+                artistSongSection("Top Songs", songs: topArtistSongs)
+                artistDiscography(artist)
+                artistNewReleases
+                artistSongSection("Most Played", songs: mostPlayedArtistSongs)
+                artistSimilarSection
+            } else if loadingPage {
+                DelayedProgressView("Loading…")
+            }
         }
         if loadingPage && route != .page(.search) {
             switch route {
-            case .album, .newReleases, .page(.home): EmptyView()
-            default: ProgressView("Loading…").controlSize(.small)
+            case .album, .artist, .newReleases, .page(.home): EmptyView()
+            default: DelayedProgressView("Loading…")
             }
         }
     }
@@ -523,7 +686,7 @@ import SwiftUI
                 })
             }
         }
-        if albums.isEmpty && featuredArtistAlbums.isEmpty && !loadingPage && failure == nil {
+        if albums.isEmpty && featuredArtistAlbums.isEmpty && !loadingPage && artistSecondaryLoaded && failure == nil {
             EmptyState(title: "No releases in your library", icon: "square.stack")
         }
     }
@@ -553,33 +716,76 @@ import SwiftUI
         }
     }
 
-    private func loadArtistLibrarySections() async {
+    private func loadArtistSecondarySections() async {
         guard case .artist(let artist) = route, let server = library.server else { return }
+        let serverKey = server.historyKey
         let directory = library.artistDirectory
-        async let guest = server.featuredAlbums(for: artist, beside: albums, directory: directory)
-        let owned = albums.filter { $0.section(for: artist, directory: directory) != .featured }
-        let catalog = (try? await server.catalogTracks(from: owned)) ?? []
+        let resolvedArtist = detailArtist ?? artist
+        let currentAlbums = albums
+        let owned = currentAlbums.filter { $0.section(for: resolvedArtist, directory: directory) != .featured }
+
+        loadingArtistExtras = true
+        checkingArtistReleases = true
+        defer {
+            loadingArtistExtras = false
+            checkingArtistReleases = false
+        }
+
+        async let featuredTask = server.featuredAlbums(for: resolvedArtist, beside: currentAlbums, directory: directory)
+        async let catalogTask = (try? await server.catalogTracks(from: owned)) ?? []
+        async let artistInfoTask: Reply.ArtistInfo? = {
+            guard !ArtistDirectory.isSyntheticID(resolvedArtist.id) else { return nil }
+            return try? await server.request("getArtistInfo2",
+                                             ["id": resolvedArtist.id, "count": "12", "includeNotPresent": "false"],
+                                             timeout: 5).artistInfo2
+        }()
+
+        let artistInfo = await artistInfoTask
         guard !Task.isCancelled else { return }
-        mostPlayedArtistSongs = Array(catalog.filter { ($0.playCount ?? 0) > 0 }.sorted {
+
+        let knownID = resolvedArtist.musicBrainzId ?? artist.musicBrainzId
+        let mbid = knownID.flatMap(UUID.init(uuidString:)) == nil ? artistInfo?.musicBrainzId : knownID
+        async let releasesTask = try? await ReleaseCatalog.shared.recentReleases(artist: resolvedArtist.name, id: mbid)
+
+        var seen: Set<String> = [resolvedArtist.id]
+        let related = (artistInfo?.similarArtist ?? []).filter { !$0.id.isEmpty && $0.id != "-1" && seen.insert($0.id).inserted }
+
+        let catalog = await catalogTask
+        let featured = await featuredTask
+        guard !Task.isCancelled else { return }
+
+        let mostPlayed = Array(catalog.filter { ($0.playCount ?? 0) > 0 }.sorted {
             ($0.playCount ?? 0) == ($1.playCount ?? 0)
                 ? $0.title.localizedStandardCompare($1.title) == .orderedAscending
                 : ($0.playCount ?? 0) > ($1.playCount ?? 0)
         }.prefix(5))
-        let featured = await guest
-        if !Task.isCancelled { featuredArtistAlbums = featured }
+
+        mostPlayedArtistSongs = mostPlayed
+        featuredArtistAlbums = featured
+
+        if !related.isEmpty {
+            similarArtists = related
+            similarFromGenres = false
+            await fillMissingArtistCovers(related, server: server, forGenreMatches: false)
+        } else {
+            await loadSimilarArtistsFromGenres(artist: resolvedArtist, owned: owned, catalog: catalog, server: server)
+        }
+
+        if let result = await releasesTask, !Task.isCancelled {
+            releaseCatalog = result
+        }
+        guard !Task.isCancelled else { return }
+        artistSecondaryLoaded = true
+        persistArtistSnapshot(for: artist.id, serverKey: serverKey, secondaryLoaded: true)
     }
 
-    private func loadSimilarArtistsFromGenres() async {
-        guard case .artist(let artist) = route, let server = library.server, similarArtists.isEmpty else { return }
-        let owned = albums.filter { $0.section(for: artist, directory: library.artistDirectory) != .featured }
+    private func loadSimilarArtistsFromGenres(artist: Artist, owned: [Album], catalog: [Track], server: Server) async {
         var genres = owned.compactMap(\.genre).filter { !$0.isEmpty }
         if genres.isEmpty {
-            let tracks = (try? await server.catalogTracks(from: Array(owned.prefix(2)))) ?? []
-            genres = tracks.compactMap(\.genre).filter { !$0.isEmpty }
+            genres = catalog.compactMap(\.genre).filter { !$0.isEmpty }
         }
         let counts = Dictionary(grouping: genres, by: { $0 }).mapValues(\.count)
-        guard !Task.isCancelled, similarArtists.isEmpty,
-              let genre = counts.max(by: { $0.value < $1.value })?.key else { return }
+        guard !Task.isCancelled, let genre = counts.max(by: { $0.value < $1.value })?.key else { return }
         let response = try? await server.request("getRandomSongs", ["genre": genre, "size": "60"], timeout: 5)
         let candidates = (response?.randomSongs?.song ?? []).flatMap { track -> [Artist] in
             if let artists = track.artists, !artists.isEmpty { return artists }
@@ -590,10 +796,27 @@ import SwiftUI
         }
         var seen: Set<String> = [artist.id]
         let references = Array(candidates.filter { seen.insert($0.id).inserted }.prefix(8))
-        guard !Task.isCancelled, similarArtists.isEmpty, !references.isEmpty else { return }
+        guard !Task.isCancelled, !references.isEmpty else { return }
         similarFromGenres = true
         similarArtists = references
         await fillMissingArtistCovers(references, server: server, forGenreMatches: true)
+    }
+
+    private func persistArtistSnapshot(for artistID: String, serverKey: String, secondaryLoaded: Bool) {
+        guard case .artist(let reference) = route else { return }
+        let snapshot = Library.ArtistPageSnapshot(
+            artist: detailArtist ?? reference,
+            albums: albums,
+            topSongs: topArtistSongs,
+            featuredAlbums: featuredArtistAlbums,
+            mostPlayedSongs: mostPlayedArtistSongs,
+            similarArtists: similarArtists,
+            similarFromGenres: similarFromGenres,
+            releaseCatalog: releaseCatalog,
+            secondaryLoaded: secondaryLoaded,
+            loadedAt: library.appClock.now
+        )
+        library.storeArtistPageSnapshot(snapshot, for: artistID, serverKey: serverKey)
     }
 
     private func fillMissingArtistCovers(_ artists: [Artist], server: Server, forGenreMatches: Bool) async {
@@ -724,41 +947,10 @@ import SwiftUI
         }
     }
 
-    private func loadArtistTopSongs() async {
-        guard case .artist(let artist) = route, let server = library.server else { return }
-        var params = ["artist": artist.name, "count": "5"]
-        if !ArtistDirectory.isSyntheticID(artist.id) { params["id"] = artist.id }
-        let ranked = try? await server.request("getTopSongs", params, timeout: 6).topSongs?.song
-        guard !Task.isCancelled else { return }
-        var seen = Set<String>()
-        topArtistSongs = Array((ranked ?? []).filter { $0.isVideo != true && seen.insert($0.id).inserted }.prefix(5))
-    }
-
-    private func loadArtistHighlights() async {
-        guard case .artist(let artist) = route, let server = library.server else { return }
-        checkingArtistReleases = true
-        defer { checkingArtistReleases = false }
-        let artistInfo: Reply.ArtistInfo?
-        if ArtistDirectory.isSyntheticID(artist.id) {
-            artistInfo = nil
-        } else {
-            artistInfo = try? await server.request("getArtistInfo2",
-                                                   ["id": artist.id, "count": "12", "includeNotPresent": "false"],
-                                                   timeout: 5).artistInfo2
-        }
-        guard !Task.isCancelled else { return }
-        var seen: Set<String> = [artist.id]
-        let related = (artistInfo?.similarArtist ?? []).filter { !$0.id.isEmpty && $0.id != "-1" && seen.insert($0.id).inserted }
-        if !related.isEmpty {
-            similarArtists = related
-            similarFromGenres = false
-        }
-        async let artwork: Void = fillMissingArtistCovers(related, server: server, forGenreMatches: false)
-        let knownID = detailArtist?.musicBrainzId ?? artist.musicBrainzId
-        let id = knownID.flatMap(UUID.init(uuidString:)) == nil ? artistInfo?.musicBrainzId : knownID
-        let result = try? await ReleaseCatalog.shared.recentReleases(artist: artist.name, id: id)
-        if !Task.isCancelled { releaseCatalog = result }
-        await artwork
+    private var resolvedBackdropArtwork: NSImage? {
+        if let detailArtwork { return detailArtwork }
+        guard let server = library.server, let cover = backdropCoverID else { return nil }
+        return server.cachedArtwork(cover, size: 1000) ?? server.cachedArtwork(cover, size: 360)
     }
 
     private var detailBackdrop: some View {
@@ -768,9 +960,9 @@ import SwiftUI
             ZStack(alignment: .topTrailing) {
                 LinearGradient(colors: [canvas, chrome],
                                startPoint: .leading, endPoint: .trailing)
-                if let detailArtwork {
+                if let artwork = resolvedBackdropArtwork {
                     let side = max(height, width * 0.83)
-                    Image(nsImage: detailArtwork)
+                    Image(nsImage: artwork)
                         .resizable()
                         .interpolation(.high)
                         .scaledToFill()
@@ -1149,10 +1341,15 @@ import SwiftUI
     }
 
     @ViewBuilder private var loadMore: some View {
-        if more {
-            Button("Load More") { Task { await loadPage(more: true) } }
-                .buttonStyle(SubtleButton(framed: true))
-                .disabled(busy)
+        if currentMore {
+            HStack(spacing: 10) {
+                Button("Load More") { Task { await loadPage(more: true) } }
+                    .buttonStyle(SubtleButton(framed: true))
+                    .disabled(busy || loadingMore)
+                if loadingMore {
+                    ProgressView().controlSize(.small).accessibilityLabel("Loading more")
+                }
+            }
         }
     }
 
@@ -1242,6 +1439,7 @@ import SwiftUI
         immediateSearch = false
         failure = nil
         guard !query.isEmpty, let server = library.server else {
+            searchInFlight = false
             artists = []
             albums = []
             songs = []
@@ -1250,6 +1448,9 @@ import SwiftUI
         }
         do {
             if !submitNow { try await library.appClock.sleep(for: .milliseconds(250)) }
+            try Task.checkCancellation()
+            searchInFlight = true
+            defer { searchInFlight = false }
             let reply = try await server.request("search3", [
                 "query": query, "artistCount": "12", "albumCount": "12", "songCount": "60"
             ])
@@ -1264,12 +1465,36 @@ import SwiftUI
         }
     }
 
-    private func refresh() async {
+    private func refresh() {
         switch route {
         case .page(.search): submitSearch()
-        case .page(.home): await refreshRecentlyAdded()
-        default: await loadPage(more: false)
+        default:
+            if case .artist = route {
+                artistCatalogLoaded = false
+                artistSecondaryLoaded = false
+            }
+            refreshNonce += 1
         }
+    }
+
+    private func loadHomeCoordinated() async {
+        guard library.server != nil else { return }
+        busy = true
+        defer { busy = false }
+        let historySignature = Array(library.history.prefix(48).map(\.id))
+        let playlistRev = library.playlistRevision
+        let snapshot = await library.loadHomeInitial()
+        guard !Task.isCancelled else { return }
+        recentAlbums = snapshot.recentAlbums
+        if !snapshot.newestAlbums.isEmpty || albums.isEmpty {
+            albums = snapshot.newestAlbums
+        }
+        playlists = snapshot.playlists
+        homePlaylistError = snapshot.playlistsFailed
+        homeLoadedHistorySignature = historySignature
+        homeLoadedPlaylistRevision = playlistRev
+        failure = albums.isEmpty ? snapshot.newestError : nil
+        hasLoadedPage = true
     }
 
     private func refreshRecentlyAdded() async {
@@ -1283,80 +1508,119 @@ import SwiftUI
             let reply = try await server.request("getAlbumList2", ["type": "newest", "size": "9"], timeout: 5)
             try Task.checkCancellation()
             let latest = reply.albumList2?.album ?? []
-            if latest != albums { albums = latest }
+            if latest != albums {
+                albums = latest
+                library.updateCachedHome(newestAlbums: latest)
+            }
             if failure != nil { failure = nil }
         } catch {
             if !Task.isCancelled, albums.isEmpty { failure = error.localizedDescription }
         }
     }
 
-    private func readCatalog<Item: Identifiable & Sendable>(
-        onPage: ([Item]) -> Void,
-        _ page: (Int, Int) async throws -> [Item]
-    ) async throws {
-        var items: [Item] = []
-        var seen = Set<Item.ID>()
-        var position = 0
-        while true {
-            try Task.checkCancellation()
-            let rows = try await page(position, 500)
-            try Task.checkCancellation()
-            let fresh = rows.filter { seen.insert($0.id).inserted }
-            guard !fresh.isEmpty else { return }
-            items.append(contentsOf: fresh)
-            onPage(items)
-            position += rows.count
-        }
-    }
-
-    private func appendPage<Item: Identifiable>(_ rows: [Item], to target: inout [Item]) {
+    private func appendPage<Item: Identifiable>(
+        _ rows: [Item],
+        to target: inout [Item],
+        offset: inout Int,
+        more: inout Bool
+    ) {
         let known = Set(target.map(\.id))
         target.append(contentsOf: rows.filter { !known.contains($0.id) })
         offset += rows.count
         more = rows.count == batch
     }
 
-    private func loadPage(more append: Bool) async {
-        guard !busy else { return }
-        failure = nil
-        if !append {
-            offset = 0
-            more = false
+    private func loadPage(more append: Bool, forceRefresh: Bool = false) async {
+        if append && (busy || loadingMore) { return }
+        guard let server = library.server else { return }
+
+        if !append && !forceRefresh {
             switch route {
+            case .artist:
+                if artistCatalogLoaded { return }
+            case .album:
+                if hasLoadedPage { return }
+            case .page(.decades):
+                if !decades.isEmpty { return }
             case .genre:
-                albums = []
-                songs = []
-            case .decade:
-                albums = []
-            default: break
+                if genreShowsSongs ? hasLoadedGenreSongs : hasLoadedGenreAlbums { return }
+            default:
+                break
             }
         }
-        guard let server = library.server else { return }
-        busy = true
+
+        failure = nil
+        if !append {
+            switch route {
+            case .genre:
+                if forceRefresh {
+                    if genreShowsSongs {
+                        genreSongOffset = 0
+                        genreMoreSongs = false
+                        songs = []
+                    } else {
+                        offset = 0
+                        more = false
+                        albums = []
+                    }
+                }
+            case .decade:
+                offset = 0
+                more = false
+                albums = []
+            default:
+                offset = 0
+                more = false
+            }
+        }
+
+        if append { loadingMore = true } else { busy = true }
         defer {
-            busy = false
+            if append { loadingMore = false } else { busy = false }
             if !Task.isCancelled { hasLoadedPage = true }
         }
         do {
             switch route {
             case .page(.albums):
-                try await readCatalog(onPage: { albums = $0 }) { position, count in
-                    let reply = try await server.request("getAlbumList2", [
-                        "type": "alphabeticalByName", "size": String(count), "offset": String(position)
-                    ])
-                    return reply.albumList2?.album ?? []
-                }
+                let loaded = try await CatalogPageLoader.load(
+                    clock: library.appClock,
+                    onPage: { batch in
+                        albums = batch
+                        catalogVersion += 1
+                    },
+                    fetchPage: { position, count in
+                        let reply = try await server.request("getAlbumList2", [
+                            "type": "alphabeticalByName", "size": String(count), "offset": String(position)
+                        ])
+                        return reply.albumList2?.album ?? []
+                    }
+                )
+                try Task.checkCancellation()
+                library.cacheAlbums(loaded)
             case .page(.artists):
                 let directory = try await library.loadArtistDirectory(refresh: true)
-                artists = directory.artists
-            case .page(.songs):
-                try await readCatalog(onPage: { songs = $0 }) { position, count in
-                    let reply = try await server.request("search3", [
-                        "query": "", "artistCount": "0", "albumCount": "0",
-                        "songCount": String(count), "songOffset": String(position)
-                    ])
-                    return reply.searchResult3?.song ?? []
+                try Task.checkCancellation()
+                if directory.artists != artists || catalogVersion == 0 {
+                    artists = directory.artists
+                    catalogVersion += 1
                 }
+            case .page(.songs):
+                let loaded = try await CatalogPageLoader.load(
+                    clock: library.appClock,
+                    onPage: { batch in
+                        songs = batch
+                        catalogVersion += 1
+                    },
+                    fetchPage: { position, count in
+                        let reply = try await server.request("search3", [
+                            "query": "", "artistCount": "0", "albumCount": "0",
+                            "songCount": String(count), "songOffset": String(position)
+                        ])
+                        return reply.searchResult3?.song ?? []
+                    }
+                )
+                try Task.checkCancellation()
+                library.cacheSongs(loaded)
             case .page(.search): break
             case .album(let album):
                 let detail = try await AlbumDetailCache.shared.detail(on: server, id: album.id)
@@ -1370,12 +1634,26 @@ import SwiftUI
                     detailArtist = Artist(id: id, name: name, coverArt: nil, albumCount: nil, musicBrainzId: nil)
                 }
             case .artist(let artist):
-                let page = try await library.loadArtistPage(for: artist)
-                albums = page.albums
-                detailArtist = page.artist
+                let serverKey = server.historyKey
+                let initial = try await library.loadArtistInitial(for: artist)
+                try Task.checkCancellation()
+                detailArtist = initial.artist
+                albums = initial.albums
+                topArtistSongs = initial.topSongs
+                if forceRefresh {
+                    featuredArtistAlbums = []
+                    mostPlayedArtistSongs = []
+                    similarArtists = []
+                    releaseCatalog = nil
+                    artistSecondaryLoaded = false
+                }
                 artistCatalogLoaded = true
+                persistArtistSnapshot(for: artist.id, serverKey: serverKey, secondaryLoaded: artistSecondaryLoaded)
             case .page(.playlists):
-                playlists = try await server.request("getPlaylists").playlists?.playlist ?? []
+                let loaded = try await server.request("getPlaylists").playlists?.playlist ?? []
+                try Task.checkCancellation()
+                playlists = loaded
+                library.cachePlaylists(loaded)
             case .playlist(let playlist):
                 songs = try await server.request("getPlaylist", ["id": playlist.id]).playlist?.entry ?? []
             case .page(.decades):
@@ -1399,31 +1677,50 @@ import SwiftUI
                 if checked.isEmpty { throw MusicError(message: "Couldn’t load the decades from the server.") }
                 // A decade whose check failed stays listed rather than disappearing.
                 decades = all.filter { checked[$0] != false }
+                library.cacheDecades(decades)
             case .decade(let year):
                 let reply = try await server.request("getAlbumList2", [
                     "type": "byYear", "fromYear": String(year + 9), "toYear": String(year),
                     "size": String(batch), "offset": String(offset)
                 ])
-                appendPage(reply.albumList2?.album ?? [], to: &albums)
+                try Task.checkCancellation()
+                appendPage(reply.albumList2?.album ?? [], to: &albums, offset: &offset, more: &more)
             case .page(.folders):
-                directories = try await server.request("getIndexes").indexes?.index?.flatMap(\.artist) ?? []
+                let loaded = try await server.request("getIndexes").indexes?.index?.flatMap(\.artist) ?? []
+                try Task.checkCancellation()
+                directories = loaded
+                library.cacheDirectories(loaded)
             case .directory(let id, _):
                 let entries = try await server.request("getMusicDirectory", ["id": id]).directory?.child ?? []
+                try Task.checkCancellation()
                 folderEntries = entries.filter { $0.isDir == true }
                 songs = entries.filter { $0.isDir != true && $0.isVideo != true }
             case .page(.genres):
-                genres = try await server.request("getGenres").genres?.genre ?? []
+                let loaded = try await server.request("getGenres").genres?.genre ?? []
+                try Task.checkCancellation()
+                genres = loaded
+                library.cacheGenres(loaded)
             case .genre(let genre):
-                let page = ["genre": genre.value, "offset": String(offset)]
                 if genreShowsSongs {
-                    let reply = try await server.request("getSongsByGenre", page.merging(["count": String(batch)]) { _, new in new })
-                    appendPage(reply.songsByGenre?.song ?? [], to: &songs)
+                    let reply = try await server.request("getSongsByGenre", [
+                        "genre": genre.value, "offset": String(genreSongOffset), "count": String(batch)
+                    ])
+                    try Task.checkCancellation()
+                    appendPage(reply.songsByGenre?.song ?? [], to: &songs, offset: &genreSongOffset, more: &genreMoreSongs)
+                    hasLoadedGenreSongs = true
                 } else {
-                    let reply = try await server.request("getAlbumList2", page.merging(["type": "byGenre", "size": String(batch)]) { _, new in new })
-                    appendPage(reply.albumList2?.album ?? [], to: &albums)
+                    let reply = try await server.request("getAlbumList2", [
+                        "genre": genre.value, "type": "byGenre", "offset": String(offset), "size": String(batch)
+                    ])
+                    try Task.checkCancellation()
+                    appendPage(reply.albumList2?.album ?? [], to: &albums, offset: &offset, more: &more)
+                    hasLoadedGenreAlbums = true
                 }
             case .page(.favorites):
-                songs = try await server.request("getStarred2").starred2?.song ?? []
+                let loaded = try await server.request("getStarred2").starred2?.song ?? []
+                try Task.checkCancellation()
+                songs = loaded
+                library.cacheFavorites(loaded)
             case .page(.home), .page(.files), .page(.settings), .page(.history), .page(.browse), .newReleases: break
             }
         } catch {

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct SongLyrics: Sendable {
     struct Line: Sendable {
@@ -44,6 +45,45 @@ enum LyricsCatalog {
 
     private static let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
 
+    private struct CacheState {
+        var entries: [String: Result] = [:]
+        var order: [String] = []
+    }
+
+    private static let cacheCapacity = 64
+    private static let cache = OSAllocatedUnfairLock<CacheState>(initialState: CacheState())
+
+    static func cacheKey(for song: Track, directory: ArtistDirectory = .empty) -> String {
+        let candidates = artistQueryCandidates(for: song, directory: directory).joined(separator: "\u{1F}")
+        return "\(song.id)\u{1E}\(candidates)"
+    }
+
+    static func cachedResult(for song: Track, directory: ArtistDirectory = .empty) -> Result? {
+        let key = cacheKey(for: song, directory: directory)
+        return cache.withLock { $0.entries[key] }
+    }
+
+    static func storeCachedResult(_ result: Result, for song: Track, directory: ArtistDirectory = .empty) {
+        let key = cacheKey(for: song, directory: directory)
+        cache.withLock { state in
+            if state.entries[key] == nil {
+                state.order.append(key)
+                if state.order.count > cacheCapacity {
+                    let evicted = state.order.removeFirst()
+                    state.entries[evicted] = nil
+                }
+            }
+            state.entries[key] = result
+        }
+    }
+
+    static func clearCache() {
+        cache.withLock { state in
+            state.entries.removeAll()
+            state.order.removeAll()
+        }
+    }
+
     static func artistQueryCandidates(for song: Track, directory: ArtistDirectory = .empty) -> [String] {
         var candidates: [String] = []
         var seen = Set<String>()
@@ -78,13 +118,18 @@ enum LyricsCatalog {
         return !entryParts.isEmpty && entryParts.isSubset(of: creditedNorms)
     }
 
-    static func lookup(_ song: Track, directory: ArtistDirectory = .empty) async throws -> Result {
-        try await lookup(
+    static func lookup(_ song: Track, directory: ArtistDirectory = .empty, forceRefresh: Bool = false) async throws -> Result {
+        if !forceRefresh, let cached = cachedResult(for: song, directory: directory) {
+            return cached
+        }
+        let result = try await lookup(
             song,
             directory: directory,
             fetchExact: { query in try await request("get-cached", query: query) },
             fetchSearch: { query in try await request("search", query: query) ?? [] }
         )
+        storeCachedResult(result, for: song, directory: directory)
+        return result
     }
 
     static func lookup(

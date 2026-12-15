@@ -264,6 +264,10 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase(parallel: "collaborationCreditsCheck") { try collaborationCreditsCheck() },
             CheckCase(parallel: "collaborationLyricsCheck") { try await collaborationLyricsCheck() },
             CheckCase("libraryCollaborationSplitCheck") { try await libraryCollaborationSplitCheck(origin) },
+            CheckCase("coordinatedArtistLoadingCheck") { try await coordinatedArtistLoadingCheck(origin) },
+            CheckCase("coordinatedHomeLoadingCheck") { try await coordinatedHomeLoadingCheck(origin) },
+            CheckCase("catalogPageLoaderCoalescingCheck") { try await catalogPageLoaderCoalescingCheck() },
+            CheckCase("synchronousCachesCheck") { try await synchronousCachesCheck(origin) },
             CheckCase(parallel: "artistDirectoryUnitAndPropertyChecks") { try artistDirectoryUnitAndPropertyChecks() },
             CheckCase(parallel: "sliderFocusVisualCheck") { try sliderFocusVisualCheck() },
             CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
@@ -2677,6 +2681,185 @@ func release(_ origin: URL, route: String) async throws {
         try require(sample.state == "PLAYING" && count.loads == 2 && count.plays == 2,
                     "A woken Denon that drops the stream and stops must be reloaded with SetAVTransportURI, not sent a bare Play (loads \(count.loads), plays \(count.plays)).")
         print("A woken Denon that drops the first stream is reloaded rather than sent a bare Play.")
+    }
+
+    @MainActor static func coordinatedArtistLoadingCheck(_ origin: URL) async throws {
+        let server = try Server(address: origin.absoluteString, username: "loading-test", password: "fixture-password",
+                                allowLocalHTTP: true)
+        let clock = TestClock()
+        let library = Library(clock: clock)
+        library.server = server
+        let directory = try await library.loadArtistDirectory(refresh: true)
+        guard let deadmau5 = directory.artist(id: "ar-deadmau5"),
+              let flume = directory.artist(id: "ar-flume") else {
+            throw CheckFailure("Missing fixture artists for coordinated artist load check.")
+        }
+
+        // Primary artist load fetches discography AND top songs together, filtering duplicates and videos.
+        let dmInitial = try await library.loadArtistInitial(for: deadmau5)
+        try require(Set(dmInitial.albums.map(\.id)) == ["al-dm-1", "al-dm-2", "al-dm-lights"],
+                    "Coordinated artist load must merge solo and collaboration albums.")
+        try require(dmInitial.topSongs.map(\.id) == ["top-dm-1", "top-dm-2"],
+                    "Coordinated artist load must return deduplicated non-video top songs alongside albums, got \(dmInitial.topSongs.map(\.id)).")
+
+        // A failing getTopSongs endpoint must not fail the artist page.
+        let flumeInitial = try await library.loadArtistInitial(for: flume)
+        try require(Set(flumeInitial.albums.map(\.id)) == ["al-flume-1", "al-flume-2", "al-emma-flume"]
+                    && flumeInitial.topSongs.isEmpty,
+                    "Artist page must still load albums cleanly when getTopSongs fails.")
+
+        // Artist page snapshot cache serves hits synchronously within TTL and expires after 90s.
+        let snapshot = Library.ArtistPageSnapshot(
+            artist: dmInitial.artist, albums: dmInitial.albums, topSongs: dmInitial.topSongs,
+            featuredAlbums: [], mostPlayedSongs: [], similarArtists: [], similarFromGenres: false,
+            releaseCatalog: nil, secondaryLoaded: true, loadedAt: clock.now
+        )
+        library.storeArtistPageSnapshot(snapshot, for: deadmau5.id)
+        let hit = library.cachedArtistPage(for: deadmau5)
+        try require(hit?.albums.count == 3 && hit?.topSongs.count == 2 && hit?.secondaryLoaded == true,
+                    "Artist page cache must return stored snapshot immediately within TTL.")
+
+        await clock.advance(by: .seconds(91))
+        try require(library.cachedArtistPage(for: deadmau5) == nil,
+                    "Artist page cache must expire after its 90-second TTL.")
+
+        // Disconnecting clears cached artist snapshots.
+        library.storeArtistPageSnapshot(
+            Library.ArtistPageSnapshot(
+                artist: dmInitial.artist, albums: dmInitial.albums, topSongs: dmInitial.topSongs,
+                featuredAlbums: [], mostPlayedSongs: [], similarArtists: [], similarFromGenres: false,
+                releaseCatalog: nil, secondaryLoaded: true, loadedAt: clock.now
+            ),
+            for: deadmau5.id
+        )
+        library.disconnect()
+        library.server = server
+        try require(library.cachedArtistPage(for: deadmau5) == nil,
+                    "Disconnecting must wipe cached artist page snapshots.")
+        print("Coordinated artist loading returns albums and top songs together and caches cleanly.")
+    }
+
+    @MainActor static func coordinatedHomeLoadingCheck(_ origin: URL) async throws {
+        let server = try Server(address: origin.absoluteString, username: "loading-test", password: "fixture-password",
+                                allowLocalHTTP: true)
+        let library = Library()
+        library.server = server
+
+        let home = await library.loadHomeInitial()
+        try require(home.newestAlbums.map(\.id) == ["al-dm-lights", "al-sg-1"]
+                    && home.playlists.map(\.id) == ["pl-1", "pl-2"]
+                    && !home.playlistsFailed && home.newestError == nil,
+                    "Coordinated Home load must return newest albums and playlists together.")
+        try require(library.cachedHome?.newestAlbums.count == 2 && library.cachedPlaylists?.count == 2,
+                    "Coordinated Home load must populate Home and playlist session caches.")
+
+        library.disconnect()
+        try require(library.cachedHome == nil && library.cachedPlaylists == nil,
+                    "Disconnecting must wipe Home and playlist session caches.")
+        print("Coordinated Home loading populates all primary sections together and caches cleanly.")
+    }
+
+    @MainActor static func catalogPageLoaderCoalescingCheck() async throws {
+        struct Row: Identifiable, Sendable { let id: Int }
+        let clock = TestClock()
+
+        // Fast multi-page load (< publishDelay): publishes ONCE with all items deduplicated.
+        var fastPublishes: [[Int]] = []
+        let fastResult = try await CatalogPageLoader.load(
+            pageSize: 2,
+            clock: clock,
+            publishDelay: .milliseconds(350),
+            publishInterval: .milliseconds(450),
+            onPage: { batch in fastPublishes.append(batch.map(\.id)) },
+            fetchPage: { offset, _ in
+                switch offset {
+                case 0: return [Row(id: 1), Row(id: 2)]
+                case 2: return [Row(id: 2), Row(id: 3)]
+                case 4: return [Row(id: 4)]
+                default: return []
+                }
+            }
+        )
+        try require(fastResult.map(\.id) == [1, 2, 3, 4] && fastPublishes == [[1, 2, 3, 4]],
+                    "Fast multi-page catalog must publish once without intermediate re-sort jumps, got \(fastPublishes).")
+
+        // Slow multi-page load: publishes progressively once publishDelay elapses, throttled by publishInterval.
+        var slowPublishes: [[Int]] = []
+        let slowTask = Task { @MainActor in
+            try await CatalogPageLoader.load(
+                pageSize: 2,
+                clock: clock,
+                publishDelay: .milliseconds(350),
+                publishInterval: .milliseconds(450),
+                onPage: { batch in slowPublishes.append(batch.map(\.id)) },
+                fetchPage: { offset, _ in
+                    switch offset {
+                    case 0:
+                        try await clock.sleep(for: .milliseconds(400))
+                        return [Row(id: 10), Row(id: 11)]
+                    case 2:
+                        try await clock.sleep(for: .milliseconds(200))
+                        return [Row(id: 12), Row(id: 13)]
+                    case 4:
+                        try await clock.sleep(for: .milliseconds(300))
+                        return [Row(id: 14)]
+                    default:
+                        return []
+                    }
+                }
+            )
+        }
+        try await clock.waitForSleepers(1)
+        await clock.advance(by: .milliseconds(400))
+        try await clock.waitForSleepers(1)
+        try require(slowPublishes == [[10, 11]], "First slow page after 400ms must publish progressively, got \(slowPublishes).")
+        await clock.advance(by: .milliseconds(200))
+        try await clock.waitForSleepers(1)
+        try require(slowPublishes == [[10, 11]], "Second page only 200ms later must coalesce instead of re-sorting immediately.")
+        await clock.advance(by: .milliseconds(300))
+        let slowResult = try await slowTask.value
+        try require(slowResult.map(\.id) == [10, 11, 12, 13, 14]
+                    && slowPublishes == [[10, 11], [10, 11, 12, 13, 14]],
+                    "Slow multi-page catalog must throttle intermediate publishes and end with complete items, got \(slowPublishes).")
+        print("CatalogPageLoader coalesces fast loads into one publish and throttles slow progressive loads.")
+    }
+
+    @MainActor static func synchronousCachesCheck(_ origin: URL) async throws {
+        let server = try Server(address: origin.absoluteString, username: "loading-test", password: "fixture-password",
+                                allowLocalHTTP: true)
+        await AlbumDetailCache.shared.clear()
+        try require(AlbumDetailCache.shared.cachedDetail(on: server, id: "al-dm-lights") == nil,
+                    "Cleared AlbumDetailCache must return nil synchronously.")
+
+        // catalogTracks warms AlbumDetailCache so subsequent album opens hit synchronously.
+        let stub = Album(stubFrom: Track(id: "t", title: "When the Summer Dies", artist: "deadmau5 & Lights",
+                                         album: "When the Summer Dies", albumId: "al-dm-lights"))!
+        let tracks = try await server.catalogTracks(from: [stub])
+        try require(tracks.map(\.id) == ["tr-dm-lights-1"], "catalogTracks must return album tracks.")
+        let cachedDetail = AlbumDetailCache.shared.cachedDetail(on: server, id: "al-dm-lights")
+        try require(cachedDetail?.song?.map(\.id) == ["tr-dm-lights-1"],
+                    "AlbumDetailCache must serve prefetched albums synchronously with zero async hop.")
+
+        // LyricsCatalog synchronous cache stores and isolates results by track + directory candidates.
+        LyricsCatalog.clearCache()
+        let song = Track(id: "lyric-cache-1", title: "When the Summer Dies", artist: "deadmau5 & Lights",
+                         duration: 215, artistId: "ar-deadmau5-lights")
+        try require(LyricsCatalog.cachedResult(for: song) == nil, "Cleared lyrics cache must return nil.")
+        let lyricLines = SongLyrics(synced: false, lines: [SongLyrics.Line(start: nil, value: "Test line")])
+        LyricsCatalog.storeCachedResult(.lyrics(lyricLines), for: song)
+        if case .lyrics(let hit) = LyricsCatalog.cachedResult(for: song) {
+            try require(hit.lines.first?.value == "Test line", "Lyrics cache must return stored lyrics.")
+        } else {
+            throw CheckFailure("Lyrics cache missed immediately after store.")
+        }
+        let splitDir = ArtistDirectory(rawArtists: [
+            Artist(id: "ar-deadmau5", name: "Deadmau5", coverArt: nil, albumCount: 2, musicBrainzId: nil),
+            Artist(id: "ar-deadmau5-lights", name: "deadmau5 & Lights", coverArt: nil, albumCount: 1, musicBrainzId: nil)
+        ])
+        try require(LyricsCatalog.cachedResult(for: song, directory: splitDir) == nil,
+                    "Lyrics cache key must distinguish enriched artist candidates from unsplit candidates.")
+        LyricsCatalog.clearCache()
+        print("Synchronous album detail and lyrics caches hit immediately without async flashes.")
     }
 }
 

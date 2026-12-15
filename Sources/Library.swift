@@ -95,6 +95,47 @@ import SwiftUI
     private var artistDirectoryTask: (serverKey: String, task: Task<ArtistDirectory, Error>)?
     var hasLoadedArtistDirectory: Bool { server != nil && artistDirectoryServerKey == server?.historyKey }
 
+    struct HomeSnapshot: Sendable {
+        let recentAlbums: [Album]
+        let newestAlbums: [Album]
+        let playlists: [MusicPlaylist]
+        let playlistsFailed: Bool
+        let newestError: String?
+        let historySignature: [String]
+        let playlistRevision: Int
+    }
+
+    struct ArtistInitialContent: Sendable {
+        let artist: Artist
+        let albums: [Album]
+        let topSongs: [Track]
+    }
+
+    struct ArtistPageSnapshot: Sendable {
+        var artist: Artist
+        var albums: [Album]
+        var topSongs: [Track]
+        var featuredAlbums: [Album]
+        var mostPlayedSongs: [Track]
+        var similarArtists: [Artist]
+        var similarFromGenres: Bool
+        var releaseCatalog: ReleaseCatalog.Result?
+        var secondaryLoaded: Bool
+        var loadedAt: ContinuousClock.Instant
+    }
+
+    private static let artistCacheTTL: Duration = .seconds(90)
+    private static let artistCacheCapacity = 24
+    private var artistPageCache: [String: ArtistPageSnapshot] = [:]
+    private(set) var cachedHome: HomeSnapshot?
+    private(set) var cachedAlbums: [Album]?
+    private(set) var cachedSongs: [Track]?
+    private(set) var cachedPlaylists: [MusicPlaylist]?
+    private(set) var cachedGenres: [LibraryGenre]?
+    private(set) var cachedDecades: [Int]?
+    private(set) var cachedDirectories: [Artist]?
+    private(set) var cachedFavorites: [Track]?
+
     private struct ReleaseSnapshot: Codable, Sendable {
         struct Progress: Codable, Sendable {
             let remaining: Set<String>
@@ -1051,26 +1092,171 @@ import SwiftUI
         return try await server.artistPage(for: artist, directory: artistDirectory)
     }
 
+    /// Loads an artist's discography and top songs concurrently so both render together without layout shift.
+    func loadArtistInitial(for artist: Artist, topSongsTimeout: TimeInterval = 2.5) async throws -> ArtistInitialContent {
+        guard let server else { return ArtistInitialContent(artist: artist, albums: [], topSongs: []) }
+        let originKey = server.historyKey
+        if artistDirectoryServerKey != originKey {
+            _ = try? await loadArtistDirectory()
+        }
+        try Task.checkCancellation()
+        let directory = artistDirectory
+        let canonical = directory.artist(id: artist.id) ?? artist
+        async let pageTask = server.artistPage(for: canonical, directory: directory)
+        async let topSongsTask = server.topSongs(for: canonical, timeout: topSongsTimeout)
+        let page = try await pageTask
+        let topSongs = await topSongsTask
+        try Task.checkCancellation()
+        return ArtistInitialContent(artist: page.artist, albums: page.albums, topSongs: topSongs)
+    }
+
+    /// Loads Home's primary sections concurrently so Recently Played, Recently Added, and Playlists appear together.
+    func loadHomeInitial() async -> HomeSnapshot {
+        guard let server else {
+            return HomeSnapshot(recentAlbums: [], newestAlbums: [], playlists: [], playlistsFailed: false,
+                                newestError: nil, historySignature: [], playlistRevision: playlistRevision)
+        }
+        let historySnapshot = history
+        let historySignature = Array(historySnapshot.prefix(48).map(\.id))
+        let currentPlaylistRevision = playlistRevision
+        async let recentTask = server.recentlyPlayedAlbums(from: historySnapshot)
+        async let newestTask: Result<[Album], Error> = {
+            do {
+                let reply = try await server.request("getAlbumList2", ["type": "newest", "size": "9"], timeout: 5)
+                return .success(reply.albumList2?.album ?? [])
+            } catch {
+                return .failure(error)
+            }
+        }()
+        async let playlistsTask: Result<[MusicPlaylist], Error> = {
+            do {
+                return .success(try await server.request("getPlaylists").playlists?.playlist ?? [])
+            } catch {
+                return .failure(error)
+            }
+        }()
+        let recent = await recentTask
+        let newestResult = await newestTask
+        let playlistsResult = await playlistsTask
+        let newestAlbums: [Album]
+        let newestError: String?
+        switch newestResult {
+        case .success(let items):
+            newestAlbums = items
+            newestError = nil
+        case .failure(let error):
+            newestAlbums = []
+            newestError = (error is CancellationError) ? nil : error.localizedDescription
+        }
+        let playlists: [MusicPlaylist]
+        let playlistsFailed: Bool
+        switch playlistsResult {
+        case .success(let items):
+            playlists = items
+            playlistsFailed = false
+        case .failure:
+            playlists = []
+            playlistsFailed = !Task.isCancelled
+        }
+        let snapshot = HomeSnapshot(
+            recentAlbums: recent,
+            newestAlbums: newestAlbums,
+            playlists: playlists,
+            playlistsFailed: playlistsFailed,
+            newestError: newestError,
+            historySignature: historySignature,
+            playlistRevision: currentPlaylistRevision
+        )
+        if !Task.isCancelled, self.server?.historyKey == server.historyKey {
+            cachedHome = snapshot
+            if !playlistsFailed { cachedPlaylists = playlists }
+        }
+        return snapshot
+    }
+
+    func cachedArtistPage(for artist: Artist) -> ArtistPageSnapshot? {
+        guard let server else { return nil }
+        let key = server.historyKey + "|" + artist.id
+        guard let entry = artistPageCache[key],
+              entry.loadedAt.duration(to: appClock.now) < Self.artistCacheTTL else { return nil }
+        return entry
+    }
+
+    func storeArtistPageSnapshot(_ snapshot: ArtistPageSnapshot, for artistID: String, serverKey: String? = nil) {
+        let activeKey = serverKey ?? server?.historyKey
+        guard let activeKey, server?.historyKey == activeKey else { return }
+        let key = activeKey + "|" + artistID
+        if artistPageCache[key] == nil, artistPageCache.count >= Self.artistCacheCapacity,
+           let oldest = artistPageCache.min(by: { $0.value.loadedAt < $1.value.loadedAt })?.key {
+            artistPageCache[oldest] = nil
+        }
+        artistPageCache[key] = snapshot
+    }
+
+    func updateCachedHome(recentAlbums: [Album]? = nil, newestAlbums: [Album]? = nil,
+                          playlists: [MusicPlaylist]? = nil, playlistsFailed: Bool? = nil,
+                          historySignature: [String]? = nil, playlistRevision: Int? = nil) {
+        guard server != nil else { return }
+        let current = cachedHome ?? HomeSnapshot(recentAlbums: [], newestAlbums: [], playlists: [], playlistsFailed: false,
+                                                 newestError: nil, historySignature: [], playlistRevision: -1)
+        cachedHome = HomeSnapshot(
+            recentAlbums: recentAlbums ?? current.recentAlbums,
+            newestAlbums: newestAlbums ?? current.newestAlbums,
+            playlists: playlists ?? current.playlists,
+            playlistsFailed: playlistsFailed ?? current.playlistsFailed,
+            newestError: current.newestError,
+            historySignature: historySignature ?? current.historySignature,
+            playlistRevision: playlistRevision ?? current.playlistRevision
+        )
+    }
+
+    func cacheAlbums(_ items: [Album]) { if server != nil { cachedAlbums = items } }
+    func cacheSongs(_ items: [Track]) { if server != nil { cachedSongs = items } }
+    func cachePlaylists(_ items: [MusicPlaylist]) { if server != nil { cachedPlaylists = items } }
+    func cacheGenres(_ items: [LibraryGenre]) { if server != nil { cachedGenres = items } }
+    func cacheDecades(_ items: [Int]) { if server != nil { cachedDecades = items } }
+    func cacheDirectories(_ items: [Artist]) { if server != nil { cachedDirectories = items } }
+    func cacheFavorites(_ items: [Track]) { if server != nil { cachedFavorites = items } }
+
+    private func clearPageCaches() {
+        artistPageCache.removeAll()
+        cachedHome = nil
+        cachedAlbums = nil
+        cachedSongs = nil
+        cachedPlaylists = nil
+        cachedGenres = nil
+        cachedDecades = nil
+        cachedDirectories = nil
+        cachedFavorites = nil
+    }
+
     func goBack() { guard let previous = backStack.popLast() else { return }; forwardStack.append(route); show(previous) }
     func goForward() { guard let next = forwardStack.popLast() else { return }; backStack.append(route); show(next) }
 
     func restore() async {
         guard !attemptedRestore else { return }
         attemptedRestore = true; restoring = true; readingSavedPassword = true
+        defer { readingSavedPassword = false; restoring = false }
         do {
             let saved = try await Task.detached { try SavedServer.read() }.value
             if server == nil { profile = saved }
         } catch {
             if server == nil { notice = error.localizedDescription }
         }
-        readingSavedPassword = false; restoring = false
-        if !Task.isCancelled { await reconnectSavedServer() }
+        readingSavedPassword = false
+        guard !Task.isCancelled, let profile, server == nil else { return }
+        await reconnectProfile(profile)
     }
 
     func reconnectSavedServer() async {
         guard let profile, server == nil, !restoring else { return }
         restoring = true; notice = nil
         defer { restoring = false }
+        await reconnectProfile(profile)
+    }
+
+    private func reconnectProfile(_ profile: Server) async {
+        notice = nil
         do {
             let ping = try await profile.pingForReconnect(clock: appClock)
             try Task.checkCancellation()
@@ -1124,7 +1310,7 @@ import SwiftUI
 
     func disconnect() {
         guard server != nil, !outputBusy else { return }
-        server = nil; serverName = nil; clearHomeReleases(); clearArtistDirectory()
+        server = nil; serverName = nil; clearHomeReleases(); clearArtistDirectory(); clearPageCaches()
         history = []; favoriteOverrides = [:]; ratingOverrides = [:]
         clearRemotePlayback(); resetNavigation(); revision += 1
     }
@@ -1133,7 +1319,7 @@ import SwiftUI
         if server != nil { clearRemotePlayback(); resetNavigation() }
         serverName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         if serverName?.isEmpty == true { serverName = nil }
-        server = candidate; clearHomeReleases(); clearArtistDirectory()
+        server = candidate; clearHomeReleases(); clearArtistDirectory(); clearPageCaches()
         history = settings.history(forServerKey: candidate.historyKey)
         favoriteOverrides = [:]; ratingOverrides = [:]; notice = nil
         restorePlaybackCheckpoint(); revision += 1
@@ -1296,7 +1482,10 @@ import SwiftUI
             throw MusicError(message: "Reconnect to the playlist’s music server.")
         }
         try await server.savePlaylist(name, tracks: tracks)
-        if self.server?.historyKey == server.historyKey { playlistRevision += 1 }
+        if self.server?.historyKey == server.historyKey {
+            cachedPlaylists = nil
+            playlistRevision += 1
+        }
     }
 
     func addToPlaylist(_ track: Track, playlist: MusicPlaylist) async throws {
@@ -1307,14 +1496,20 @@ import SwiftUI
             URLQueryItem(name: "playlistId", value: playlist.id),
             URLQueryItem(name: "songIdToAdd", value: track.id)
         ])
-        if self.server?.historyKey == server.historyKey { playlistRevision += 1 }
+        if self.server?.historyKey == server.historyKey {
+            cachedPlaylists = nil
+            playlistRevision += 1
+        }
     }
 
     func setFavorite(_ track: Track, to value: Bool) async {
         let previous = favoriteOverrides[track.id]
         await annotate(track, endpoint: value ? "star" : "unstar", parameters: ["id": track.id],
                        optimistic: { favoriteOverrides[track.id] = value },
-                       update: { favoriteRevision += 1 },
+                       update: {
+                           cachedFavorites = nil
+                           favoriteRevision += 1
+                       },
                        revert: { favoriteOverrides[track.id] = previous })
     }
 
