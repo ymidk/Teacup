@@ -70,6 +70,12 @@ class Renderer:
             self.close_stream_socket()
             self.stream_sock = sock
 
+    def drop_stream(self, uri):
+        # A woken Denon fetches the start of the audio, then drops the connection and sits in STOPPED.
+        self.open_stalled_stream(uri)
+        with self.lock:
+            self.close_stream_socket()
+
     def freeze(self, *, state="PLAYING", clear_uri=False):
         with self.lock:
             pos = int(self.elapsed_seconds()) if self.started is not None else 0
@@ -128,6 +134,8 @@ class Renderer:
                 if mode == "missing-play" and self.plays == 1:
                     return ("sleep", 0.4), {}
                 self.played_old |= self.uri.endswith("/previous-track")
+                if mode == "denon-wake-drop" and self.loads == 1:
+                    return ("stream-drop", self.uri), {}
                 if mode == "false-start-paused":
                     self.report_false_start = True
                     return ("none", 0), {}
@@ -290,7 +298,7 @@ class DenonTelnetStub:
 
 class Fixture(BaseHTTPRequestHandler):
     denon_telnet = DenonTelnetStub()
-    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "end-clock-reset-silence", "denon-wake", "switch-loop", "delayed-arm", "flac-slice-resume", "pre-seek", "reject-pre-seek", *CANCELLATION_CASES, *SILENT_STALL_CASES)}
+    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "end-clock-reset-silence", "denon-wake", "denon-wake-drop", "switch-loop", "delayed-arm", "flac-slice-resume", "pre-seek", "reject-pre-seek", *CANCELLATION_CASES, *SILENT_STALL_CASES)}
 
     def log_message(self, *_):
         pass
@@ -425,6 +433,8 @@ class Fixture(BaseHTTPRequestHandler):
             self.renderers[mode].wait_gate(delay)
         elif wait_kind == "stream-stall":
             self.renderers[mode].open_stalled_stream(delay)
+        elif wait_kind == "stream-drop":
+            self.renderers[mode].drop_stream(delay)
         body = "".join(f"<{key}>{escape(value)}</{key}>" for key, value in response.items())
         self.reply(
             '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>'

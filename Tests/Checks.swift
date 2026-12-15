@@ -267,6 +267,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
             CheckCase(parallel: "bufferedWaveformCheck", lane: "waveform") { try await bufferedWaveformCheck(origin) },
             CheckCase("denonWakeCheck") { try await denonWakeCheck(origin) },
+            CheckCase("denonWakeDroppedStreamCheck") { try await denonWakeDroppedStreamCheck(origin) },
             CheckCase("releaseResumeCheck") { try await releaseResumeCheck(origin) },
             CheckCase(parallel: "invariantPlaybackQueueChecks") { try InvariantChecks.playbackQueueChecks() },
             CheckCase(parallel: "invariantReleaseDateChecks") { try InvariantChecks.releaseDateChecks() },
@@ -2258,6 +2259,30 @@ func release(_ origin: URL, route: String) async throws {
         try require(submitted && sample.state == "PLAYING" && afterPlay.source == "SINET" && count.loads == 2,
                     "Denon cold start must confirm network input, recover from an early 701 load rejection, and start promptly.")
         print("Denon wake uses a single telnet session, confirms network input, and retries early load rejections.")
+    }
+
+    @MainActor static func denonWakeDroppedStreamCheck(_ origin: URL) async throws {
+        struct TelnetState: Decodable { let port: UInt16 }
+        let (data, _) = try await URLSession.shared.data(from: origin.appendingPathComponent("denon-telnet"))
+        let telnet = try JSONDecoder().decode(TelnetState.self, from: data)
+        let clock = TestClock()
+        let device = try await renderer(origin, route: "denon-wake-drop")
+        let audio = URL(fileURLWithPath: CommandLine.arguments[2])
+        let resource = DLNAResource(source: audio, contentType: "audio/flac", suffix: "flac")
+        let relay = try await DLNARelay.prepare(resource: resource, peer: device.address, clock: clock)
+        defer { relay.stop() }
+        let stream = try await relay.start()
+        let wokeAt = clock.now
+        let sample = try await driveTask(clock, origin: origin, route: "denon-wake-drop") {
+            try await device.startAfterDenonWake(
+                stream, mime: resource.mime, title: "Wake Track", artist: "Artist", relay: relay,
+                wokeAt: wokeAt, telnetPort: telnet.port, clock: clock
+            ) {}
+        }
+        let count = try await counts(origin, route: "denon-wake-drop")
+        try require(sample.state == "PLAYING" && count.loads == 2 && count.plays == 2,
+                    "A woken Denon that drops the stream and stops must be reloaded with SetAVTransportURI, not sent a bare Play (loads \(count.loads), plays \(count.plays)).")
+        print("A woken Denon that drops the first stream is reloaded rather than sent a bare Play.")
     }
 }
 

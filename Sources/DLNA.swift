@@ -618,6 +618,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         var lastSubmitSucceeded = try await submit(.loadAndPlay)
         var lastSubmit = clock.now
         var retries = 0
+        var triedPlayOnly = false
         let retryCutoff = max(firstSubmitted.advanced(by: .seconds(16)), wokeAt.advanced(by: .seconds(22)))
         let deadline = max(firstSubmitted.advanced(by: .seconds(24)), wokeAt.advanced(by: .seconds(34)))
         var lastSample: DLNAPlaybackSample?
@@ -645,9 +646,14 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             let waitBeforeRetry = lastSubmitSucceeded && relay.audioTransferStarted
                 ? retryInterval + .seconds(2) : retryInterval
             if retries < 6, now < retryCutoff, now >= lastSubmit.advanced(by: waitBeforeRetry) {
-                let recovery: DLNAPlaybackSample.StartRecovery?
+                var recovery: DLNAPlaybackSample.StartRecovery?
                 if let sample {
                     recovery = sample.startRecovery(for: stream)
+                    // A just-woken Denon can fetch the start of the audio, drop the connection, and sit STOPPED
+                    // with our URI. A bare Play never makes it fetch again, so reload the stream instead.
+                    if recovery == .play, relay.audioTransferStarted || triedPlayOnly {
+                        recovery = .loadAndPlay
+                    }
                 } else if !lastSubmitSucceeded {
                     recovery = .loadAndPlay
                 } else {
@@ -656,6 +662,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
                 if let recovery {
                     retries += 1
                     playbackLog.notice("Denon cold start retry \(retries, privacy: .public) (\(recovery == .play ? "Play" : "SetAVTransportURI + Play", privacy: .public)).")
+                    if recovery == .play { triedPlayOnly = true }
                     lastSubmitSucceeded = try await submit(recovery)
                     lastSubmit = clock.now
                 }
