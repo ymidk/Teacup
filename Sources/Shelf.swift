@@ -650,8 +650,9 @@ import UniformTypeIdentifiers
                     play()
                     return .handled
                 }
-                if !track.creditedArtists.isEmpty {
-                    ArtistCreditList(library: library, credits: track.creditedArtists)
+                let trackCredits = track.creditedArtists(using: library.artistDirectory)
+                if !trackCredits.isEmpty {
+                    ArtistCreditList(library: library, credits: trackCredits)
                         .font(.caption)
                 }
             }
@@ -766,8 +767,11 @@ import UniformTypeIdentifiers
                             ProgressView().controlSize(.mini)
                             Text(busyLabel).font(.caption).foregroundStyle(mutedText).lineLimit(1)
                         }
-                    } else if let track = library.current, !track.creditedArtists.isEmpty {
-                        ArtistCreditList(library: library, credits: track.creditedArtists).font(.caption)
+                    } else if let track = library.current {
+                        let trackCredits = track.creditedArtists(using: library.artistDirectory)
+                        if !trackCredits.isEmpty {
+                            ArtistCreditList(library: library, credits: trackCredits).font(.caption)
+                        }
                     }
                 }
                 Spacer(minLength: 0)

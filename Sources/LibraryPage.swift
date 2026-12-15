@@ -506,7 +506,9 @@ import SwiftUI
     }
 
     @ViewBuilder private func artistDiscography(_ artist: Artist) -> some View {
-        let sections = Dictionary(grouping: albums + featuredArtistAlbums) { $0.section(for: artist) }
+        let sections = Dictionary(grouping: albums + featuredArtistAlbums) {
+            $0.section(for: artist, directory: library.artistDirectory)
+        }
         ForEach(Album.ArtistSection.allCases) { section in
             if let entries = sections[section], !entries.isEmpty {
                 SectionHeader(section.rawValue) {
@@ -553,8 +555,9 @@ import SwiftUI
 
     private func loadArtistLibrarySections() async {
         guard case .artist(let artist) = route, let server = library.server else { return }
-        async let guest = server.featuredAlbums(for: artist, beside: albums)
-        let owned = albums.filter { $0.section(for: artist) != .featured }
+        let directory = library.artistDirectory
+        async let guest = server.featuredAlbums(for: artist, beside: albums, directory: directory)
+        let owned = albums.filter { $0.section(for: artist, directory: directory) != .featured }
         let catalog = (try? await server.catalogTracks(from: owned)) ?? []
         guard !Task.isCancelled else { return }
         mostPlayedArtistSongs = Array(catalog.filter { ($0.playCount ?? 0) > 0 }.sorted {
@@ -568,7 +571,7 @@ import SwiftUI
 
     private func loadSimilarArtistsFromGenres() async {
         guard case .artist(let artist) = route, let server = library.server, similarArtists.isEmpty else { return }
-        let owned = albums.filter { $0.section(for: artist) != .featured }
+        let owned = albums.filter { $0.section(for: artist, directory: library.artistDirectory) != .featured }
         var genres = owned.compactMap(\.genre).filter { !$0.isEmpty }
         if genres.isEmpty {
             let tracks = (try? await server.catalogTracks(from: Array(owned.prefix(2)))) ?? []
@@ -676,7 +679,7 @@ import SwiftUI
         if case .artist(let artist) = route {
             let resolved = detailArtist ?? artist
             saved = HomeRelease.saved(for: resolved, in: library.homeReleases)
-            owned = albums.filter { $0.section(for: resolved) == .album }
+            owned = albums.filter { $0.section(for: resolved, directory: library.artistDirectory) == .album }
         } else {
             saved = []; owned = []
         }
@@ -723,8 +726,9 @@ import SwiftUI
 
     private func loadArtistTopSongs() async {
         guard case .artist(let artist) = route, let server = library.server else { return }
-        let ranked = try? await server.request("getTopSongs",
-                                              ["artist": artist.name, "id": artist.id, "count": "5"], timeout: 6).topSongs?.song
+        var params = ["artist": artist.name, "count": "5"]
+        if !ArtistDirectory.isSyntheticID(artist.id) { params["id"] = artist.id }
+        let ranked = try? await server.request("getTopSongs", params, timeout: 6).topSongs?.song
         guard !Task.isCancelled else { return }
         var seen = Set<String>()
         topArtistSongs = Array((ranked ?? []).filter { $0.isVideo != true && seen.insert($0.id).inserted }.prefix(5))
@@ -734,9 +738,14 @@ import SwiftUI
         guard case .artist(let artist) = route, let server = library.server else { return }
         checkingArtistReleases = true
         defer { checkingArtistReleases = false }
-        let artistInfo = try? await server.request("getArtistInfo2",
+        let artistInfo: Reply.ArtistInfo?
+        if ArtistDirectory.isSyntheticID(artist.id) {
+            artistInfo = nil
+        } else {
+            artistInfo = try? await server.request("getArtistInfo2",
                                                    ["id": artist.id, "count": "12", "includeNotPresent": "false"],
                                                    timeout: 5).artistInfo2
+        }
         guard !Task.isCancelled else { return }
         var seen: Set<String> = [artist.id]
         let related = (artistInfo?.similarArtist ?? []).filter { !$0.id.isEmpty && $0.id != "-1" && seen.insert($0.id).inserted }
@@ -798,7 +807,8 @@ import SwiftUI
         let artists = !detailArtists.isEmpty ? detailArtists : album.artists
         let display = detailArtist?.name ?? album.artist
         let id = detailArtist?.id ?? album.artistId
-        let credits = ArtistCredits.resolve(artists: artists, display: display, artistId: id)
+        let credits = ArtistCredits.resolve(artists: artists, display: display, artistId: id,
+                                            directory: library.artistDirectory)
         return Group {
             if credits.isEmpty {
                 Text("Unknown artist").foregroundStyle(mutedText)
@@ -810,7 +820,7 @@ import SwiftUI
     }
 
     private func albumCreditLinks(_ album: Album) -> some View {
-        ArtistCreditList(library: library, credits: album.creditedArtists)
+        ArtistCreditList(library: library, credits: album.creditedArtists(using: library.artistDirectory))
     }
 
     private func detailHeader<Body: View>(title: String, spacing: CGFloat = 9, shadow: Bool = false,
@@ -963,7 +973,7 @@ import SwiftUI
         collectionMenuItems("Album") { shuffle, queueOnly in
             Task { await playAlbum(album, shuffle: shuffle, queueOnly: queueOnly) }
         }
-        let credits = album.creditedArtists
+        let credits = album.creditedArtists(using: library.artistDirectory)
         if credits.count == 1, let only = credits.first {
             Divider()
             Button("Go to Artist") {
@@ -1053,8 +1063,9 @@ import SwiftUI
                         if showsArtwork, let name = track.album {
                             Text(name).font(.caption).foregroundStyle(mutedText).lineLimit(1)
                         } else if showsArtist ?? !numbered {
-                            if !track.creditedArtists.isEmpty {
-                                ArtistCreditList(library: library, credits: track.creditedArtists).font(.caption)
+                            let trackCredits = track.creditedArtists(using: library.artistDirectory)
+                            if !trackCredits.isEmpty {
+                                ArtistCreditList(library: library, credits: trackCredits).font(.caption)
                             } else if let album = track.album {
                                 Text(album).font(.caption).foregroundStyle(mutedText).lineLimit(1)
                             }
@@ -1108,7 +1119,7 @@ import SwiftUI
                             }
                             Button("Clear Rating") { Task { await library.setRating(track, to: 0) } }
                         }
-                        let trackCredits = track.creditedArtists
+                        let trackCredits = track.creditedArtists(using: library.artistDirectory)
                         if track.albumId != nil || !trackCredits.isEmpty {
                             Divider()
                             if let stubAlbum = Album(stubFrom: track) {
@@ -1243,7 +1254,8 @@ import SwiftUI
                 "query": query, "artistCount": "12", "albumCount": "12", "songCount": "60"
             ])
             try Task.checkCancellation()
-            artists = reply.searchResult3?.artist ?? []
+            let rawArtists = reply.searchResult3?.artist ?? []
+            artists = library.artistDirectory.resolvedSearchArtists(rawArtists, matching: query)
             albums = reply.searchResult3?.album ?? []
             songs = reply.searchResult3?.song ?? []
             resultsQuery = query
@@ -1335,8 +1347,8 @@ import SwiftUI
                     return reply.albumList2?.album ?? []
                 }
             case .page(.artists):
-                let reply = try await server.request("getArtists")
-                artists = reply.artists?.index?.flatMap(\.artist) ?? []
+                let directory = try await library.loadArtistDirectory(refresh: true)
+                artists = directory.artists
             case .page(.songs):
                 try await readCatalog(onPage: { songs = $0 }) { position, count in
                     let reply = try await server.request("search3", [
@@ -1358,15 +1370,10 @@ import SwiftUI
                     detailArtist = Artist(id: id, name: name, coverArt: nil, albumCount: nil, musicBrainzId: nil)
                 }
             case .artist(let artist):
-                let reply = try await server.request("getArtist", ["id": artist.id])
-                albums = reply.artist?.album ?? []
+                let page = try await library.loadArtistPage(for: artist)
+                albums = page.albums
+                detailArtist = page.artist
                 artistCatalogLoaded = true
-                if let detail = reply.artist {
-                    detailArtist = Artist(id: artist.id, name: detail.name ?? artist.name,
-                                          coverArt: detail.coverArt ?? artist.coverArt,
-                                          albumCount: detail.albumCount ?? artist.albumCount,
-                                          musicBrainzId: detail.musicBrainzId ?? artist.musicBrainzId)
-                }
             case .page(.playlists):
                 playlists = try await server.request("getPlaylists").playlists?.playlist ?? []
             case .playlist(let playlist):

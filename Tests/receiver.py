@@ -358,13 +358,161 @@ class Fixture(BaseHTTPRequestHandler):
         if self.path.startswith("/rest/"):
             response = {"status": "ok", "version": "1.16.1", "type": "fixture"}
             endpoint = self.path.split("?", 1)[0]
+            qs = parse_qs(parsed.query)
             if endpoint == "/rest/scrobble.view":
                 type(self).scrobbles.append(self.path.split("?", 1)[1])
             repeat = {"id": "heard-sibling", "title": "Another Song", "albumId": "heard-album"}
             if endpoint == "/rest/getArtists.view":
-                response["artists"] = {"index": [{"artist": [
+                artists = [
                     {"id": str(number), "name": f"Artist {number:02}"} for number in range(1, 43)
-                ]}]}
+                ]
+                if qs.get("u", [""])[0] != "release-scan":
+                    artists.extend([
+                        {"id": "ar-deadmau5", "name": "Deadmau5", "coverArt": "ca-deadmau5", "albumCount": 2},
+                        {"id": "ar-deadmau5-lights", "name": "deadmau5 & Lights", "coverArt": "ca-dm-lights", "albumCount": 1},
+                        {"id": "ar-flume", "name": "Flume", "coverArt": "ca-flume", "albumCount": 2},
+                        {"id": "ar-emma-flume", "name": "Emma Louise & Flume", "coverArt": "ca-emma-flume", "albumCount": 1},
+                        {"id": "ar-simon-garfunkel", "name": "Simon & Garfunkel", "coverArt": "ca-sg", "albumCount": 2},
+                    ])
+                response["artists"] = {"index": [{"artist": artists}]}
+            elif endpoint == "/rest/getArtist.view":
+                artist_id = qs.get("id", [""])[0]
+                catalog = {
+                    "ar-deadmau5": {
+                        "id": "ar-deadmau5",
+                        "name": "Deadmau5",
+                        "coverArt": "ca-deadmau5",
+                        "albumCount": 2,
+                        "album": [
+                            {"id": "al-dm-1", "name": "4x4=12", "artist": "Deadmau5", "artistId": "ar-deadmau5", "year": 2010},
+                            {"id": "al-dm-2", "name": "Random Album Title", "artist": "Deadmau5", "artistId": "ar-deadmau5", "year": 2008},
+                        ],
+                    },
+                    "ar-deadmau5-lights": {
+                        "id": "ar-deadmau5-lights",
+                        "name": "deadmau5 & Lights",
+                        "coverArt": "ca-dm-lights",
+                        "albumCount": 1,
+                        "album": [
+                            {
+                                "id": "al-dm-lights",
+                                "name": "When the Summer Dies",
+                                "artist": "deadmau5 & Lights",
+                                "artistId": "ar-deadmau5-lights",
+                                "artists": [{"id": "ar-deadmau5-lights", "name": "deadmau5 & Lights"}],
+                                "year": 2021,
+                            }
+                        ],
+                    },
+                    "ar-flume": {
+                        "id": "ar-flume",
+                        "name": "Flume",
+                        "coverArt": "ca-flume",
+                        "albumCount": 2,
+                        "album": [
+                            {"id": "al-flume-1", "name": "Skin", "artist": "Flume", "artistId": "ar-flume", "year": 2016},
+                            {"id": "al-flume-2", "name": "Hi This Is Flume", "artist": "Flume", "artistId": "ar-flume", "year": 2019},
+                        ],
+                    },
+                    "ar-emma-flume": {
+                        "id": "ar-emma-flume",
+                        "name": "Emma Louise & Flume",
+                        "coverArt": "ca-emma-flume",
+                        "albumCount": 1,
+                        "album": [
+                            {
+                                "id": "al-emma-flume",
+                                "name": "DUMB",
+                                "artist": "Emma Louise & Flume",
+                                "artistId": "ar-emma-flume",
+                                "artists": [{"id": "ar-emma-flume", "name": "Emma Louise & Flume"}],
+                                "year": 2025,
+                            }
+                        ],
+                    },
+                    "ar-simon-garfunkel": {
+                        "id": "ar-simon-garfunkel",
+                        "name": "Simon & Garfunkel",
+                        "coverArt": "ca-sg",
+                        "albumCount": 2,
+                        "album": [
+                            {"id": "al-sg-1", "name": "Bridge Over Troubled Water", "artist": "Simon & Garfunkel", "artistId": "ar-simon-garfunkel", "year": 1970},
+                            {"id": "al-sg-2", "name": "Bookends", "artist": "Simon & Garfunkel", "artistId": "ar-simon-garfunkel", "year": 1968},
+                        ],
+                    },
+                    "ar-dup-main": {
+                        "id": "ar-dup-main",
+                        "name": "DupMain",
+                        "albumCount": 2,
+                        "album": [
+                            {"id": "al-dup-shared", "name": "Shared Album", "artist": "DupMain & DupGuest", "artistId": "ar-dup-collab", "year": 2022},
+                            {"id": "al-dup-solo", "name": "Solo Album", "artist": "DupMain", "artistId": "ar-dup-main", "year": 2020},
+                        ],
+                    },
+                    "ar-dup-collab": {
+                        "id": "ar-dup-collab",
+                        "name": "DupMain & DupGuest",
+                        "albumCount": 2,
+                        "album": [
+                            {"id": "al-dup-shared", "name": "Shared Album", "artist": "DupMain & DupGuest", "artistId": "ar-dup-collab", "year": 2022},
+                            {"id": "al-dup-extra", "name": "Extra Collab Album", "artist": "DupMain & DupGuest", "artistId": "ar-dup-collab", "year": 2023},
+                        ],
+                    },
+                }
+                if artist_id in catalog:
+                    response["artist"] = catalog[artist_id]
+                else:
+                    response["status"] = "failed"
+                    response["error"] = {"code": 70, "message": f"Artist not found: {artist_id}"}
+            elif endpoint == "/rest/getAlbum.view":
+                album_id = qs.get("id", [""])[0]
+                albums = {
+                    "al-dm-lights": {
+                        "id": "al-dm-lights",
+                        "name": "When the Summer Dies",
+                        "artist": "deadmau5 & Lights",
+                        "artistId": "ar-deadmau5-lights",
+                        "artists": [{"id": "ar-deadmau5-lights", "name": "deadmau5 & Lights"}],
+                        "year": 2021,
+                        "song": [
+                            {
+                                "id": "tr-dm-lights-1",
+                                "title": "When the Summer Dies",
+                                "artist": "deadmau5 & Lights",
+                                "artistId": "ar-deadmau5-lights",
+                                "artists": [{"id": "ar-deadmau5-lights", "name": "deadmau5 & Lights"}],
+                                "album": "When the Summer Dies",
+                                "albumId": "al-dm-lights",
+                                "duration": 215,
+                            }
+                        ],
+                    },
+                    "al-sg-1": {
+                        "id": "al-sg-1",
+                        "name": "Bridge Over Troubled Water",
+                        "artist": "Simon & Garfunkel",
+                        "artistId": "ar-simon-garfunkel",
+                        "artists": [{"id": "ar-simon-garfunkel", "name": "Simon & Garfunkel"}],
+                        "year": 1970,
+                        "song": [
+                            {
+                                "id": "tr-sg-1",
+                                "title": "Bridge Over Troubled Water",
+                                "artist": "Simon & Garfunkel",
+                                "artistId": "ar-simon-garfunkel",
+                                "artists": [{"id": "ar-simon-garfunkel", "name": "Simon & Garfunkel"}],
+                                "album": "Bridge Over Troubled Water",
+                                "albumId": "al-sg-1",
+                                "duration": 292,
+                            }
+                        ],
+                    },
+                }
+                if album_id in albums:
+                    response["album"] = albums[album_id]
+                else:
+                    response["status"] = "failed"
+                    response["error"] = {"code": 70, "message": f"Album not found: {album_id}"}
             elif endpoint == "/rest/getSonicSimilarTracks.view":
                 if "id=seed" in self.path:
                     response["sonicMatch"] = [{"entry": repeat}]

@@ -51,7 +51,11 @@ struct Track: Codable, Identifiable, Sendable {
     }
 
     var creditedArtists: [CreditedArtist] {
-        ArtistCredits.resolve(artists: artists, display: artist, artistId: artistId)
+        creditedArtists(using: .empty)
+    }
+
+    func creditedArtists(using directory: ArtistDirectory) -> [CreditedArtist] {
+        ArtistCredits.resolve(artists: artists, display: artist, artistId: artistId, directory: directory)
     }
 }
 
@@ -120,7 +124,11 @@ struct Album: Decodable, Identifiable, Hashable, Sendable {
     var hasReleaseType: Bool { releaseTypes?.isEmpty == false }
     var isAlbum: Bool { releaseTypes?.contains { $0.localizedCaseInsensitiveCompare("album") == .orderedSame } == true }
     var creditedArtists: [CreditedArtist] {
-        ArtistCredits.resolve(artists: artists, display: artist, artistId: artistId)
+        creditedArtists(using: .empty)
+    }
+
+    func creditedArtists(using directory: ArtistDirectory) -> [CreditedArtist] {
+        ArtistCredits.resolve(artists: artists, display: artist, artistId: artistId, directory: directory)
     }
 
     enum ArtistSection: String, CaseIterable, Identifiable {
@@ -128,14 +136,19 @@ struct Album: Decodable, Identifiable, Hashable, Sendable {
         var id: Self { self }
     }
 
-    func section(for artist: Artist) -> ArtistSection {
+    func section(for artist: Artist, directory: ArtistDirectory = .empty) -> ArtistSection {
+        let sourceIDs = Set(directory.sourceIDs(for: artist))
+        let artistNorm = ReleaseCatalog.normalizedName(artist.name)
         if let credits = artists, !credits.isEmpty {
-            if !credits.contains(where: { $0.id == artist.id }) { return .featured }
-        } else if let artistId, !artistId.isEmpty, artistId != artist.id {
-            return .featured
-        } else if artistId == nil, let credited = self.artist,
-                  ReleaseCatalog.normalizedName(credited) != ReleaseCatalog.normalizedName(artist.name) {
-            return .featured
+            if !credits.contains(where: { sourceIDs.contains($0.id) }) { return .featured }
+        } else if let artistId, !artistId.isEmpty {
+            if !sourceIDs.contains(artistId) { return .featured }
+        } else if artistId == nil, let credited = self.artist {
+            let directMatch = ReleaseCatalog.normalizedName(credited) == artistNorm
+            let creditMatch = !directMatch && !directory.isEmpty
+                && ArtistCredits.resolve(artists: nil, display: credited, artistId: nil, directory: directory)
+                    .contains { $0.artistID == artist.id || ReleaseCatalog.normalizedName($0.name) == artistNorm }
+            if !directMatch && !creditMatch { return .featured }
         }
         if releaseTypes?.contains(where: { $0.caseInsensitiveCompare("EP") == .orderedSame }) == true { return .ep }
         if releaseTypes?.contains(where: { $0.caseInsensitiveCompare("single") == .orderedSame }) == true { return .single }
@@ -178,11 +191,277 @@ struct CreditedArtist: Equatable, Hashable, Identifiable, Sendable {
     }
 }
 
+struct ArtistDirectory: Sendable, Equatable {
+    static let empty = ArtistDirectory()
+    static let syntheticIDPrefix = "teacup-artist:"
+
+    let artists: [Artist]
+    let sourceIDsByArtistID: [String: [String]]
+    let creditsByCompoundID: [String: [CreditedArtist]]
+    let creditsByNormalizedName: [String: [CreditedArtist]]
+    let artistByNormalizedName: [String: Artist]
+    let artistByID: [String: Artist]
+    let compoundIDs: Set<String>
+
+    var isEmpty: Bool { artists.isEmpty && compoundIDs.isEmpty }
+
+    init() {
+        artists = []
+        sourceIDsByArtistID = [:]
+        creditsByCompoundID = [:]
+        creditsByNormalizedName = [:]
+        artistByNormalizedName = [:]
+        artistByID = [:]
+        compoundIDs = []
+    }
+
+    static func isSyntheticID(_ id: String) -> Bool {
+        id.hasPrefix(syntheticIDPrefix)
+    }
+
+    static func syntheticID(for name: String) -> String {
+        syntheticIDPrefix + ReleaseCatalog.normalizedName(name)
+    }
+
+    static func splitCollaboration(_ raw: String) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let separator = /(?i)(?:,\s+(?:(?:&|and)\s+)?|\s+(?:&|x|\+|vs\.?|with|and)\s+)/
+        return trimmed.split(separator: separator)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func mergeAlbumCount(_ lhs: Int?, _ rhs: Int?) -> Int? {
+        switch (lhs, rhs) {
+        case (nil, nil): nil
+        case (let a?, nil): a
+        case (nil, let b?): b
+        case (let a?, let b?): a + b
+        }
+    }
+
+    init(rawArtists: [Artist]) {
+        // Pass 1: index all standalone artists (names that do not split on collaboration separators).
+        var standaloneByNorm: [String: Artist] = [:]
+        for artist in rawArtists {
+            let pieces = Self.splitCollaboration(artist.name)
+            if pieces.count == 1 {
+                let norm = ReleaseCatalog.normalizedName(pieces[0])
+                if !norm.isEmpty, standaloneByNorm[norm] == nil {
+                    standaloneByNorm[norm] = artist
+                }
+            }
+        }
+
+        // Pass 2: detect collaborations whose pieces match at least one standalone artist.
+        var hiddenIDs = Set<String>()
+        var extraSources: [String: [String]] = [:]
+        var extraCounts: [String: Int] = [:]
+        var extraCovers: [String: String] = [:]
+
+        struct SyntheticBuilder {
+            let id: String
+            let name: String
+            var coverArt: String?
+            var albumCount: Int?
+            var sourceIDs: [String]
+        }
+        var syntheticsByNorm: [String: SyntheticBuilder] = [:]
+        var creditsByID: [String: [CreditedArtist]] = [:]
+        var creditsByNorm: [String: [CreditedArtist]] = [:]
+
+        for artist in rawArtists {
+            let pieces = Self.splitCollaboration(artist.name)
+            guard pieces.count > 1 else { continue }
+            var uniquePieces: [(name: String, norm: String)] = []
+            var seenNorms = Set<String>()
+            for piece in pieces {
+                let norm = ReleaseCatalog.normalizedName(piece)
+                guard !norm.isEmpty, seenNorms.insert(norm).inserted else { continue }
+                uniquePieces.append((piece, norm))
+            }
+            guard uniquePieces.count > 1,
+                  uniquePieces.contains(where: { standaloneByNorm[$0.norm] != nil }) else { continue }
+
+            hiddenIDs.insert(artist.id)
+            var credits: [CreditedArtist] = []
+            for piece in uniquePieces {
+                if let real = standaloneByNorm[piece.norm] {
+                    if !extraSources[real.id, default: []].contains(artist.id) {
+                        extraSources[real.id, default: []].append(artist.id)
+                    }
+                    if let count = artist.albumCount {
+                        extraCounts[real.id, default: 0] += count
+                    }
+                    if extraCovers[real.id] == nil, let cover = artist.coverArt {
+                        extraCovers[real.id] = cover
+                    }
+                    credits.append(CreditedArtist(
+                        artistID: real.id,
+                        name: piece.name,
+                        catalogID: real.musicBrainzId.flatMap(UUID.init(uuidString:))
+                    ))
+                } else {
+                    let synthID = Self.syntheticID(for: piece.name)
+                    if var existing = syntheticsByNorm[piece.norm] {
+                        if !existing.sourceIDs.contains(artist.id) {
+                            existing.sourceIDs.append(artist.id)
+                        }
+                        if existing.coverArt == nil { existing.coverArt = artist.coverArt }
+                        existing.albumCount = Self.mergeAlbumCount(existing.albumCount, artist.albumCount)
+                        syntheticsByNorm[piece.norm] = existing
+                    } else {
+                        syntheticsByNorm[piece.norm] = SyntheticBuilder(
+                            id: synthID,
+                            name: piece.name,
+                            coverArt: artist.coverArt,
+                            albumCount: artist.albumCount,
+                            sourceIDs: [artist.id]
+                        )
+                    }
+                    credits.append(CreditedArtist(artistID: synthID, name: piece.name))
+                }
+            }
+            creditsByID[artist.id] = credits
+            let compoundNorm = ReleaseCatalog.normalizedName(artist.name)
+            if !compoundNorm.isEmpty, creditsByNorm[compoundNorm] == nil {
+                creditsByNorm[compoundNorm] = credits
+            }
+        }
+
+        var visible: [Artist] = []
+        var sources: [String: [String]] = [:]
+        var byNorm: [String: Artist] = [:]
+        var byID: [String: Artist] = [:]
+
+        for artist in rawArtists where !hiddenIDs.contains(artist.id) {
+            let extras = extraSources[artist.id] ?? []
+            let mergedCount = Self.mergeAlbumCount(artist.albumCount, extraCounts[artist.id])
+            let mergedArtist = Artist(
+                id: artist.id,
+                name: artist.name,
+                coverArt: artist.coverArt ?? extraCovers[artist.id],
+                albumCount: mergedCount,
+                musicBrainzId: artist.musicBrainzId
+            )
+            visible.append(mergedArtist)
+            sources[mergedArtist.id] = [mergedArtist.id] + extras
+            byID[mergedArtist.id] = mergedArtist
+            let norm = ReleaseCatalog.normalizedName(mergedArtist.name)
+            if !norm.isEmpty, byNorm[norm] == nil {
+                byNorm[norm] = mergedArtist
+            }
+        }
+
+        for (norm, builder) in syntheticsByNorm {
+            let synthetic = Artist(
+                id: builder.id,
+                name: builder.name,
+                coverArt: builder.coverArt,
+                albumCount: builder.albumCount,
+                musicBrainzId: nil
+            )
+            visible.append(synthetic)
+            sources[synthetic.id] = builder.sourceIDs
+            byID[synthetic.id] = synthetic
+            if byNorm[norm] == nil {
+                byNorm[norm] = synthetic
+            }
+        }
+
+        visible.sort {
+            let comparison = $0.name.localizedStandardCompare($1.name)
+            return comparison == .orderedSame ? $0.id < $1.id : comparison == .orderedAscending
+        }
+
+        artists = visible
+        sourceIDsByArtistID = sources
+        creditsByCompoundID = creditsByID
+        creditsByNormalizedName = creditsByNorm
+        artistByNormalizedName = byNorm
+        artistByID = byID
+        compoundIDs = hiddenIDs
+    }
+
+    func artist(id: String) -> Artist? {
+        artistByID[id]
+    }
+
+    func artist(named name: String) -> Artist? {
+        let norm = ReleaseCatalog.normalizedName(name)
+        guard !norm.isEmpty else { return nil }
+        return artistByNormalizedName[norm]
+    }
+
+    func sourceIDs(for artist: Artist) -> [String] {
+        if let mapped = sourceIDsByArtistID[artist.id] {
+            return mapped
+        }
+        return Self.isSyntheticID(artist.id) ? [] : [artist.id]
+    }
+
+    func credits(forArtistID id: String?, name: String?) -> [CreditedArtist]? {
+        if let id = id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
+           let mapped = creditsByCompoundID[id] {
+            return mapped
+        }
+        if let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            let norm = ReleaseCatalog.normalizedName(name)
+            if !norm.isEmpty, let mapped = creditsByNormalizedName[norm] {
+                return mapped
+            }
+        }
+        return nil
+    }
+
+    func resolvedSearchArtists(_ results: [Artist], matching query: String) -> [Artist] {
+        guard !isEmpty else { return results }
+        var resolved: [Artist] = []
+        var seen = Set<String>()
+        func append(_ artist: Artist) {
+            if seen.insert(artist.id).inserted { resolved.append(artist) }
+        }
+        for raw in results {
+            if let expanded = credits(forArtistID: raw.id, name: raw.name) {
+                for credit in expanded {
+                    if let targetID = credit.artistID, let known = artistByID[targetID] {
+                        append(known)
+                    } else if let known = artist(named: credit.name) {
+                        append(known)
+                    }
+                }
+            } else if let known = artistByID[raw.id] {
+                append(known)
+            } else {
+                append(raw)
+            }
+        }
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedQuery.isEmpty {
+            for candidate in artists where Self.isSyntheticID(candidate.id)
+                && candidate.name.localizedCaseInsensitiveContains(trimmedQuery) {
+                append(candidate)
+            }
+        }
+        return resolved
+    }
+}
+
 enum ArtistCredits {
     /// Resolves individual credited artists from an OpenSubsonic `artists` array when present,
     /// otherwise splits combined display strings (e.g. `"GENER8ION; Yung Lean"`, `"A feat. B"`)
     /// without breaking single-ID artist names such as `"Simon & Garfunkel"`.
     static func resolve(artists: [Artist]?, display: String?, artistId: String?) -> [CreditedArtist] {
+        resolve(artists: artists, display: display, artistId: artistId, directory: .empty)
+    }
+
+    static func resolve(
+        artists: [Artist]?,
+        display: String?,
+        artistId: String?,
+        directory: ArtistDirectory
+    ) -> [CreditedArtist] {
         let trimmedID = artistId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let validID = trimmedID?.isEmpty == false ? trimmedID : nil
         let trimmedDisplay = display?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -201,9 +480,12 @@ enum ArtistCredits {
                 )
             }
             if cleaned.count > 1 {
-                return deduplicated(cleaned.map {
-                    CreditedArtist(artistID: $0.id, name: $0.name,
-                                   catalogID: $0.musicBrainzId.flatMap(UUID.init(uuidString:)))
+                return deduplicated(cleaned.flatMap { artist -> [CreditedArtist] in
+                    if let expanded = directory.credits(forArtistID: artist.id, name: artist.name) {
+                        return expanded
+                    }
+                    return [CreditedArtist(artistID: artist.id, name: artist.name,
+                                           catalogID: artist.musicBrainzId.flatMap(UUID.init(uuidString:)))]
                 })
             }
             if let only = cleaned.first {
@@ -211,7 +493,21 @@ enum ArtistCredits {
                 // split it so each collaborator is navigable.
                 let entryPieces = splitDisplay(only.name, allowAmbiguous: false)
                 if entryPieces.count > 1 {
-                    return deduplicated(entryPieces.map { CreditedArtist(artistID: nil, name: $0) })
+                    return deduplicated(entryPieces.flatMap { expandPiece($0, directory: directory) })
+                }
+                // If this single artist entry is a known library collaboration, expand it.
+                if let expanded = directory.credits(forArtistID: only.id, name: only.name) {
+                    if let validDisplay {
+                        let displayPieces = splitDisplay(validDisplay, allowAmbiguous: false)
+                        if displayPieces.count > 1 {
+                            let onlyNorm = ReleaseCatalog.normalizedName(only.name)
+                            return deduplicated(displayPieces.flatMap { piece -> [CreditedArtist] in
+                                if ReleaseCatalog.normalizedName(piece) == onlyNorm { return expanded }
+                                return expandPiece(piece, directory: directory)
+                            })
+                        }
+                    }
+                    return deduplicated(expanded)
                 }
                 // If the server only placed the primary artist in `artists` while `display` lists
                 // additional collaborators via ";" or "feat.", preserve the primary ID and map the rest.
@@ -219,13 +515,16 @@ enum ArtistCredits {
                     let displayPieces = splitDisplay(validDisplay, allowAmbiguous: false)
                     if displayPieces.count > 1 {
                         let primaryNorm = ReleaseCatalog.normalizedName(only.name)
-                        return deduplicated(displayPieces.map { piece in
+                        return deduplicated(displayPieces.flatMap { piece -> [CreditedArtist] in
                             if ReleaseCatalog.normalizedName(piece) == primaryNorm {
-                                return CreditedArtist(artistID: only.id, name: piece,
-                                                      catalogID: only.musicBrainzId.flatMap(UUID.init(uuidString:)))
+                                return [CreditedArtist(artistID: only.id, name: piece,
+                                                       catalogID: only.musicBrainzId.flatMap(UUID.init(uuidString:)))]
                             }
-                            return CreditedArtist(artistID: nil, name: piece)
+                            return expandPiece(piece, directory: directory)
                         })
+                    }
+                    if let displayExpanded = directory.credits(forArtistID: validID, name: validDisplay) {
+                        return deduplicated(displayExpanded)
                     }
                 }
                 return [CreditedArtist(artistID: only.id, name: only.name,
@@ -233,12 +532,38 @@ enum ArtistCredits {
             }
         }
 
-        guard let validDisplay else { return [] }
-        let pieces = splitDisplay(validDisplay, allowAmbiguous: validID == nil)
-        if pieces.count > 1 {
-            return deduplicated(pieces.map { CreditedArtist(artistID: nil, name: $0) })
+        if let validDisplay {
+            let unambiguous = splitDisplay(validDisplay, allowAmbiguous: false)
+            if unambiguous.count > 1 {
+                return deduplicated(unambiguous.flatMap { expandPiece($0, directory: directory) })
+            }
+            if let expanded = directory.credits(forArtistID: validID, name: validDisplay) {
+                return deduplicated(expanded)
+            }
+            if validID == nil {
+                let pieces = splitDisplay(validDisplay, allowAmbiguous: true)
+                if pieces.count > 1 {
+                    return deduplicated(pieces.flatMap { expandPiece($0, directory: directory) })
+                }
+            }
+            return [CreditedArtist(artistID: validID, name: validDisplay)]
         }
-        return [CreditedArtist(artistID: validID, name: validDisplay)]
+
+        if let validID, let expanded = directory.credits(forArtistID: validID, name: nil) {
+            return deduplicated(expanded)
+        }
+        return []
+    }
+
+    private static func expandPiece(_ name: String, directory: ArtistDirectory) -> [CreditedArtist] {
+        if let expanded = directory.credits(forArtistID: nil, name: name) {
+            return expanded
+        }
+        if let known = directory.artist(named: name) {
+            return [CreditedArtist(artistID: known.id, name: name,
+                                   catalogID: known.musicBrainzId.flatMap(UUID.init(uuidString:)))]
+        }
+        return [CreditedArtist(artistID: nil, name: name)]
     }
 
     static func splitDisplay(_ raw: String, allowAmbiguous: Bool) -> [String] {
@@ -679,17 +1004,97 @@ struct Server: Codable, Sendable {
         return Array(albums.prefix(8))
     }
 
-    func featuredAlbums(for artist: Artist, beside existing: [Album]) async -> [Album] {
+    struct ArtistPageContent: Sendable {
+        let artist: Artist
+        let albums: [Album]
+    }
+
+    func artistPage(for artist: Artist, directory: ArtistDirectory = .empty) async throws -> ArtistPageContent {
+        let canonical = directory.artist(id: artist.id) ?? artist
+        let sourceIDs = directory.sourceIDs(for: canonical)
+        guard !sourceIDs.isEmpty else {
+            return ArtistPageContent(artist: canonical, albums: [])
+        }
+        let fetched = await withTaskGroup(of: (Int, Result<Reply.ArtistDetail?, Error>).self) { group in
+            for (index, sourceID) in sourceIDs.enumerated() {
+                group.addTask {
+                    do {
+                        let detail = try await self.request("getArtist", ["id": sourceID]).artist
+                        return (index, .success(detail))
+                    } catch {
+                        return (index, .failure(error))
+                    }
+                }
+            }
+            var ordered = Array<Result<Reply.ArtistDetail?, Error>?>(repeating: nil, count: sourceIDs.count)
+            for await (index, outcome) in group {
+                ordered[index] = outcome
+            }
+            return ordered
+        }
+        try Task.checkCancellation()
+
+        var succeeded = false
+        var firstError: Error?
+        var mergedAlbums: [Album] = []
+        var seenAlbums = Set<String>()
+        var primaryDetail: Reply.ArtistDetail?
+        var fallbackCover: String?
+
+        for (index, outcome) in fetched.enumerated() {
+            switch outcome {
+            case .success(let detail):
+                succeeded = true
+                if index == 0 { primaryDetail = detail }
+                if fallbackCover == nil { fallbackCover = detail?.coverArt }
+                for album in detail?.album ?? [] where seenAlbums.insert(album.id).inserted {
+                    mergedAlbums.append(album)
+                }
+            case .failure(let error):
+                if firstError == nil { firstError = error }
+            case nil:
+                break
+            }
+        }
+        if !succeeded, let firstError {
+            throw firstError
+        }
+
+        let isSynthetic = ArtistDirectory.isSyntheticID(canonical.id)
+        let resolvedName = isSynthetic ? canonical.name : (primaryDetail?.name ?? canonical.name)
+        let resolvedCover = (isSynthetic ? nil : primaryDetail?.coverArt)
+            ?? canonical.coverArt ?? fallbackCover ?? mergedAlbums.first?.coverArt
+        let resolvedMBID = isSynthetic ? canonical.musicBrainzId : (primaryDetail?.musicBrainzId ?? canonical.musicBrainzId)
+        let resolvedCount = mergedAlbums.isEmpty
+            ? (isSynthetic ? canonical.albumCount : (primaryDetail?.albumCount ?? canonical.albumCount))
+            : mergedAlbums.count
+        let resolvedArtist = Artist(
+            id: canonical.id,
+            name: resolvedName,
+            coverArt: resolvedCover,
+            albumCount: resolvedCount,
+            musicBrainzId: resolvedMBID
+        )
+        return ArtistPageContent(artist: resolvedArtist, albums: mergedAlbums)
+    }
+
+    func featuredAlbums(for artist: Artist, beside existing: [Album], directory: ArtistDirectory = .empty) async -> [Album] {
         let result = try? await request("search3", [
             "query": artist.name, "artistCount": "0", "albumCount": "0", "songCount": "120"
         ], timeout: 6)
         var seen = Set(existing.map(\.id))
+        let sourceIDs = Set(directory.sourceIDs(for: artist))
         let name = ReleaseCatalog.normalizedName(artist.name)
         let ids = (result?.searchResult3?.song ?? []).compactMap { track -> String? in
-            guard let id = track.albumId,
-                  (track.artistId == artist.id || track.artists?.contains { $0.id == artist.id } == true ||
-                    (track.artistId == nil && track.artist.map(ReleaseCatalog.normalizedName) == name)),
-                  seen.insert(id).inserted else { return nil }
+            guard let id = track.albumId else { return nil }
+            let directMatch = track.artistId.map(sourceIDs.contains) == true
+                || track.artists?.contains { sourceIDs.contains($0.id) } == true
+                || (track.artistId == nil && track.artist.map(ReleaseCatalog.normalizedName) == name)
+            let creditMatch = !directMatch && !directory.isEmpty
+                && track.creditedArtists(using: directory).contains {
+                    $0.artistID == artist.id || ReleaseCatalog.normalizedName($0.name) == name
+                }
+            guard directMatch || creditMatch, seen.insert(id).inserted else { return nil }
             return id
         }
         return await withTaskGroup(of: Album?.self, returning: [Album].self) { group in
@@ -698,7 +1103,7 @@ struct Server: Codable, Sendable {
             }
             var albums: [Album] = []
             for await result in group {
-                if let result, result.section(for: artist) == .featured { albums.append(result) }
+                if let result, result.section(for: artist, directory: directory) == .featured { albums.append(result) }
             }
             return albums
         }

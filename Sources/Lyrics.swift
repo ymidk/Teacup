@@ -44,7 +44,7 @@ enum LyricsCatalog {
 
     private static let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
 
-    static func artistQueryCandidates(for song: Track) -> [String] {
+    static func artistQueryCandidates(for song: Track, directory: ArtistDirectory = .empty) -> [String] {
         var candidates: [String] = []
         var seen = Set<String>()
         func append(_ raw: String?) {
@@ -53,7 +53,7 @@ enum LyricsCatalog {
             let key = trimmed.lowercased()
             if seen.insert(key).inserted { candidates.append(trimmed) }
         }
-        let credited = song.creditedArtists.map(\.name)
+        let credited = song.creditedArtists(using: directory).map(\.name)
         for name in credited { append(name) }
         if credited.count > 1 {
             append(credited.joined(separator: ", "))
@@ -62,21 +62,26 @@ enum LyricsCatalog {
         return candidates
     }
 
-    static func artistMatches(entryArtist: String, for song: Track) -> Bool {
-        let candidates = artistQueryCandidates(for: song)
+    static func artistMatches(entryArtist: String, for song: Track, directory: ArtistDirectory = .empty) -> Bool {
+        let candidates = artistQueryCandidates(for: song, directory: directory)
         let entryNorm = normalized(entryArtist)
         guard !entryNorm.isEmpty else { return false }
         if candidates.contains(where: { normalized($0) == entryNorm }) { return true }
-        let creditedNorms = Set(song.creditedArtists.map { normalized($0.name) }.filter { !$0.isEmpty })
+        let creditedNorms = Set(song.creditedArtists(using: directory).map { normalized($0.name) }.filter { !$0.isEmpty })
         guard creditedNorms.count > 1 else { return false }
-        let entryParts = Set(ArtistCredits.splitDisplay(entryArtist, allowAmbiguous: true)
-            .map { normalized($0) }.filter { !$0.isEmpty })
+        let entryParts = Set(
+            ArtistCredits.splitDisplay(entryArtist, allowAmbiguous: true)
+                .flatMap { ArtistDirectory.splitCollaboration($0) }
+                .map { normalized($0) }
+                .filter { !$0.isEmpty }
+        )
         return !entryParts.isEmpty && entryParts.isSubset(of: creditedNorms)
     }
 
-    static func lookup(_ song: Track) async throws -> Result {
+    static func lookup(_ song: Track, directory: ArtistDirectory = .empty) async throws -> Result {
         try await lookup(
             song,
+            directory: directory,
             fetchExact: { query in try await request("get-cached", query: query) },
             fetchSearch: { query in try await request("search", query: query) ?? [] }
         )
@@ -84,11 +89,12 @@ enum LyricsCatalog {
 
     static func lookup(
         _ song: Track,
+        directory: ArtistDirectory = .empty,
         fetchExact: ([URLQueryItem]) async throws -> Entry?,
         fetchSearch: ([URLQueryItem]) async throws -> [Entry]
     ) async throws -> Result {
         let title = song.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let artistCandidates = artistQueryCandidates(for: song)
+        let artistCandidates = artistQueryCandidates(for: song, directory: directory)
         guard !title.isEmpty, !artistCandidates.isEmpty else { return .notFound }
         let album = song.album?.trimmingCharacters(in: .whitespacesAndNewlines)
         let duration = song.duration.flatMap { (1...3600).contains($0) ? $0 : nil }
@@ -97,7 +103,7 @@ enum LyricsCatalog {
         let keyAlbum = normalized(album ?? "")
         func matches(_ entry: Entry) -> Bool {
             guard normalized(entry.trackName) == keyTitle,
-                  artistMatches(entryArtist: entry.artistName, for: song) else { return false }
+                  artistMatches(entryArtist: entry.artistName, for: song, directory: directory) else { return false }
             if let duration { return entry.duration.map { abs($0 - duration) <= 2 } ?? false }
             return true
         }

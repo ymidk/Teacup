@@ -263,6 +263,8 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase(parallel: "equalizerTapSafetyCheck") { try equalizerTapSafetyCheck() },
             CheckCase(parallel: "collaborationCreditsCheck") { try collaborationCreditsCheck() },
             CheckCase(parallel: "collaborationLyricsCheck") { try await collaborationLyricsCheck() },
+            CheckCase("libraryCollaborationSplitCheck") { try await libraryCollaborationSplitCheck(origin) },
+            CheckCase(parallel: "artistDirectoryUnitAndPropertyChecks") { try artistDirectoryUnitAndPropertyChecks() },
             CheckCase(parallel: "sliderFocusVisualCheck") { try sliderFocusVisualCheck() },
             CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
             CheckCase(parallel: "bufferedWaveformCheck", lane: "waveform") { try await bufferedWaveformCheck(origin) },
@@ -2041,6 +2043,381 @@ func release(_ origin: URL, route: String) async throws {
             throw CheckFailure("Lyrics search fallback must match differently separated collaboration credits.")
         }
         try require(searchQueries == ["GENER8ION"], "Search must stop on first matching candidate.")
+    }
+
+    @MainActor static func libraryCollaborationSplitCheck(_ origin: URL) async throws {
+        let server = try Server(address: origin.absoluteString, username: "collab-tester", password: "fixture-password",
+                                allowLocalHTTP: true)
+        let library = Library()
+        library.server = server
+
+        let directory = try await library.loadArtistDirectory()
+        let names = Set(directory.artists.map(\.name))
+        let ids = Set(directory.artists.map(\.id))
+
+        // 1. Compound collaborations are hidden; standalone & unsplit duo remain visible.
+        try require(!names.contains("deadmau5 & Lights") && !ids.contains("ar-deadmau5-lights"),
+                    "Compound 'deadmau5 & Lights' must be hidden from Artists list.")
+        try require(!names.contains("Emma Louise & Flume") && !ids.contains("ar-emma-flume"),
+                    "Compound 'Emma Louise & Flume' must be hidden from Artists list.")
+        try require(names.contains("Simon & Garfunkel") && ids.contains("ar-simon-garfunkel"),
+                    "Protected duo 'Simon & Garfunkel' must stay visible in Artists list.")
+
+        guard let deadmau5 = directory.artist(id: "ar-deadmau5") else {
+            throw CheckFailure("Expected Deadmau5 in ArtistDirectory.")
+        }
+        guard let flume = directory.artist(id: "ar-flume") else {
+            throw CheckFailure("Expected Flume in ArtistDirectory.")
+        }
+        guard let simon = directory.artist(id: "ar-simon-garfunkel") else {
+            throw CheckFailure("Expected Simon & Garfunkel in ArtistDirectory.")
+        }
+        guard let lights = directory.artist(named: "Lights") else {
+            throw CheckFailure("Expected synthetic 'Lights' artist in ArtistDirectory.")
+        }
+        guard let emmaLouise = directory.artist(named: "Emma Louise") else {
+            throw CheckFailure("Expected synthetic 'Emma Louise' artist in ArtistDirectory.")
+        }
+
+        // Merged album counts in the Artists list.
+        try require(deadmau5.albumCount == 3, "Deadmau5 merged albumCount must be 3 (got \(String(describing: deadmau5.albumCount))).")
+        try require(flume.albumCount == 3, "Flume merged albumCount must be 3 (got \(String(describing: flume.albumCount))).")
+        try require(simon.albumCount == 2, "Simon & Garfunkel albumCount must stay 2 (got \(String(describing: simon.albumCount))).")
+        try require(ArtistDirectory.isSyntheticID(lights.id) && lights.albumCount == 1,
+                    "Synthetic Lights row must have a synthetic ID and albumCount 1 (got \(lights)).")
+        try require(ArtistDirectory.isSyntheticID(emmaLouise.id) && emmaLouise.albumCount == 1,
+                    "Synthetic Emma Louise row must have a synthetic ID and albumCount 1 (got \(emmaLouise)).")
+
+        // 2. Deadmau5's page fetches own + compound albums concurrently and includes the collaboration album.
+        let deadmau5Page = try await library.loadArtistPage(for: deadmau5)
+        let dmAlbumIDs = Set(deadmau5Page.albums.map(\.id))
+        try require(dmAlbumIDs == ["al-dm-1", "al-dm-2", "al-dm-lights"],
+                    "Deadmau5's page must contain own + collaboration albums (got \(dmAlbumIDs)).")
+        if let collabAlbum = deadmau5Page.albums.first(where: { $0.id == "al-dm-lights" }) {
+            try require(collabAlbum.section(for: deadmau5, directory: directory) == .album,
+                        "Collaboration album must appear under Albums (not Featured On) on Deadmau5's page.")
+        }
+
+        let flumePage = try await library.loadArtistPage(for: flume)
+        try require(Set(flumePage.albums.map(\.id)) == ["al-flume-1", "al-flume-2", "al-emma-flume"],
+                    "Flume's page must include 'Emma Louise & Flume' album.")
+
+        // 3. Synthetic "Lights" opens cleanly and shows the collaboration album under its own name.
+        let lightsPage = try await library.loadArtistPage(for: lights)
+        try require(lightsPage.artist.name == "Lights" && lightsPage.artist.id == lights.id,
+                    "Synthetic artist page must keep synthetic name and ID (got \(lightsPage.artist)).")
+        try require(lightsPage.albums.map(\.id) == ["al-dm-lights"],
+                    "Synthetic Lights page must load the collaboration album (got \(lightsPage.albums.map(\.id))).")
+        try require(lightsPage.albums[0].section(for: lights, directory: directory) == .album,
+                    "Collaboration album must appear under Albums on synthetic Lights page.")
+
+        // 3b. Overlapping albums returned by both own and compound IDs are deduplicated by album ID.
+        let dupDir = ArtistDirectory(rawArtists: [
+            Artist(id: "ar-dup-main", name: "DupMain", coverArt: nil, albumCount: 2, musicBrainzId: nil),
+            Artist(id: "ar-dup-collab", name: "DupMain & DupGuest", coverArt: nil, albumCount: 2, musicBrainzId: nil)
+        ])
+        let dupPage = try await server.artistPage(for: dupDir.artist(id: "ar-dup-main")!, directory: dupDir)
+        try require(dupPage.albums.map(\.id) == ["al-dup-shared", "al-dup-solo", "al-dup-extra"]
+                    && dupPage.artist.albumCount == 3,
+                    "Concurrent multi-source artist fetch must deduplicate albums by ID (got \(dupPage.albums.map(\.id))).")
+
+        // 4. Track & album credits split into two clickable credits; clicking opens Deadmau5 and synthetic Lights.
+        let albumDetail = try await server.request("getAlbum", ["id": "al-dm-lights"]).album
+        guard let collabTrack = albumDetail?.song?.first, let collabRecord = albumDetail?.record else {
+            throw CheckFailure("Expected fixture album and track for 'al-dm-lights'.")
+        }
+        let trackCredits = collabTrack.creditedArtists(using: directory)
+        try require(trackCredits.map(\.name) == ["deadmau5", "Lights"],
+                    "Collaboration track credits must split into ['deadmau5', 'Lights'] (got \(trackCredits)).")
+        try require(trackCredits[0].artistID == "ar-deadmau5" && trackCredits[1].artistID == lights.id,
+                    "Split credits must link to real Deadmau5 ID and synthetic Lights ID (got \(trackCredits)).")
+        try require(collabRecord.creditedArtists(using: directory) == trackCredits,
+                    "Album credits must split identically to track credits.")
+
+        await library.openArtist(trackCredits[0].name, id: trackCredits[0].artistID, catalogID: trackCredits[0].catalogID)
+        try require(library.route.key == .artist("ar-deadmau5"), "Clicking first credit must open Deadmau5.")
+        await library.openArtist(trackCredits[1].name, id: trackCredits[1].artistID, catalogID: trackCredits[1].catalogID)
+        try require(library.route.key == .artist(lights.id), "Clicking second credit must open synthetic Lights.")
+
+        // Simon & Garfunkel track credits remain unsplit.
+        let sgTrack = try await server.request("getAlbum", ["id": "al-sg-1"]).album?.song?.first
+        guard let sgTrack else { throw CheckFailure("Expected fixture track for 'al-sg-1'.") }
+        let sgCredits = sgTrack.creditedArtists(using: directory)
+        try require(sgCredits.count == 1 && sgCredits[0].name == "Simon & Garfunkel" && sgCredits[0].artistID == "ar-simon-garfunkel",
+                    "Simon & Garfunkel track must remain a single unsplit credit (got \(sgCredits)).")
+
+        // 5. Lyrics candidates include primary piece first, then collaborator, then original compound string.
+        let candidates = LyricsCatalog.artistQueryCandidates(for: collabTrack, directory: directory)
+        try require(candidates.first == "deadmau5"
+                    && candidates.contains("Lights")
+                    && candidates.last == "deadmau5 & Lights"
+                    && (candidates.firstIndex(of: "Lights") ?? Int.max) < (candidates.firstIndex(of: "deadmau5 & Lights") ?? -1),
+                    "Lyrics candidates must list primary piece, then collaborators, then original compound (got \(candidates)).")
+        try require(LyricsCatalog.artistMatches(entryArtist: "deadmau5", for: collabTrack, directory: directory)
+                    && LyricsCatalog.artistMatches(entryArtist: "Lights", for: collabTrack, directory: directory)
+                    && LyricsCatalog.artistMatches(entryArtist: "deadmau5 & Lights", for: collabTrack, directory: directory)
+                    && !LyricsCatalog.artistMatches(entryArtist: "Unrelated Band", for: collabTrack, directory: directory),
+                    "Lyrics matching must accept split pieces and compound name while rejecting unrelated artists.")
+
+        let (lyricsResult, queriedArtists) = try await runCollaborationLyricsLookup(collabTrack, directory: directory)
+        guard case .lyrics(let foundLyrics) = lyricsResult, foundLyrics.lines.first?.value == "Hold onto the summer" else {
+            throw CheckFailure("Lyrics lookup with ArtistDirectory must find lyrics indexed under a split collaborator.")
+        }
+        try require(queriedArtists == ["deadmau5", "Lights"],
+                    "Lyrics lookup must try primary artist 'deadmau5' before 'Lights' (got \(queriedArtists)).")
+        try require(LyricsCatalog.artistQueryCandidates(for: sgTrack, directory: directory) == ["Simon & Garfunkel"],
+                    "Protected duo must keep a single lyrics candidate.")
+    }
+
+    private static func runCollaborationLyricsLookup(
+        _ track: Track,
+        directory: ArtistDirectory
+    ) async throws -> (LyricsCatalog.Result, [String]) {
+        var queriedArtists: [String] = []
+        let result = try await LyricsCatalog.lookup(
+            track,
+            directory: directory,
+            fetchExact: { query in
+                let artist = query.first { $0.name == "artist_name" }?.value ?? ""
+                queriedArtists.append(artist)
+                guard artist == "Lights" else { return nil }
+                return LyricsCatalog.Entry(
+                    trackName: "When the Summer Dies", artistName: "Lights", albumName: "When the Summer Dies",
+                    duration: 215, instrumental: false, plainLyrics: "Hold onto the summer", syncedLyrics: nil
+                )
+            },
+            fetchSearch: { _ in [] }
+        )
+        return (result, queriedArtists)
+    }
+
+    static func artistDirectoryUnitAndPropertyChecks() throws {
+        func artist(_ id: String, _ name: String, albums: Int? = 1, cover: String? = nil) -> Artist {
+            Artist(id: id, name: name, coverArt: cover, albumCount: albums, musicBrainzId: nil)
+        }
+
+        // 1. All supported collaboration separators split when at least one piece matches a standalone artist.
+        let separators = [" & ", ", ", " x ", " X ", " + ", " vs ", " vs. ", " with ", " and "]
+        for (idx, sep) in separators.enumerated() {
+            let raw = [
+                artist("a1", "Deadmau5", albums: 2),
+                artist("c1", "deadmau5\(sep)Guest\(idx)", albums: 1)
+            ]
+            let dir = ArtistDirectory(rawArtists: raw)
+            try require(dir.compoundIDs == ["c1"], "Separator '\(sep)' must classify compound as collaboration.")
+            try require(dir.artist(id: "c1") == nil, "Hidden compound for '\(sep)' must not appear in visible artists.")
+            try require(dir.artist(id: "a1")?.albumCount == 3, "Standalone albumCount must merge for '\(sep)'.")
+            try require(dir.sourceIDs(for: dir.artist(id: "a1")!) == ["a1", "c1"], "Extra source ID must attach for '\(sep)'.")
+            guard let synth = dir.artist(named: "Guest\(idx)") else {
+                throw CheckFailure("Synthetic row missing for separator '\(sep)'.")
+            }
+            try require(ArtistDirectory.isSyntheticID(synth.id) && dir.sourceIDs(for: synth) == ["c1"],
+                        "Synthetic row must be backed by compound for '\(sep)'.")
+            let credits = dir.credits(forArtistID: "c1", name: nil) ?? []
+            try require(credits.map(\.name) == ["deadmau5", "Guest\(idx)"]
+                        && credits[0].artistID == "a1" && credits[1].artistID == synth.id,
+                        "Credits mismatch for separator '\(sep)': \(credits)")
+        }
+
+        // 2. Protected multi-word band/duo names whose pieces match no standalone artist stay unchanged.
+        let protectedNames = [
+            "Simon & Garfunkel",
+            "Above & Beyond",
+            "Florence and the Machine",
+            "Earth, Wind & Fire",
+            "Tyler, The Creator",
+            "The xx",
+            "X Ambassadors",
+            "Malcolm X",
+            "R&B",
+            "Witherspoon",
+            "Android"
+        ]
+        let protectedRaw = [artist("dm", "Deadmau5", albums: 2)] + protectedNames.enumerated().map {
+            artist("p-\($0.offset)", $0.element, albums: 2)
+        }
+        let protectedDir = ArtistDirectory(rawArtists: protectedRaw)
+        try require(protectedDir.compoundIDs.isEmpty,
+                    "Protected band names must never be split (got \(protectedDir.compoundIDs)).")
+        for (i, name) in protectedNames.enumerated() {
+            let kept = protectedDir.artist(id: "p-\(i)")
+            try require(kept?.name == name && protectedDir.sourceIDs(for: kept!) == ["p-\(i)"],
+                        "Protected name '\(name)' must stay intact.")
+        }
+
+        // 3. Case-insensitive and diacritic-insensitive matching + merging synthetic rows across compounds.
+        let mergedDir = ArtistDirectory(rawArtists: [
+            artist("c-dm-l", "deadmau5 & Lights", albums: 1, cover: "ca-1"),
+            artist("c-fl-l", "Flume x lights", albums: 2, cover: "ca-2"),
+            artist("c-bey", "Beyonce & Jay-Z", albums: 1),
+            artist("a-dm", "Deadmau5", albums: 2),
+            artist("a-fl", "Flume", albums: 3),
+            artist("a-bey", "Beyoncé", albums: 4)
+        ])
+        try require(mergedDir.compoundIDs == ["c-dm-l", "c-fl-l", "c-bey"],
+                    "Compounds appearing before standalones and with diacritics must still split.")
+        let synthLightsRows = mergedDir.artists.filter { ReleaseCatalog.normalizedName($0.name) == "lights" }
+        try require(synthLightsRows.count == 1, "Synthetic rows sharing piece name must merge into one row.")
+        let synthLights = synthLightsRows[0]
+        try require(synthLights.albumCount == 3 && Set(mergedDir.sourceIDs(for: synthLights)) == ["c-dm-l", "c-fl-l"],
+                    "Merged synthetic Lights row must sum albumCount (3) and retain both compound source IDs.")
+        try require(mergedDir.artist(id: "a-bey")?.albumCount == 5,
+                    "Diacritic-insensitive matching must merge 'Beyonce & Jay-Z' into 'Beyoncé'.")
+
+        // 4. Semicolon & feat. splitting keep working alongside directory collaboration splitting.
+        let featCollab = Track(id: "t-fc", title: "Track", artist: "deadmau5 & Lights feat. Shotty Horroh", artistId: "c-dm-l")
+        let featCredits = featCollab.creditedArtists(using: mergedDir)
+        try require(featCredits.map(\.name) == ["deadmau5", "Lights", "Shotty Horroh"]
+                    && featCredits[0].artistID == "a-dm"
+                    && featCredits[1].artistID == synthLights.id
+                    && featCredits[2].artistID == nil,
+                    "feat. combined with known collaboration must split all three artists (got \(featCredits)).")
+
+        // 5. Property-based tests for library-aware collaboration splitting invariants.
+        let standalonePool = ["Deadmau5", "Flume", "Fred again..", "Skrillex", "Four Tet", "Kaskade"]
+        let guestPool = ["Lights", "Emma Louise", "Baby Keem", "Toro y Moi", "Chet Faker", "Kilo Kish"]
+        let protectedPool = [
+            "Simon & Garfunkel",
+            "Above & Beyond",
+            "Florence and the Machine",
+            "Earth, Wind & Fire"
+        ]
+
+        struct Scenario: Sendable {
+            let standaloneIndices: [Int]
+            let compounds: [(firstIsStandalone: Bool, first: Int, second: Int, sepIdx: Int, flipCase: Bool, albums: Int)]
+            let protectedMask: [Bool]
+        }
+
+        let compoundGen = Gen<(Bool, Int, Int, Int, Bool)>.zip(
+            Gen<Bool>.bool(),
+            Gen<Int>.int(in: 0...(standalonePool.count - 1)),
+            Gen<Int>.int(in: 0...(guestPool.count - 1)),
+            Gen<Int>.int(in: 0...(separators.count - 1)),
+            Gen<Bool>.bool()
+        ).flatMap { tuple in
+            Gen<Int>.int(in: 1...4).map { albums in
+                (tuple.0, tuple.1, tuple.2, tuple.3, tuple.4, albums)
+            }
+        }
+        let scenarioGen = Gen<([Int], [(Bool, Int, Int, Int, Bool, Int)], [Bool])>.zip(
+            Gen<Int>.array(of: Gen<Int>.int(in: 0...(standalonePool.count - 1)), count: 1...standalonePool.count),
+            Gen<(Bool, Int, Int, Int, Bool, Int)>.array(of: compoundGen, count: 1...6),
+            Gen<Bool>.array(of: Gen<Bool>.bool(), count: protectedPool.count...protectedPool.count)
+        ).map { Scenario(standaloneIndices: $0.0, compounds: $0.1, protectedMask: $0.2) }
+
+        try forAll("artistDirectorySplitInvariants", iterations: 120, scenarioGen) { scenario in
+            var uniqueStandalones: [Int] = []
+            for idx in scenario.standaloneIndices where !uniqueStandalones.contains(idx) {
+                uniqueStandalones.append(idx)
+            }
+            var raw: [Artist] = []
+            var expectedCounts: [String: Int] = [:]
+            var expectedSources: [String: Set<String>] = [:]
+
+            for idx in uniqueStandalones {
+                let id = "st-\(idx)"
+                let baseAlbums = (idx % 3) + 1
+                raw.append(artist(id, standalonePool[idx], albums: baseAlbums))
+                expectedCounts[id] = baseAlbums
+                expectedSources[id] = [id]
+            }
+
+            var protectedIDs: [String] = []
+            for (pIdx, include) in scenario.protectedMask.enumerated() where include {
+                let id = "pr-\(pIdx)"
+                raw.append(artist(id, protectedPool[pIdx], albums: 2))
+                protectedIDs.append(id)
+            }
+
+            var expectedHidden = Set<String>()
+            var expectedSynthSources: [String: Set<String>] = [:]
+            var expectedSynthCounts: [String: Int] = [:]
+            var compoundRecords: [(id: String, name: String, firstName: String, secondName: String)] = []
+
+            for (cIdx, spec) in scenario.compounds.enumerated() {
+                let stIdx = uniqueStandalones[spec.first % uniqueStandalones.count]
+                let stID = "st-\(stIdx)"
+                let stName = spec.flipCase ? standalonePool[stIdx].lowercased() : standalonePool[stIdx]
+                let guestName = spec.flipCase ? guestPool[spec.second].lowercased() : guestPool[spec.second]
+                let sep = separators[spec.sepIdx]
+                let firstName = spec.firstIsStandalone ? stName : guestName
+                let secondName = spec.firstIsStandalone ? guestName : stName
+                let compoundName = "\(firstName)\(sep)\(secondName)"
+                let cid = "co-\(cIdx)"
+
+                raw.append(artist(cid, compoundName, albums: spec.albums))
+                expectedHidden.insert(cid)
+                expectedSources[stID, default: [stID]].insert(cid)
+                expectedCounts[stID, default: 0] += spec.albums
+                let guestNorm = ReleaseCatalog.normalizedName(guestName)
+                expectedSynthSources[guestNorm, default: []].insert(cid)
+                expectedSynthCounts[guestNorm, default: 0] += spec.albums
+                compoundRecords.append((cid, compoundName, firstName, secondName))
+            }
+
+            let dir = ArtistDirectory(rawArtists: raw)
+
+            // Every collaboration is hidden; every protected band stays visible & unsplit.
+            try require(dir.compoundIDs == expectedHidden, "Hidden compound set mismatch.")
+            for cid in expectedHidden {
+                try require(dir.artist(id: cid) == nil, "Hidden compound \(cid) leaked into visible list.")
+            }
+            for pid in protectedIDs {
+                guard let kept = dir.artist(id: pid) else {
+                    throw CheckFailure("Protected band \(pid) disappeared.")
+                }
+                try require(dir.sourceIDs(for: kept) == [pid], "Protected band \(pid) gained unexpected sources.")
+            }
+
+            // Every standalone artist merges sources and albumCount accurately.
+            for idx in uniqueStandalones {
+                let id = "st-\(idx)"
+                guard let merged = dir.artist(id: id) else { throw CheckFailure("Standalone \(id) missing.") }
+                try require(Set(dir.sourceIDs(for: merged)) == expectedSources[id], "Standalone source IDs mismatch.")
+                try require(merged.albumCount == expectedCounts[id], "Standalone albumCount mismatch.")
+            }
+
+            // Every unmatched guest gets exactly one synthetic row with merged sources & albumCount.
+            let allIDs = dir.artists.map(\.id)
+            try require(Set(allIDs).count == allIDs.count, "Duplicate artist IDs in directory.")
+            for (guestNorm, sources) in expectedSynthSources {
+                let matching = dir.artists.filter { ReleaseCatalog.normalizedName($0.name) == guestNorm }
+                try require(matching.count == 1, "Expected 1 synthetic row for \(guestNorm), got \(matching.count).")
+                let synth = matching[0]
+                try require(ArtistDirectory.isSyntheticID(synth.id), "Guest \(guestNorm) must have synthetic ID.")
+                try require(Set(dir.sourceIDs(for: synth)) == sources, "Synthetic source IDs mismatch for \(guestNorm).")
+                try require(synth.albumCount == expectedSynthCounts[guestNorm], "Synthetic albumCount mismatch for \(guestNorm).")
+            }
+
+            // Credits & lyrics candidates preserve piece order and end with the compound name.
+            for record in compoundRecords {
+                let track = Track(id: "t-\(record.id)", title: "Song", artist: record.name, artistId: record.id)
+                let credits = track.creditedArtists(using: dir)
+                try require(credits.count == 2
+                            && credits[0].name == record.firstName
+                            && credits[1].name == record.secondName
+                            && credits.allSatisfy { $0.artistID != nil },
+                            "Track credits mismatch for '\(record.name)': \(credits)")
+                let candidates = LyricsCatalog.artistQueryCandidates(for: track, directory: dir)
+                try require(candidates.first == record.firstName
+                            && candidates.contains(record.secondName)
+                            && candidates.contains(record.name),
+                            "Lyrics candidates mismatch for '\(record.name)': \(candidates)")
+            }
+
+            // Reversing raw artist order preserves hidden set, visible IDs, source sets, and album counts.
+            let reversedDir = ArtistDirectory(rawArtists: raw.reversed())
+            try require(reversedDir.compoundIDs == dir.compoundIDs, "Compound detection must be order-independent.")
+            try require(Set(reversedDir.artists.map(\.id)) == Set(dir.artists.map(\.id)),
+                        "Visible artist IDs must be order-independent.")
+            for a in dir.artists {
+                guard let b = reversedDir.artist(id: a.id) else { throw CheckFailure("Missing \(a.id) after reverse.") }
+                try require(a.albumCount == b.albumCount, "Album counts must be order-independent.")
+                try require(Set(dir.sourceIDs(for: a)) == Set(reversedDir.sourceIDs(for: b)),
+                            "Source ID sets must be order-independent.")
+            }
+        }
     }
 
     static func sliderFocusVisualCheck() throws {

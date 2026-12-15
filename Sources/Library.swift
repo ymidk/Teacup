@@ -90,6 +90,10 @@ import SwiftUI
     @Published private(set) var homeReleasesIncomplete = false
     @Published private(set) var homeReleaseProgress: (checked: Int, total: Int)?
     private var homeReleaseScan: UUID?
+    @Published private(set) var artistDirectory = ArtistDirectory.empty
+    private var artistDirectoryServerKey: String?
+    private var artistDirectoryTask: (serverKey: String, task: Task<ArtistDirectory, Error>)?
+    var hasLoadedArtistDirectory: Bool { server != nil && artistDirectoryServerKey == server?.historyKey }
 
     private struct ReleaseSnapshot: Codable, Sendable {
         struct Progress: Codable, Sendable {
@@ -966,11 +970,19 @@ import SwiftUI
     func openArtist(_ name: String, id: String? = nil, catalogID: UUID? = nil) async {
         let origin = server, from = route
         if let id, !id.isEmpty, origin != nil {
-            let artist = Artist(id: id, name: name, coverArt: nil, albumCount: nil, musicBrainzId: catalogID?.uuidString)
+            let artist = artistDirectory.artist(id: id)
+                ?? Artist(id: id, name: name, coverArt: nil, albumCount: nil, musicBrainzId: catalogID?.uuidString)
             if case .artist(let current) = route, current.id == artist.id { return }
             navigate(.artist(artist)); return
         }
         if let origin {
+            if let known = artistDirectory.artist(named: name) {
+                let linked = known.musicBrainzId.flatMap(UUID.init(uuidString:))
+                if catalogID == nil || linked == nil || linked == catalogID {
+                    if case .artist(let current) = route, current.id == known.id { return }
+                    navigate(.artist(known)); return
+                }
+            }
             let results = try? await origin.request("search3", [
                 "query": name, "artistCount": "50", "albumCount": "0", "songCount": "0"
             ], timeout: 5).searchResult3?.artist
@@ -992,6 +1004,51 @@ import SwiftUI
         } else {
             searchText = name; focusSearch()
         }
+    }
+
+    @discardableResult
+    func loadArtistDirectory(refresh: Bool = false) async throws -> ArtistDirectory {
+        guard let server else { return .empty }
+        let key = server.historyKey
+        if !refresh, artistDirectoryServerKey == key {
+            return artistDirectory
+        }
+        if !refresh, let pending = artistDirectoryTask, pending.serverKey == key {
+            return try await pending.task.value
+        }
+        let task = Task<ArtistDirectory, Error> {
+            let reply = try await server.request("getArtists")
+            let raw = reply.artists?.index?.flatMap(\.artist) ?? []
+            return ArtistDirectory(rawArtists: raw)
+        }
+        artistDirectoryTask = (key, task)
+        do {
+            let directory = try await task.value
+            if artistDirectoryTask?.serverKey == key { artistDirectoryTask = nil }
+            if self.server?.historyKey == key {
+                artistDirectory = directory
+                artistDirectoryServerKey = key
+            }
+            return directory
+        } catch {
+            if artistDirectoryTask?.serverKey == key { artistDirectoryTask = nil }
+            throw error
+        }
+    }
+
+    func updateArtistDirectory(with rawArtists: [Artist], for origin: Server) {
+        guard server?.historyKey == origin.historyKey else { return }
+        artistDirectory = ArtistDirectory(rawArtists: rawArtists)
+        artistDirectoryServerKey = origin.historyKey
+    }
+
+    func loadArtistPage(for artist: Artist) async throws -> Server.ArtistPageContent {
+        guard let server else { return Server.ArtistPageContent(artist: artist, albums: []) }
+        if artistDirectoryServerKey != server.historyKey {
+            _ = try? await loadArtistDirectory()
+        }
+        try Task.checkCancellation()
+        return try await server.artistPage(for: artist, directory: artistDirectory)
     }
 
     func goBack() { guard let previous = backStack.popLast() else { return }; forwardStack.append(route); show(previous) }
@@ -1067,7 +1124,7 @@ import SwiftUI
 
     func disconnect() {
         guard server != nil, !outputBusy else { return }
-        server = nil; serverName = nil; clearHomeReleases()
+        server = nil; serverName = nil; clearHomeReleases(); clearArtistDirectory()
         history = []; favoriteOverrides = [:]; ratingOverrides = [:]
         clearRemotePlayback(); resetNavigation(); revision += 1
     }
@@ -1076,10 +1133,17 @@ import SwiftUI
         if server != nil { clearRemotePlayback(); resetNavigation() }
         serverName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         if serverName?.isEmpty == true { serverName = nil }
-        server = candidate; clearHomeReleases()
+        server = candidate; clearHomeReleases(); clearArtistDirectory()
         history = settings.history(forServerKey: candidate.historyKey)
         favoriteOverrides = [:]; ratingOverrides = [:]; notice = nil
         restorePlaybackCheckpoint(); revision += 1
+    }
+
+    private func clearArtistDirectory() {
+        artistDirectoryTask?.task.cancel()
+        artistDirectoryTask = nil
+        artistDirectoryServerKey = nil
+        artistDirectory = .empty
     }
 
     private func clearHomeReleases() {
@@ -1117,7 +1181,9 @@ import SwiftUI
             return
         }
         guard homeReleaseScan == scan, !Task.isCancelled else { return }
-        let artists = (reply.artists?.index?.flatMap(\.artist) ?? []).filter {
+        let rawArtists = reply.artists?.index?.flatMap(\.artist) ?? []
+        updateArtistDirectory(with: rawArtists, for: server)
+        let artists = rawArtists.filter {
             let name = ReleaseCatalog.normalizedName($0.name)
             return !name.isEmpty && name != "various artists" && name != "[unknown]"
         }
