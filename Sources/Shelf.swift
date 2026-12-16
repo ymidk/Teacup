@@ -111,21 +111,24 @@ import UniformTypeIdentifiers
             .accessibilityHidden(!library.showQueue)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.19), value: library.showQueue)
         }
-        .allowsHitTesting(!showingNowPlaying && connectionMode == nil)
-        .disabled(showingNowPlaying || connectionMode != nil)
-        .accessibilityHidden(showingNowPlaying || connectionMode != nil)
+        .allowsHitTesting(!showingNowPlaying)
+        .disabled(showingNowPlaying)
+        .accessibilityHidden(showingNowPlaying)
         .foregroundStyle(textColor)
         .background(canvas)
         .preferredColorScheme(.dark)
         .tint(selection)
         .frame(minWidth: 900, minHeight: 590)
-        .overlay {
-            if let connectionMode {
-                ConnectionSheet(library: library, mode: connectionMode) { self.connectionMode = nil }
-            }
+        .sheet(item: $connectionMode) { mode in
+            ConnectionSheet(library: library, mode: mode) { self.connectionMode = nil }
+                .tint(selection)
+                .preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showingPlaylistBuilder) {
             PlaylistBuilder(library: library).tint(selection).preferredColorScheme(.dark)
+        }
+        .onChange(of: connectionMode != nil || showingPlaylistBuilder || namingPlaylist, initial: true) { _, active in
+            if library.modalSheetActive != active { library.modalSheetActive = active }
         }
         .dropDestination(for: URL.self) { urls, _ in
             let audioURLs = urls.filter { $0.isFileURL }

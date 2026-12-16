@@ -156,6 +156,9 @@ import SwiftUI
     @Published var files: [Track] = []
     @Published var searchText = ""
     @Published private(set) var searchFocusRequest = 0
+    @Published var textInputActive = false
+    @Published var modalSheetActive = false
+    var playbackShortcutsSuspended: Bool { textInputActive || modalSheetActive }
     @Published var notice: String?
     @Published var dropoutCapture: Result<URL, Error>?
     @Published var capturingDropout = false

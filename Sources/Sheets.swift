@@ -77,8 +77,9 @@ import SwiftUI
     }
 }
 
-enum ServerConnectionMode {
+enum ServerConnectionMode: Identifiable {
     case existing, newServer, newUser
+    var id: Self { self }
 }
 
 @MainActor struct ConnectionSheet: View {
@@ -90,7 +91,34 @@ enum ServerConnectionMode {
         case https, http
         var id: Self { self }
     }
-    private enum Field: Hashable { case address, username, password }
+    enum Field: Hashable { case address, username, password }
+    enum ReturnOutcome: Equatable { case focus(Field), connect, none }
+
+    nonisolated static func returnOutcome(
+        from field: Field?,
+        address: String,
+        username: String,
+        password: String,
+        working: Bool
+    ) -> ReturnOutcome {
+        guard !working else { return .none }
+        let hasAddress = !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasUsername = !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasPassword = !password.isEmpty
+        switch field {
+        case .address:
+            return .focus(.username)
+        case .username:
+            return .focus(.password)
+        case .password, nil:
+            if hasAddress && hasUsername && hasPassword { return .connect }
+            if !hasAddress { return .focus(.address) }
+            if !hasUsername { return .focus(.username) }
+            return .focus(.password)
+        }
+    }
+
+    @Environment(\.appClock) private var clock
     @FocusState private var focused: Field?
     @State private var scheme = ProtocolChoice.https
     @State private var address = ""
@@ -100,106 +128,110 @@ enum ServerConnectionMode {
     @State private var error: String?
     @State private var working = false
 
+    private var initialField: Field { mode == .newUser ? .username : .address }
+
+    private var canSubmit: Bool {
+        !working
+            && !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !password.isEmpty
+    }
+
+    private var usesDefaultActionShortcut: Bool {
+        canSubmit && focused != .address && focused != .username
+    }
+
     var body: some View {
-        ZStack {
-            Button(action: close) { Color.black.opacity(0.54) }
-                .buttonStyle(.plain)
-                .accessibilityHidden(true)
-                .disabled(working)
-            VStack(alignment: .leading, spacing: 18) {
-                Text(mode == .newUser ? "Add User" : mode == .newServer ? "Add Server" : "Connect to a Music Server")
-                    .font(.title2.bold())
-                    .accessibilityAddTraits(.isHeader)
-                Grid(alignment: .leading, horizontalSpacing: 13, verticalSpacing: 9) {
-                    GridRow {
-                        fieldLabel("Server")
-                        field {
-                            HStack(spacing: 4) {
-                                let protocolShape = RoundedRectangle(cornerRadius: 4)
-                                Menu {
-                                    ForEach(ProtocolChoice.allCases) { choice in
-                                        Button(choice.rawValue + "://") { scheme = choice }
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text(scheme.rawValue + "://")
-                                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
-                                    }
-                                    .font(.callout)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 3)
-                                    .background(.white.opacity(0.055), in: protocolShape)
+        VStack(alignment: .leading, spacing: 18) {
+            Text(mode == .newUser ? "Add User" : mode == .newServer ? "Add Server" : "Connect to a Music Server")
+                .font(.title2.bold())
+                .accessibilityAddTraits(.isHeader)
+            Grid(alignment: .leading, horizontalSpacing: 13, verticalSpacing: 9) {
+                GridRow {
+                    fieldLabel("Server")
+                    field(focus: .address) {
+                        HStack(spacing: 4) {
+                            let protocolShape = RoundedRectangle(cornerRadius: 4)
+                            Menu {
+                                ForEach(ProtocolChoice.allCases) { choice in
+                                    Button(choice.rawValue + "://") { scheme = choice }
                                 }
-                                .menuStyle(.button)
-                                .buttonStyle(.plain)
-                                .menuIndicator(.hidden)
-                                .modifier(ButtonFeedback(highlight: AnyShape(protocolShape)))
-                                .accessibilityLabel("Protocol")
-                                .accessibilityValue(scheme.rawValue + "://")
-                                .fixedSize()
-                                TextField("", text: $address, prompt: Text("music.example.com"))
-                                    .textFieldStyle(.plain)
-                                    .accessibilityLabel("Server Address")
-                                    .focused($focused, equals: .address)
-                                    .onSubmit { focused = .username }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(scheme.rawValue + "://")
+                                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+                                }
+                                .font(.callout)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(.white.opacity(0.055), in: protocolShape)
                             }
-                        }
-                        .disabled(mode == .newUser)
-                    }
-                    GridRow {
-                        fieldLabel("Username")
-                        field {
-                            TextField("", text: $username)
+                            .menuStyle(.button)
+                            .buttonStyle(.plain)
+                            .menuIndicator(.hidden)
+                            .modifier(ButtonFeedback(highlight: AnyShape(protocolShape)))
+                            .accessibilityLabel("Protocol")
+                            .accessibilityValue(scheme.rawValue + "://")
+                            .fixedSize()
+                            TextField("", text: $address, prompt: Text("music.example.com"))
                                 .textFieldStyle(.plain)
-                                .accessibilityLabel("Username")
-                                .focused($focused, equals: .username)
-                                .onSubmit { focused = .password }
+                                .accessibilityLabel("Server Address")
+                                .focused($focused, equals: .address)
+                                .onSubmit { handleReturn(from: .address) }
                         }
                     }
-                    GridRow {
-                        fieldLabel("Password")
-                        field {
-                            SecureField("", text: $password)
-                                .textFieldStyle(.plain)
-                                .accessibilityLabel("Password")
-                                .focused($focused, equals: .password)
-                                .onSubmit {
-                                    guard !working, !address.isEmpty, !username.isEmpty, !password.isEmpty else { return }
-                                    Task { await connect() }
-                                }
-                        }
-                    }
-                    GridRow {
-                        Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
-                        Toggle("Remember Password in Keychain", isOn: $remember)
-                            .toggleStyle(.checkbox)
+                    .disabled(mode == .newUser)
+                }
+                GridRow {
+                    fieldLabel("Username")
+                    field(focus: .username) {
+                        TextField("", text: $username)
+                            .textFieldStyle(.plain)
+                            .accessibilityLabel("Username")
+                            .focused($focused, equals: .username)
+                            .onSubmit { handleReturn(from: .username) }
                     }
                 }
-                .disabled(working)
-                if let error { Text(error).foregroundStyle(.red).font(.callout) }
-                HStack {
-                    if working { ProgressView().controlSize(.small) }
-                    Spacer()
-                    Button(action: close) {
-                        Text("Cancel").padding(.horizontal, 6).padding(.vertical, 5)
+                GridRow {
+                    fieldLabel("Password")
+                    field(focus: .password) {
+                        SecureField("", text: $password)
+                            .textFieldStyle(.plain)
+                            .accessibilityLabel("Password")
+                            .focused($focused, equals: .password)
+                            .onSubmit { handleReturn(from: .password) }
                     }
-                        .buttonStyle(SubtleButton())
-                        .keyboardShortcut(.cancelAction)
-                        .disabled(working)
-                    Button(mode == .newUser ? "Add User" : "Connect") { Task { await connect() } }
-                        .buttonStyle(SubtleButton(prominent: true, framed: true))
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(working || address.isEmpty || username.isEmpty || password.isEmpty)
+                }
+                GridRow {
+                    Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
+                    Toggle("Remember Password in Keychain", isOn: $remember)
+                        .toggleStyle(.checkbox)
                 }
             }
-            .padding(24)
-            .frame(width: 465)
-            .foregroundStyle(textColor)
-            .background(surface, in: RoundedRectangle(cornerRadius: 18))
-            .shadow(color: .black.opacity(0.25), radius: 18, y: 8)
-            .accessibilityAddTraits(.isModal)
+            .disabled(working)
+            if let error { Text(error).foregroundStyle(.red).font(.callout) }
+            HStack {
+                if working { ProgressView().controlSize(.small) }
+                Spacer()
+                Button(action: close) {
+                    Text("Cancel").padding(.horizontal, 6).padding(.vertical, 5)
+                }
+                    .buttonStyle(SubtleButton())
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(working)
+                Button(mode == .newUser ? "Add User" : "Connect") { Task { await connect() } }
+                    .buttonStyle(SubtleButton(prominent: true, framed: true))
+                    .keyboardShortcut(usesDefaultActionShortcut ? .defaultAction : nil)
+                    .disabled(!canSubmit)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+        .frame(width: 465)
+        .foregroundStyle(textColor)
+        .presentationBackground(surface)
+        .interactiveDismissDisabled(working)
+        .defaultFocus($focused, initialField)
+        .onExitCommand { if !working { close() } }
         .onChange(of: address) { usePastedProtocol(address) }
         .onAppear {
             if mode != .newServer, let server = library.server ?? library.profile {
@@ -207,7 +239,21 @@ enum ServerConnectionMode {
                 if mode == .existing { username = server.username }
             }
             remember = mode == .newUser || (mode == .existing && library.profile != nil)
-            focused = mode == .newUser ? .username : .address
+        }
+        .task {
+            focused = initialField
+            do { try await clock.sleep(for: .milliseconds(50)) } catch { return }
+            if !Task.isCancelled && focused == nil {
+                focused = initialField
+            }
+        }
+    }
+
+    private func handleReturn(from field: Field) {
+        switch Self.returnOutcome(from: field, address: address, username: username, password: password, working: working) {
+        case .focus(let next): focused = next
+        case .connect: Task { await connect() }
+        case .none: break
         }
     }
 
@@ -215,12 +261,14 @@ enum ServerConnectionMode {
         Text(title).font(.callout).foregroundStyle(mutedText).gridColumnAlignment(.trailing)
     }
 
-    private func field<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+    private func field<Content: View>(focus target: Field, @ViewBuilder content: () -> Content) -> some View {
         content()
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 9)
             .frame(height: 32)
             .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(RoundedRectangle(cornerRadius: 7))
+            .onTapGesture { focused = target }
     }
 
     private func usePastedProtocol(_ input: String) {

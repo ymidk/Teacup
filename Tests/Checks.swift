@@ -268,6 +268,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("coordinatedHomeLoadingCheck") { try await coordinatedHomeLoadingCheck(origin) },
             CheckCase("catalogPageLoaderCoalescingCheck") { try await catalogPageLoaderCoalescingCheck() },
             CheckCase("synchronousCachesCheck") { try await synchronousCachesCheck(origin) },
+            CheckCase("connectionKeyboardCheck") { try connectionKeyboardCheck() },
             CheckCase(parallel: "artistDirectoryUnitAndPropertyChecks") { try artistDirectoryUnitAndPropertyChecks() },
             CheckCase(parallel: "sliderFocusVisualCheck") { try sliderFocusVisualCheck() },
             CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
@@ -2860,6 +2861,49 @@ func release(_ origin: URL, route: String) async throws {
                     "Lyrics cache key must distinguish enriched artist candidates from unsplit candidates.")
         LyricsCatalog.clearCache()
         print("Synchronous album detail and lyrics caches hit immediately without async flashes.")
+    }
+
+    @MainActor static func connectionKeyboardCheck() throws {
+        // Return in Server advances to Username even when other fields are filled.
+        try require(
+            ConnectionSheet.returnOutcome(from: .address, address: "music.local", username: "u", password: "p", working: false) == .focus(.username),
+            "Return in Server must advance focus to Username."
+        )
+        // Return in Username advances to Password.
+        try require(
+            ConnectionSheet.returnOutcome(from: .username, address: "music.local", username: "u", password: "p", working: false) == .focus(.password),
+            "Return in Username must advance focus to Password."
+        )
+        // Return in Password connects when complete, or jumps to the first missing field.
+        try require(
+            ConnectionSheet.returnOutcome(from: .password, address: "music.local", username: "u", password: "p", working: false) == .connect,
+            "Return in Password must connect when all fields are present."
+        )
+        try require(
+            ConnectionSheet.returnOutcome(from: .password, address: "  ", username: "u", password: "p", working: false) == .focus(.address),
+            "Return in Password with empty Server must focus Server."
+        )
+        try require(
+            ConnectionSheet.returnOutcome(from: .password, address: "music.local", username: "", password: "p", working: false) == .focus(.username),
+            "Return in Password with empty Username must focus Username."
+        )
+        // Return does nothing while a connection attempt is in flight.
+        try require(
+            ConnectionSheet.returnOutcome(from: .password, address: "music.local", username: "u", password: "p", working: true) == .none,
+            "Return must be ignored while connecting."
+        )
+
+        // Global playback shortcuts suspend while editing text or while a modal sheet is open.
+        let library = Library()
+        try require(!library.playbackShortcutsSuspended, "Playback shortcuts should be active by default.")
+        library.modalSheetActive = true
+        try require(library.playbackShortcutsSuspended, "Playback shortcuts must suspend while a modal sheet is open.")
+        library.modalSheetActive = false
+        library.textInputActive = true
+        try require(library.playbackShortcutsSuspended, "Playback shortcuts must suspend while a text field is focused.")
+        library.textInputActive = false
+        try require(!library.playbackShortcutsSuspended, "Playback shortcuts must resume once sheets and text input end.")
+        print("Connection sheet keyboard flow and playback shortcut suspension passed.")
     }
 }
 
