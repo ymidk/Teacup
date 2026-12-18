@@ -4,7 +4,7 @@ Teacup is a native macOS player for Navidrome and other OpenSubsonic servers. It
 
 ## Build and run
 
-Use macOS 14 or newer and an Xcode toolchain that supports Swift 6.
+Teacup is currently distributed as source only (no prebuilt signed downloads yet). Use macOS 14 or newer and an Xcode toolchain (or Command Line Tools) that supports Swift 6.
 
 ```sh
 ./build.sh dev
