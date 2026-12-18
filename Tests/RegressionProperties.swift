@@ -1300,7 +1300,7 @@ private struct SleepWakeCase: Sendable, CustomStringConvertible {
         stateLock.withLock { $0 = ("", false) }
         let clock = TestClock()
         let library = Library(clock: clock)
-        defer { library.stopRelay(); library.cancelCast() }
+        defer { library.stopRelay(); library.dispatch(.cancelStart) }
         library.sleepResumeLimit = .seconds(c.limitSeconds)
         library.addDiscoveredOutput(receiver)
         library.selectOutput(receiver)
@@ -1391,7 +1391,7 @@ private struct ReleaseScanCase: Sendable, CustomStringConvertible {
         let lib1 = Library(clock: TestClock())
         lib1.server = subsonic
 
-        await lib1.loadHomeReleases(refresh: true, defaults: defaults) { batch, _, _ in
+        await lib1.loadHomeReleases(refresh: true, settings: Settings(defaults: defaults)) { batch, _, _ in
             let isSecondBatch = batch.contains { $0.id == "41" || $0.id == "42" }
             let ok = isSecondBatch ? c.succeedBatch2 : c.succeedBatch1
             guard ok else { throw MusicError(message: "Simulated batch failure") }
@@ -1410,7 +1410,7 @@ private struct ReleaseScanCase: Sendable, CustomStringConvertible {
         let queriedIDs = OSAllocatedUnfairLock<Set<String>>(initialState: [])
         let lib2 = Library(clock: TestClock())
         lib2.server = subsonic
-        await lib2.loadHomeReleases(refresh: false, defaults: defaults) { batch, _, _ in
+        await lib2.loadHomeReleases(refresh: false, settings: Settings(defaults: defaults)) { batch, _, _ in
             queriedIDs.withLock { $0.formUnion(batch.map(\.id)) }
             return []
         }
@@ -1520,7 +1520,7 @@ private struct ToggleFlickerCase: Sendable, CustomStringConvertible {
         state.withLock { $0 = MockState() }
         let clock = TestClock()
         let library = Library(clock: clock)
-        defer { library.stopRelay(); library.cancelCast() }
+        defer { library.stopRelay(); library.dispatch(.cancelStart) }
         library.addDiscoveredOutput(receiver)
         library.selectOutput(receiver)
         library.files = [track]
@@ -1691,7 +1691,7 @@ private struct SeekSettlingCase: Sendable, CustomStringConvertible {
         state.withLock { $0 = SeekState() }
         let clock = TestClock()
         let library = Library(clock: clock)
-        defer { library.stopRelay(); library.cancelCast() }
+        defer { library.stopRelay(); library.dispatch(.cancelStart) }
         library.addDiscoveredOutput(receiver)
         library.selectOutput(receiver)
         library.files = [track]
@@ -2172,25 +2172,25 @@ private struct DenonWakeCase: Sendable, CustomStringConvertible {
 // MARK: - Registration
 
 let regressionPropertyChecks: [CheckCase] = [
-    CheckCase("prop_propertyFramework") { try prop_propertyFramework() },
-    CheckCase("prop_2b1d650_autoplayCooldown") { try prop_2b1d650_autoplayCooldown() },
-    CheckCase("prop_d98f69d_stoppedHandoffRecovery") { try prop_d98f69d_stoppedHandoffRecovery() },
-    CheckCase("prop_39284b2_nativeHandoffRequiresProgress") { try prop_39284b2_nativeHandoffRequiresProgress() },
-    CheckCase("prop_42e0460_relayRetainsQueuedHandoff") { try await prop_42e0460_relayRetainsQueuedHandoff() },
-    CheckCase("prop_535e114_confirmStartRequiresProgress") { try prop_535e114_confirmStartRequiresProgress() },
-    CheckCase("prop_dc0a1ef_relayRetainsWhileAdvancing") { try await prop_dc0a1ef_relayRetainsWhileAdvancing() },
-    CheckCase("prop_334daaa_dlnaSecondsAndReleaseDate") { try prop_334daaa_dlnaSecondsAndReleaseDate() },
-    CheckCase("prop_334daaa_allowsStartRetry") { try prop_334daaa_allowsStartRetry() },
-    CheckCase("prop_334daaa_playbackQueueModel") { try prop_334daaa_playbackQueueModel() },
+    CheckCase(parallel: "prop_propertyFramework") { try prop_propertyFramework() },
+    CheckCase(parallel: "prop_2b1d650_autoplayCooldown") { try prop_2b1d650_autoplayCooldown() },
+    CheckCase(parallel: "prop_d98f69d_stoppedHandoffRecovery") { try prop_d98f69d_stoppedHandoffRecovery() },
+    CheckCase(parallel: "prop_39284b2_nativeHandoffRequiresProgress") { try prop_39284b2_nativeHandoffRequiresProgress() },
+    CheckCase(parallel: "prop_42e0460_relayRetainsQueuedHandoff") { try await prop_42e0460_relayRetainsQueuedHandoff() },
+    CheckCase(parallel: "prop_535e114_confirmStartRequiresProgress") { try prop_535e114_confirmStartRequiresProgress() },
+    CheckCase(parallel: "prop_dc0a1ef_relayRetainsWhileAdvancing") { try await prop_dc0a1ef_relayRetainsWhileAdvancing() },
+    CheckCase(parallel: "prop_334daaa_dlnaSecondsAndReleaseDate") { try prop_334daaa_dlnaSecondsAndReleaseDate() },
+    CheckCase(parallel: "prop_334daaa_allowsStartRetry") { try prop_334daaa_allowsStartRetry() },
+    CheckCase(parallel: "prop_334daaa_playbackQueueModel") { try prop_334daaa_playbackQueueModel() },
     CheckCase("prop_334daaa_deferredPlaybackRequests") { try await prop_334daaa_deferredPlaybackRequests() },
-    CheckCase("prop_334daaa_diagnosticsTransferFault") { try prop_334daaa_diagnosticsTransferFault() },
-    CheckCase("prop_620f04a_queueCachedIndexAndMoveUpcoming") { try prop_620f04a_queueCachedIndexAndMoveUpcoming() },
+    CheckCase(parallel: "prop_334daaa_diagnosticsTransferFault") { try prop_334daaa_diagnosticsTransferFault() },
+    CheckCase(parallel: "prop_620f04a_queueCachedIndexAndMoveUpcoming") { try prop_620f04a_queueCachedIndexAndMoveUpcoming() },
     CheckCase("prop_e8fbab3_dlnaHardeningSleepAndPause") { try await prop_e8fbab3_dlnaHardeningSleepAndPause() },
     CheckCase("prop_e2e8a02_releaseScanCacheAwaited") { try await prop_e2e8a02_releaseScanCacheAwaited() },
     CheckCase("prop_99edd66_dlnaToggleNoFlicker") { try await prop_99edd66_dlnaToggleNoFlicker() },
     CheckCase("prop_27089a2_dlnaSeekSettling") { try await prop_27089a2_dlnaSeekSettling() },
     CheckCase("prop_27089a2_receiverVolumeSettling") { try await prop_27089a2_receiverVolumeSettling() },
     CheckCase("prop_27089a2_optimisticFavoriteAndRating") { try await prop_27089a2_optimisticFavoriteAndRating() },
-    CheckCase("prop_e8b0bea_receiverClockPhaseAndIndicator") { try prop_e8b0bea_receiverClockPhaseAndIndicator() },
+    CheckCase(parallel: "prop_e8b0bea_receiverClockPhaseAndIndicator") { try prop_e8b0bea_receiverClockPhaseAndIndicator() },
     CheckCase("prop_e8b0bea_denonWakeEarlyRejectionRetry") { try await prop_e8b0bea_denonWakeEarlyRejectionRetry() },
 ]

@@ -52,8 +52,11 @@ final class EqualizerTap {
 
     init(_ gains: [Double]) { self.gains = gains }
 
-    private func prepare(_ format: AudioStreamBasicDescription) {
+    func prepare(_ format: AudioStreamBasicDescription) {
         channels = 0
+        filters = []
+        x = []
+        y = []
         guard format.mFormatID == kAudioFormatLinearPCM,
               format.mBitsPerChannel == 32, format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
               format.mSampleRate.isFinite, format.mSampleRate > 0,
@@ -65,6 +68,25 @@ final class EqualizerTap {
         x = Array(repeating: 0, count: channels * filters.count)
         y = Array(repeating: 0, count: channels * filters.count)
         headroom = Float(pow(10, -max(0, gains.max() ?? 0) / 20))
+    }
+
+    func unprepare() {
+        channels = 0
+        filters = []
+        x = []
+        y = []
+    }
+
+    private func resetState() {
+        for index in x.indices { x[index] = 0 }
+        for index in y.indices { y[index] = 0 }
+    }
+
+    private static func zeroBuffers(_ bufferList: UnsafeMutablePointer<AudioBufferList>) {
+        for buffer in UnsafeMutableAudioBufferListPointer(bufferList) {
+            guard let data = buffer.mData, buffer.mDataByteSize > 0 else { continue }
+            memset(data, 0, Int(buffer.mDataByteSize))
+        }
     }
 
     private func render(_ bufferList: UnsafeMutablePointer<AudioBufferList>, frames: Int) {
@@ -81,7 +103,9 @@ final class EqualizerTap {
             guard count > 0 else { firstChannel += width; continue }
             if bandCount == 0 {
                 for i in 0..<(count * width) {
-                    data[i] = min(1, max(-1, data[i] * gain))
+                    let raw = data[i]
+                    let scaled = (raw.isFinite ? raw : 0) * gain
+                    data[i] = scaled.isFinite ? min(1, max(-1, scaled)) : 0
                 }
             } else {
                 x.withUnsafeMutableBufferPointer { xBuf in
@@ -92,7 +116,8 @@ final class EqualizerTap {
                                 if gain != 1 {
                                     var sample = channel
                                     for _ in 0..<count {
-                                        data[sample] *= gain
+                                        let raw = data[sample]
+                                        data[sample] = (raw.isFinite ? raw : 0) * gain
                                         sample += width
                                     }
                                 }
@@ -100,30 +125,34 @@ final class EqualizerTap {
                                     let f = fBuf[band]
                                     let b0 = f.b0, b1 = f.b1, b2 = f.b2, a1 = f.a1, a2 = f.a2
                                     let offset = base + band
-                                    var z1 = xBuf[offset]
-                                    var z2 = yBuf[offset]
+                                    var z1 = xBuf[offset].isFinite ? xBuf[offset] : 0
+                                    var z2 = yBuf[offset].isFinite ? yBuf[offset] : 0
                                     var sample = channel
                                     if band == bandCount - 1 {
                                         for _ in 0..<count {
-                                            let value = data[sample]
+                                            let raw = data[sample]
+                                            let value = raw.isFinite ? raw : 0
                                             let output = b0 * value + z1
                                             z1 = b1 * value - a1 * output + z2
                                             z2 = b2 * value - a2 * output
-                                            data[sample] = min(1, max(-1, output))
+                                            if !z1.isFinite || !z2.isFinite { z1 = 0; z2 = 0 }
+                                            data[sample] = output.isFinite ? min(1, max(-1, output)) : 0
                                             sample += width
                                         }
                                     } else {
                                         for _ in 0..<count {
-                                            let value = data[sample]
+                                            let raw = data[sample]
+                                            let value = raw.isFinite ? raw : 0
                                             let output = b0 * value + z1
                                             z1 = b1 * value - a1 * output + z2
                                             z2 = b2 * value - a2 * output
-                                            data[sample] = output
+                                            if !z1.isFinite || !z2.isFinite { z1 = 0; z2 = 0 }
+                                            data[sample] = output.isFinite ? output : 0
                                             sample += width
                                         }
                                     }
-                                    xBuf[offset] = abs(z1) < 1e-20 ? 0 : z1
-                                    yBuf[offset] = abs(z2) < 1e-20 ? 0 : z2
+                                    xBuf[offset] = (z1.isFinite && abs(z1) >= 1e-20) ? z1 : 0
+                                    yBuf[offset] = (z2.isFinite && abs(z2) >= 1e-20) ? z2 : 0
                                 }
                             }
                         }
@@ -132,6 +161,27 @@ final class EqualizerTap {
             }
             firstChannel += width
         }
+    }
+
+    func process(
+        _ bufferList: UnsafeMutablePointer<AudioBufferList>,
+        frames: CMItemCount,
+        flags: MTAudioProcessingTapFlags,
+        sourceStatus: OSStatus,
+        outCount: UnsafeMutablePointer<CMItemCount>,
+        outFlags: UnsafeMutablePointer<MTAudioProcessingTapFlags>
+    ) {
+        guard sourceStatus == noErr else {
+            Self.zeroBuffers(bufferList)
+            outCount.pointee = 0
+            outFlags.pointee = 0
+            return
+        }
+        if ((flags | outFlags.pointee) & kMTAudioProcessingTapFlag_StartOfStream) != 0 {
+            resetState()
+        }
+        guard outCount.pointee > 0 else { return }
+        render(bufferList, frames: Int(outCount.pointee))
     }
 
     func makeTap() -> MTAudioProcessingTap? {
@@ -145,14 +195,15 @@ final class EqualizerTap {
                 Unmanaged<EqualizerTap>.fromOpaque(MTAudioProcessingTapGetStorage(tap))
                     .takeUnretainedValue().prepare(format.pointee)
             },
-            unprepare: nil,
-            process: { tap, frames, _, buffer, outCount, outFlags in
-                guard MTAudioProcessingTapGetSourceAudio(tap, frames, buffer, outFlags, nil, outCount) == noErr else {
-                    outCount.pointee = 0
-                    return
-                }
+            unprepare: { tap in
                 Unmanaged<EqualizerTap>.fromOpaque(MTAudioProcessingTapGetStorage(tap))
-                    .takeUnretainedValue().render(buffer, frames: Int(outCount.pointee))
+                    .takeUnretainedValue().unprepare()
+            },
+            process: { tap, frames, flags, buffer, outCount, outFlags in
+                let status = MTAudioProcessingTapGetSourceAudio(tap, frames, buffer, outFlags, nil, outCount)
+                Unmanaged<EqualizerTap>.fromOpaque(MTAudioProcessingTapGetStorage(tap))
+                    .takeUnretainedValue()
+                    .process(buffer, frames: frames, flags: flags, sourceStatus: status, outCount: outCount, outFlags: outFlags)
             }
         )
         let (status, tap) = Self.createAudioTap(&callbacks, using: MTAudioProcessingTapCreate)

@@ -27,9 +27,6 @@ import SwiftUI
         var id: Self { self }
     }
 
-    typealias RepeatMode = PlaybackQueue.RepeatMode
-    typealias PlaybackRequest = TeacupPlaybackRequest
-
     enum Page: String, CaseIterable, Identifiable {
         case home = "Home", search = "Search", artists = "Artists", albums = "Albums"
         case songs = "Songs", files = "Local Files", settings = "Settings"
@@ -93,6 +90,51 @@ import SwiftUI
     @Published private(set) var homeReleasesIncomplete = false
     @Published private(set) var homeReleaseProgress: (checked: Int, total: Int)?
     private var homeReleaseScan: UUID?
+    @Published private(set) var artistDirectory = ArtistDirectory.empty
+    private var artistDirectoryServerKey: String?
+    private var artistDirectoryTask: (serverKey: String, task: Task<ArtistDirectory, Error>)?
+    var hasLoadedArtistDirectory: Bool { server != nil && artistDirectoryServerKey == server?.historyKey }
+
+    struct HomeSnapshot: Sendable {
+        let recentAlbums: [Album]
+        let newestAlbums: [Album]
+        let playlists: [MusicPlaylist]
+        let playlistsFailed: Bool
+        let newestError: String?
+        let historySignature: [String]
+        let playlistRevision: Int
+    }
+
+    struct ArtistInitialContent: Sendable {
+        let artist: Artist
+        let albums: [Album]
+        let topSongs: [Track]
+    }
+
+    struct ArtistPageSnapshot: Sendable {
+        var artist: Artist
+        var albums: [Album]
+        var topSongs: [Track]
+        var featuredAlbums: [Album]
+        var mostPlayedSongs: [Track]
+        var similarArtists: [Artist]
+        var similarFromGenres: Bool
+        var releaseCatalog: ReleaseCatalog.Result?
+        var secondaryLoaded: Bool
+        var loadedAt: ContinuousClock.Instant
+    }
+
+    private static let artistCacheTTL: Duration = .seconds(90)
+    private static let artistCacheCapacity = 24
+    private var artistPageCache: [String: ArtistPageSnapshot] = [:]
+    private(set) var cachedHome: HomeSnapshot?
+    private(set) var cachedAlbums: [Album]?
+    private(set) var cachedSongs: [Track]?
+    private(set) var cachedPlaylists: [MusicPlaylist]?
+    private(set) var cachedGenres: [LibraryGenre]?
+    private(set) var cachedDecades: [Int]?
+    private(set) var cachedDirectories: [Artist]?
+    private(set) var cachedFavorites: [Track]?
 
     private struct ReleaseSnapshot: Codable, Sendable {
         struct Progress: Codable, Sendable {
@@ -114,6 +156,9 @@ import SwiftUI
     @Published var files: [Track] = []
     @Published var searchText = ""
     @Published private(set) var searchFocusRequest = 0
+    @Published var textInputActive = false
+    @Published var modalSheetActive = false
+    var playbackShortcutsSuspended: Bool { textInputActive || modalSheetActive }
     @Published var notice: String?
     @Published var dropoutCapture: Result<URL, Error>?
     @Published var capturingDropout = false
@@ -145,10 +190,10 @@ import SwiftUI
     var shuffleEnabled: Bool { playback.shuffleEnabled }
     var autoplayTracks: [RelatedTrack] { playback.autoplayTracks }
     var listenTracker: ListenTracker { if case .active(let s) = playback.phase { s.listenTracker } else { ListenTracker() } }
-    var repeatMode: RepeatMode { get { playback.repeatMode } set { dispatch(.setRepeatMode(newValue)) } }
+    var repeatMode: PlaybackQueue.RepeatMode { get { playback.repeatMode } set { dispatch(.setRepeatMode(newValue)) } }
     var autoplayEnabled: Bool {
         get { playback.autoplayEnabled }
-        set { UserDefaults.standard.set(newValue, forKey: "autoplay-enabled"); dispatch(.setAutoplayEnabled(newValue)) }
+        set { settings.autoplayEnabled = newValue; dispatch(.setAutoplayEnabled(newValue)) }
     }
     var sleepResumeLimit: Duration { get { playback.sleepResumeLimit } set { playback.sleepResumeLimit = newValue } }
     var autoplayPreview: ArraySlice<RelatedTrack> {
@@ -159,46 +204,41 @@ import SwiftUI
     var canRequestPlayback: Bool { playback.canRequestPlayback(restoringOutput: restoringOutput) }
     var canAdvance: Bool { playback.canAdvance(restoringOutput: restoringOutput) }
 
+    let settings: Settings
     @Published var volume = 0.8 { didSet { updateMacVolume() } }
-    @Published var replayGainEnabled = UserDefaults.standard.bool(forKey: "mac-replay-gain") {
-        didSet { UserDefaults.standard.set(replayGainEnabled, forKey: "mac-replay-gain"); updateMacVolume() }
+    @Published var replayGainEnabled: Bool {
+        didSet { settings.replayGainEnabled = replayGainEnabled; updateMacVolume() }
     }
-    @Published var reportsPlays: Bool = UserDefaults.standard.object(forKey: "report-plays") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(reportsPlays, forKey: "report-plays") }
+    @Published var reportsPlays: Bool {
+        didSet { settings.reportsPlays = reportsPlays }
     }
     @Published var showQueue = false
-    @Published var macTransition = MacTransition(rawValue: UserDefaults.standard.string(forKey: "mac-transition") ?? "") ?? .gapless {
+    @Published var macTransition: MacTransition {
         didSet {
-            UserDefaults.standard.set(macTransition.rawValue, forKey: "mac-transition")
+            settings.macTransition = macTransition
             clearMacUpcoming(); prepareMacUpcoming(playback.nextEntry(automatic: true))
         }
     }
-    @Published var equalizerEnabled = UserDefaults.standard.bool(forKey: "equalizer-enabled") {
-        didSet { UserDefaults.standard.set(equalizerEnabled, forKey: "equalizer-enabled"); applyEqualizer() }
+    @Published var equalizerEnabled: Bool {
+        didSet { settings.equalizerEnabled = equalizerEnabled; applyEqualizer() }
     }
-    @Published var equalizerGains: [Double] = {
-        let gains = UserDefaults.standard.array(forKey: "equalizer-bands") as? [Double] ?? []
-        return gains.count == EqualizerTap.frequencies.count ? gains : Array(repeating: 0, count: EqualizerTap.frequencies.count)
-    }()
+    @Published var equalizerGains: [Double]
     private var equalizerRevision = 0
-    @Published var crossfadeSeconds = UserDefaults.standard.object(forKey: "mac-crossfade") as? Double ?? 4 {
-        didSet { UserDefaults.standard.set(crossfadeSeconds, forKey: "mac-crossfade") }
+    @Published var crossfadeSeconds: Double {
+        didSet { settings.crossfadeSeconds = crossfadeSeconds }
     }
     @Published private(set) var autoplayLoading = false
     private var autoplaySeed: Track?
     private var autoplayTask: Task<Void, Never>?
 
-    static let selectedOutputKey = "selected-dlna-output"
-    static let selectedOutputAddressKey = "selected-dlna-description"
-    static let knownOutputKey = "known-dlna-output-addresses"
-    var preferredOutput = UserDefaults.standard.string(forKey: Library.selectedOutputKey)
+    var preferredOutput: String?
     @Published var restoringOutput = false
     @Published var renderer: DLNARenderer?
     @Published var verifiedOutputs: [DLNARenderer] = []
     var outputVerifiedAt: [String: ContinuousClock.Instant] = [:]
     var outputs: [DLNARenderer] {
         let now = appClock.now
-        return verifiedOutputs.filter { outputVerifiedAt[$0.rememberedID].map { $0.duration(to: now) < .seconds(8) } ?? false }
+        return verifiedOutputs.filter { outputVerifiedAt[$0.rememberedID].map { $0.duration(to: now) < .seconds(60) } ?? false }
     }
     @Published var scanningOutputs = false
     var lastOutputScan: ContinuousClock.Instant?
@@ -217,7 +257,14 @@ import SwiftUI
     var previousRendererForStop: DLNARenderer?
     var lastObservedTransferFault = Date.distantPast
 
-    var player = AVQueuePlayer()
+    #if TEACUP_TEST
+    static let defaultAudioOutputEnabled = false
+    #else
+    static let defaultAudioOutputEnabled = true
+    #endif
+
+    let audioOutputEnabled: Bool
+    var player: AVQueuePlayer
     var macAudioPlayer: AVPlayer { player }
     private struct MacUpcoming {
         let entry: PlaybackQueue.Entry
@@ -235,11 +282,12 @@ import SwiftUI
     private var endObserver: NSObjectProtocol?
     private var itemObserver: NSKeyValueObservation?
     private var playbackObserver: NSKeyValueObservation?
+    private var rateObserver: NSKeyValueObservation?
     @Published private var audioLevels: (request: WaveformRequest, trace: AudioLevelTrace, complete: Bool)?
     private var waveformCache: [WaveformRequest: AudioLevelTrace] = [:]
     private var waveformCacheOrder: [WaveformRequest] = []
-    private let persistenceQueue = DispatchQueue(label: "local.teacup.persistence", qos: .utility)
-    private let checkpointDefaults: UserDefaults?
+    private let persistsCheckpoint: Bool
+    private var checkpointWriteGeneration: UInt64 = 0
     private var pendingCheckpoint: PlaybackCheckpoint?
     private var restoringCheckpoint = false
     private var lastCheckpointWrite: ContinuousClock.Instant?
@@ -274,22 +322,31 @@ import SwiftUI
     var streamDetails: AudioStreamDetails? {
         if renderer != nil {
             guard let relay = dlna.relay, let current else { return nil }
-            let rate = current.duration.flatMap { AudioStreamDetails.kbps(Double(relay.byteCount) * 8 / $0) }
+            let rate = current.duration.flatMap { AudioStreamDetails.kbps(Double(relay.sourceByteCount) * 8 / $0) }
             return AudioStreamDetails(format: sourceDetails?.format, kilobitsPerSecond: rate)
         }
         return macCurrentItem == nil ? nil : macStreamDetails
     }
 
-    init(checkpointDefaults: UserDefaults? = nil, clock: any AppClock = ContinuousClock()) {
+    init(settings: Settings = .standard, persistsCheckpoint: Bool = false, clock: any AppClock = ContinuousClock(),
+         audioOutputEnabled: Bool = Library.defaultAudioOutputEnabled) {
+        self.settings = settings
+        self.persistsCheckpoint = persistsCheckpoint
         self.appClock = clock
+        self.audioOutputEnabled = audioOutputEnabled
+        self.player = Self.makeMacPlayer(audioOutputEnabled: audioOutputEnabled)
         self.dlna = DLNAPlaybackSession(clock: clock)
-        self.checkpointDefaults = checkpointDefaults
-        self.playback.autoplayEnabled = UserDefaults.standard.object(forKey: "autoplay-enabled") as? Bool ?? true
-        pendingCheckpoint = checkpointDefaults?.data(forKey: PlaybackCheckpoint.key)
-            .flatMap { try? JSONDecoder().decode(PlaybackCheckpoint.self, from: $0) }
+        self.replayGainEnabled = settings.replayGainEnabled
+        self.reportsPlays = settings.reportsPlays
+        self.macTransition = settings.macTransition
+        self.equalizerEnabled = settings.equalizerEnabled
+        self.equalizerGains = settings.equalizerGains
+        self.crossfadeSeconds = settings.crossfadeSeconds
+        self.preferredOutput = settings.selectedOutputID
+        self.playback.autoplayEnabled = settings.autoplayEnabled
+        pendingCheckpoint = persistsCheckpoint ? settings.playbackCheckpoint : nil
         restoringOutput = preferredOutput != nil
-        if let data = UserDefaults.standard.data(forKey: "local-library"),
-           let tracks = try? JSONDecoder().decode([Track].self, from: data) { files = tracks }
+        files = settings.localLibrary
         updateMacVolume()
         playbackPosition.liveIndicator = { [weak self] in
             guard let self, self.renderer == nil, let item = self.macCurrentItem,
@@ -347,11 +404,22 @@ import SwiftUI
             }
         case .sendOutputCommand(let token, let cmdToken, let action): sendDLNACommand(token: token, commandToken: cmdToken, action: action)
         case .pauseLocal: player.pause(); macUpcoming?.overlap?.pause()
-        case .resumeLocal: player.play(); if fadeBeginning != nil { macUpcoming?.overlap?.play() }
-        case .seekLocal(let token, let seekToken, let target): seekMacOutput(token: token, seekToken: seekToken, target: target)
-        case .bindLocalToken(let token): macActiveToken = token
+        case .resumeLocal:
+            guard renderer == nil, !playback.capabilities.relay else { return }
+            enforceMacAudioMute(on: player)
+            player.play()
+            if fadeBeginning != nil, let overlap = macUpcoming?.overlap {
+                enforceMacAudioMute(on: overlap)
+                overlap.play()
+            }
+        case .seekLocal(let token, let seekToken, let target):
+            guard renderer == nil, !playback.capabilities.relay else { return }
+            seekMacOutput(token: token, seekToken: seekToken, target: target)
+        case .bindLocalToken(let token):
+            guard renderer == nil, !playback.capabilities.relay else { return }
+            macActiveToken = token
         case .pollOutput(let token): pollDLNAOutput(token: token)
-        case .checkTransferFault: checkDLNATransferFault()
+        case .checkTransferFault(let token): checkDLNATransferFault(token: token)
         case .syncNextIfNeeded: if let device = renderer, dlna.hasQueueUpdate { Task { await updateReceiverQueue(device) } }
         case .prepareNext(let entry): if playback.capabilities.relay { prepareNextCast(entry) } else { prepareMacUpcoming(entry) }
         case .clearNext: clearMacUpcoming(); dlna.clearUpcoming()
@@ -362,7 +430,10 @@ import SwiftUI
                 await self.dlna.updateQueue(on: device)
                 self.dispatch(.commandSucceeded(token: token, commandToken: cmdToken))
             }
-        case .adoptRelayHandoff(let entryID): if let armed = dlna.armed, armed.entry.id == entryID { _ = dlna.adopt(armed) }
+        case .adoptRelayHandoff(let entryID):
+            if let armed = dlna.armed, armed.entry.id == entryID, dlna.adopt(armed) {
+                lastObservedTransferFault = .distantPast
+            }
         case .setRelayPaused(let paused): dlna.relay?.setPaused(paused)
         case .noteRelayProgress: dlna.relay?.noteReceiverProgress()
         case .prewakeReceiver: if let device = renderer { dlna.scheduleWake(device) }
@@ -466,7 +537,7 @@ import SwiftUI
     }
 
     func savePlaybackCheckpoint(force: Bool = true) {
-        guard let checkpointDefaults, !restoringCheckpoint,
+        guard persistsCheckpoint, !restoringCheckpoint,
               pendingCheckpoint == nil || !queue.isEmpty else { return }
         let now = appClock.now
         if !force, let lastCheckpointWrite, lastCheckpointWrite.duration(to: now) < .seconds(5) { return }
@@ -476,14 +547,16 @@ import SwiftUI
             position: PlaybackDiagnostics.validPosition(position) ?? 0, repeatMode: repeatMode, shuffle: shuffleEnabled)
         pendingCheckpoint = nil
         lastCheckpointWrite = now
+        checkpointWriteGeneration &+= 1
+        let generation = checkpointWriteGeneration
         if force {
-            guard let data = try? JSONEncoder().encode(snapshot) else { return }
-            checkpointDefaults.set(data, forKey: PlaybackCheckpoint.key)
+            settings.playbackCheckpoint = snapshot
         } else {
-            let defaultsBox = UncheckedSendableBox(checkpointDefaults)
-            persistenceQueue.async {
-                guard let data = try? JSONEncoder().encode(snapshot) else { return }
-                defaultsBox.value.set(data, forKey: PlaybackCheckpoint.key)
+            Task { [weak self] in
+                guard let data = await Task.detached(priority: .utility, operation: {
+                    try? JSONEncoder().encode(snapshot)
+                }).value, let self, self.checkpointWriteGeneration == generation else { return }
+                self.settings.setPlaybackCheckpointData(data)
             }
         }
     }
@@ -493,9 +566,7 @@ import SwiftUI
         history.removeAll { $0.id == track.id }
         history.insert(track, at: 0)
         if history.count > 100 { history.removeLast(history.count - 100) }
-        if let data = try? JSONEncoder().encode(history) {
-            UserDefaults.standard.set(data, forKey: server.historyKey)
-        }
+        settings.setHistory(history, forServerKey: server.historyKey)
         reportPlay(track, submission: false)
     }
 
@@ -531,10 +602,27 @@ import SwiftUI
                                                        isActivelyPlaying: status == .playing))
             }
         }
+        rateObserver = player.observe(\.rate, options: [.new]) { [weak self] observed, _ in
+            guard observed.rate != 0 else { return }
+            Task { @MainActor in
+                guard let self, self.player === observed,
+                      self.renderer != nil || self.macCurrentItem == nil,
+                      observed.rate != 0 else { return }
+                observed.pause()
+            }
+        }
     }
 
-    private func stopMacOutput() {
-        clearMacUpcoming(); player.pause(); player.removeAllItems(); macCurrentItem = nil; macActiveToken = nil
+    func stopMacOutput() {
+        player.currentItem?.cancelPendingSeeks()
+        player.pause()
+        clearMacUpcoming()
+        itemObserver = nil
+        player.removeAllItems()
+        player.replaceCurrentItem(with: nil)
+        player.pause()
+        macCurrentItem = nil
+        macActiveToken = nil
     }
 
     private func performMacSeek(to target: Double, token: PlaybackToken, seekToken: PlaybackToken) {
@@ -548,12 +636,29 @@ import SwiftUI
         }
     }
 
+    private static func makeMacPlayer(items: [AVPlayerItem] = [], audioOutputEnabled: Bool) -> AVQueuePlayer {
+        let player = items.isEmpty ? AVQueuePlayer() : AVQueuePlayer(items: items)
+        if !audioOutputEnabled {
+            player.isMuted = true
+            player.volume = 0
+        }
+        return player
+    }
+
+    private func enforceMacAudioMute(on target: AVPlayer) {
+        guard !audioOutputEnabled else { return }
+        target.isMuted = true
+        target.volume = 0
+    }
+
     private func startMacOutput(_ url: URL, token: PlaybackToken, at time: Double, autoplay: Bool, seekToken: PlaybackToken?) {
+        guard renderer == nil, !playback.capabilities.relay else { return }
         clearMacUpcoming(); macActiveToken = token; updateMacVolume()
         let item = AVPlayerItem(url: url)
         configureEqualizer(for: item); macCurrentItem = item; observeMacItem(item, token: token)
         player.removeAllItems(); player.insert(item, after: nil)
         if time > 0, let seekToken { performMacSeek(to: time, token: token, seekToken: seekToken) }
+        enforceMacAudioMute(on: player)
         if autoplay { player.play() } else { player.pause() }
     }
 
@@ -566,11 +671,17 @@ import SwiftUI
     }
 
     private func macGain(_ track: Track?) -> Float {
+        guard audioOutputEnabled else { return 0 }
         let gain = replayGainEnabled ? track?.replayGain?.multiplier ?? 1 : 1
         return Float(min(1, max(0, volume * gain)))
     }
 
     private func updateMacVolume() {
+        guard audioOutputEnabled else {
+            enforceMacAudioMute(on: player)
+            if let overlap = macUpcoming?.overlap { enforceMacAudioMute(on: overlap) }
+            return
+        }
         if let fadeBeginning, let overlap = macUpcoming?.overlap, let upcoming = macUpcoming {
             let progress = min(1, max(0, (position - fadeBeginning) / fadeDuration))
             player.volume = macGain(current) * Float(cos(progress * .pi / 2))
@@ -597,7 +708,7 @@ import SwiftUI
         let item = AVPlayerItem(url: url)
         configureEqualizer(for: item)
         if crossfade {
-            let overlap = AVQueuePlayer(items: [item])
+            let overlap = Self.makeMacPlayer(items: [item], audioOutputEnabled: audioOutputEnabled)
             overlap.actionAtItemEnd = .pause; overlap.allowsExternalPlayback = false; overlap.volume = 0
             macUpcoming = MacUpcoming(entry: next, item: item, overlap: overlap)
         } else if player.canInsert(item, after: player.currentItem) {
@@ -615,6 +726,7 @@ import SwiftUI
             let fade = min(max(1, crossfadeSeconds), max(1, length / 2))
             guard length > 0, remaining <= fade, remaining > 0.25, pending.item.status == .readyToPlay else { return }
             fadeBeginning = time; fadeDuration = remaining
+            enforceMacAudioMute(on: overlap)
             overlap.play()
         }
         if overlap.timeControlStatus == .playing { updateMacVolume() }
@@ -645,6 +757,7 @@ import SwiftUI
                 if let timeObserver { player.removeTimeObserver(timeObserver) }
                 player.pause(); player.removeAllItems()
                 player = overlap; player.allowsExternalPlayback = true
+                enforceMacAudioMute(on: player)
                 attachMacObservers()
                 adoptMacItem(pending)
                 return
@@ -664,7 +777,7 @@ import SwiftUI
                 if status == .failed {
                     guard self.player.currentItem === observed else { return }
                     self.dispatch(.localItemFailed(token: token))
-                } else if let info = await Self.loadAudioStreamInfo(for: UncheckedSendableBox(observed.asset)) {
+                } else if let info = await Self.loadAudioStreamInfo(for: observed.asset) {
                     guard self.macCurrentItem === observed, self.renderer == nil else { return }
                     let local = self.current?.localURL
                     let format = local == nil ? info.codec : self.sourceDetails?.format ?? info.codec
@@ -692,7 +805,7 @@ import SwiftUI
     }
 
     func applyEqualizer() {
-        UserDefaults.standard.set(equalizerGains, forKey: "equalizer-bands")
+        settings.equalizerGains = equalizerGains
         equalizerRevision += 1
         if let macCurrentItem { configureEqualizer(for: macCurrentItem) }
         if let pending = macUpcoming { configureEqualizer(for: pending.item) }
@@ -701,11 +814,11 @@ import SwiftUI
     private func configureEqualizer(for item: AVPlayerItem) {
         let gains = equalizerGains, revision = equalizerRevision
         guard equalizerEnabled, gains.contains(where: { $0 != 0 }) else { item.audioMix = nil; return }
-        let assetBox = UncheckedSendableBox(item.asset)
         Task { @MainActor in
-            guard let mix = await Self.makeEqualizerMix(for: assetBox, gains: gains),
-                  equalizerRevision == revision else { return }
-            item.audioMix = mix.value
+            guard let mix = await Self.makeEqualizerMix(for: item.asset, gains: gains),
+                  equalizerRevision == revision,
+                  item === macCurrentItem || item === macUpcoming?.item else { return }
+            item.audioMix = mix
         }
     }
 
@@ -797,7 +910,7 @@ import SwiftUI
                 let queued = queue.dropFirst(firstUpcoming).map(\.track) + autoplayTracks.map(\.track)
                 let fresh = RecommendationRanking.withoutRepeats(suggestions, seed: tailSeed,
                     recent: autoplayHistory(startingWith: current), queued: queued)
-                dispatch(.autoplayLoaded(tracks: Array(fresh.prefix(max(0, 10 - queued.count))), stillLoading: false))
+                dispatch(.autoplayLoaded(Array(fresh.prefix(max(0, 10 - queued.count)))))
             } catch {
                 guard !Task.isCancelled else { return }
                 autoplayTask = nil; autoplayLoading = false
@@ -834,7 +947,7 @@ import SwiftUI
     }
 
     private func saveFiles() {
-        if let data = try? JSONEncoder().encode(files) { UserDefaults.standard.set(data, forKey: "local-library") }
+        settings.localLibrary = files
     }
 
     nonisolated private static func loadLocalTrack(from url: URL) async -> Track? {
@@ -853,10 +966,8 @@ import SwiftUI
         )
     }
 
-    nonisolated private static func makeEqualizerMix(
-        for asset: UncheckedSendableBox<AVAsset>, gains: [Double]
-    ) async -> UncheckedSendableBox<AVMutableAudioMix>? {
-        guard let tracks = try? await asset.value.loadTracks(withMediaType: .audio), !tracks.isEmpty else { return nil }
+    private static func makeEqualizerMix(for asset: AVAsset, gains: [Double]) async -> AVMutableAudioMix? {
+        guard let tracks = try? await asset.loadTracks(withMediaType: .audio), !tracks.isEmpty else { return nil }
         let inputs = tracks.compactMap { track -> AVAudioMixInputParameters? in
             guard let tap = EqualizerTap(gains).makeTap() else { return nil }
             let input = AVMutableAudioMixInputParameters(track: track)
@@ -866,13 +977,11 @@ import SwiftUI
         guard !inputs.isEmpty else { return nil }
         let mix = AVMutableAudioMix()
         mix.inputParameters = inputs
-        return UncheckedSendableBox(mix)
+        return mix
     }
 
-    nonisolated private static func loadAudioStreamInfo(
-        for asset: UncheckedSendableBox<AVAsset>
-    ) async -> (codec: String?, kbps: Int?)? {
-        guard let audio = try? await asset.value.loadTracks(withMediaType: .audio).first else { return nil }
+    private static func loadAudioStreamInfo(for asset: AVAsset) async -> (codec: String?, kbps: Int?)? {
+        guard let audio = try? await asset.loadTracks(withMediaType: .audio).first else { return nil }
         let descriptions = try? await audio.load(.formatDescriptions)
         let estimatedRate = try? await audio.load(.estimatedDataRate)
         let codec = descriptions?.first.flatMap { AudioStreamDetails.codec(CMFormatDescriptionGetMediaSubType($0)) }
@@ -905,11 +1014,19 @@ import SwiftUI
     func openArtist(_ name: String, id: String? = nil, catalogID: UUID? = nil) async {
         let origin = server, from = route
         if let id, !id.isEmpty, origin != nil {
-            let artist = Artist(id: id, name: name, coverArt: nil, albumCount: nil, musicBrainzId: catalogID?.uuidString)
+            let artist = artistDirectory.artist(id: id)
+                ?? Artist(id: id, name: name, coverArt: nil, albumCount: nil, musicBrainzId: catalogID?.uuidString)
             if case .artist(let current) = route, current.id == artist.id { return }
             navigate(.artist(artist)); return
         }
         if let origin {
+            if let known = artistDirectory.artist(named: name) {
+                let linked = known.musicBrainzId.flatMap(UUID.init(uuidString:))
+                if catalogID == nil || linked == nil || linked == catalogID {
+                    if case .artist(let current) = route, current.id == known.id { return }
+                    navigate(.artist(known)); return
+                }
+            }
             let results = try? await origin.request("search3", [
                 "query": name, "artistCount": "50", "albumCount": "0", "songCount": "0"
             ], timeout: 5).searchResult3?.artist
@@ -933,26 +1050,216 @@ import SwiftUI
         }
     }
 
+    @discardableResult
+    func loadArtistDirectory(refresh: Bool = false) async throws -> ArtistDirectory {
+        guard let server else { return .empty }
+        let key = server.historyKey
+        if !refresh, artistDirectoryServerKey == key {
+            return artistDirectory
+        }
+        if !refresh, let pending = artistDirectoryTask, pending.serverKey == key {
+            return try await pending.task.value
+        }
+        let task = Task<ArtistDirectory, Error> {
+            let reply = try await server.request("getArtists")
+            let raw = reply.artists?.index?.flatMap(\.artist) ?? []
+            return ArtistDirectory(rawArtists: raw)
+        }
+        artistDirectoryTask = (key, task)
+        do {
+            let directory = try await task.value
+            if artistDirectoryTask?.serverKey == key { artistDirectoryTask = nil }
+            if self.server?.historyKey == key {
+                artistDirectory = directory
+                artistDirectoryServerKey = key
+            }
+            return directory
+        } catch {
+            if artistDirectoryTask?.serverKey == key { artistDirectoryTask = nil }
+            throw error
+        }
+    }
+
+    func updateArtistDirectory(with rawArtists: [Artist], for origin: Server) {
+        guard server?.historyKey == origin.historyKey else { return }
+        artistDirectory = ArtistDirectory(rawArtists: rawArtists)
+        artistDirectoryServerKey = origin.historyKey
+    }
+
+    func loadArtistPage(for artist: Artist) async throws -> Server.ArtistPageContent {
+        guard let server else { return Server.ArtistPageContent(artist: artist, albums: []) }
+        if artistDirectoryServerKey != server.historyKey {
+            _ = try? await loadArtistDirectory()
+        }
+        try Task.checkCancellation()
+        return try await server.artistPage(for: artist, directory: artistDirectory)
+    }
+
+    /// Loads an artist's discography and top songs concurrently so both render together without layout shift.
+    func loadArtistInitial(for artist: Artist, topSongsTimeout: TimeInterval = 2.5) async throws -> ArtistInitialContent {
+        guard let server else { return ArtistInitialContent(artist: artist, albums: [], topSongs: []) }
+        let originKey = server.historyKey
+        if artistDirectoryServerKey != originKey {
+            _ = try? await loadArtistDirectory()
+        }
+        try Task.checkCancellation()
+        let directory = artistDirectory
+        let canonical = directory.artist(id: artist.id) ?? artist
+        async let pageTask = server.artistPage(for: canonical, directory: directory)
+        async let topSongsTask = server.topSongs(for: canonical, timeout: topSongsTimeout)
+        let page = try await pageTask
+        let topSongs = await topSongsTask
+        try Task.checkCancellation()
+        return ArtistInitialContent(artist: page.artist, albums: page.albums, topSongs: topSongs)
+    }
+
+    /// Loads Home's primary sections concurrently so Recently Played, Recently Added, and Playlists appear together.
+    func loadHomeInitial() async -> HomeSnapshot {
+        guard let server else {
+            return HomeSnapshot(recentAlbums: [], newestAlbums: [], playlists: [], playlistsFailed: false,
+                                newestError: nil, historySignature: [], playlistRevision: playlistRevision)
+        }
+        let historySnapshot = history
+        let historySignature = Array(historySnapshot.prefix(48).map(\.id))
+        let currentPlaylistRevision = playlistRevision
+        async let recentTask = server.recentlyPlayedAlbums(from: historySnapshot)
+        async let newestTask: Result<[Album], Error> = {
+            do {
+                let reply = try await server.request("getAlbumList2", ["type": "newest", "size": "9"], timeout: 5)
+                return .success(reply.albumList2?.album ?? [])
+            } catch {
+                return .failure(error)
+            }
+        }()
+        async let playlistsTask: Result<[MusicPlaylist], Error> = {
+            do {
+                return .success(try await server.request("getPlaylists").playlists?.playlist ?? [])
+            } catch {
+                return .failure(error)
+            }
+        }()
+        let recent = await recentTask
+        let newestResult = await newestTask
+        let playlistsResult = await playlistsTask
+        let newestAlbums: [Album]
+        let newestError: String?
+        switch newestResult {
+        case .success(let items):
+            newestAlbums = items
+            newestError = nil
+        case .failure(let error):
+            newestAlbums = []
+            newestError = (error is CancellationError) ? nil : error.localizedDescription
+        }
+        let playlists: [MusicPlaylist]
+        let playlistsFailed: Bool
+        switch playlistsResult {
+        case .success(let items):
+            playlists = items
+            playlistsFailed = false
+        case .failure:
+            playlists = []
+            playlistsFailed = !Task.isCancelled
+        }
+        let snapshot = HomeSnapshot(
+            recentAlbums: recent,
+            newestAlbums: newestAlbums,
+            playlists: playlists,
+            playlistsFailed: playlistsFailed,
+            newestError: newestError,
+            historySignature: historySignature,
+            playlistRevision: currentPlaylistRevision
+        )
+        if !Task.isCancelled, self.server?.historyKey == server.historyKey {
+            cachedHome = snapshot
+            if !playlistsFailed { cachedPlaylists = playlists }
+        }
+        return snapshot
+    }
+
+    func cachedArtistPage(for artist: Artist) -> ArtistPageSnapshot? {
+        guard let server else { return nil }
+        let key = server.historyKey + "|" + artist.id
+        guard let entry = artistPageCache[key],
+              entry.loadedAt.duration(to: appClock.now) < Self.artistCacheTTL else { return nil }
+        return entry
+    }
+
+    func storeArtistPageSnapshot(_ snapshot: ArtistPageSnapshot, for artistID: String, serverKey: String? = nil) {
+        let activeKey = serverKey ?? server?.historyKey
+        guard let activeKey, server?.historyKey == activeKey else { return }
+        let key = activeKey + "|" + artistID
+        if artistPageCache[key] == nil, artistPageCache.count >= Self.artistCacheCapacity,
+           let oldest = artistPageCache.min(by: { $0.value.loadedAt < $1.value.loadedAt })?.key {
+            artistPageCache[oldest] = nil
+        }
+        artistPageCache[key] = snapshot
+    }
+
+    func updateCachedHome(recentAlbums: [Album]? = nil, newestAlbums: [Album]? = nil,
+                          playlists: [MusicPlaylist]? = nil, playlistsFailed: Bool? = nil,
+                          historySignature: [String]? = nil, playlistRevision: Int? = nil) {
+        guard server != nil else { return }
+        let current = cachedHome ?? HomeSnapshot(recentAlbums: [], newestAlbums: [], playlists: [], playlistsFailed: false,
+                                                 newestError: nil, historySignature: [], playlistRevision: -1)
+        cachedHome = HomeSnapshot(
+            recentAlbums: recentAlbums ?? current.recentAlbums,
+            newestAlbums: newestAlbums ?? current.newestAlbums,
+            playlists: playlists ?? current.playlists,
+            playlistsFailed: playlistsFailed ?? current.playlistsFailed,
+            newestError: current.newestError,
+            historySignature: historySignature ?? current.historySignature,
+            playlistRevision: playlistRevision ?? current.playlistRevision
+        )
+    }
+
+    func cacheAlbums(_ items: [Album]) { if server != nil { cachedAlbums = items } }
+    func cacheSongs(_ items: [Track]) { if server != nil { cachedSongs = items } }
+    func cachePlaylists(_ items: [MusicPlaylist]) { if server != nil { cachedPlaylists = items } }
+    func cacheGenres(_ items: [LibraryGenre]) { if server != nil { cachedGenres = items } }
+    func cacheDecades(_ items: [Int]) { if server != nil { cachedDecades = items } }
+    func cacheDirectories(_ items: [Artist]) { if server != nil { cachedDirectories = items } }
+    func cacheFavorites(_ items: [Track]) { if server != nil { cachedFavorites = items } }
+
+    private func clearPageCaches() {
+        artistPageCache.removeAll()
+        cachedHome = nil
+        cachedAlbums = nil
+        cachedSongs = nil
+        cachedPlaylists = nil
+        cachedGenres = nil
+        cachedDecades = nil
+        cachedDirectories = nil
+        cachedFavorites = nil
+    }
+
     func goBack() { guard let previous = backStack.popLast() else { return }; forwardStack.append(route); show(previous) }
     func goForward() { guard let next = forwardStack.popLast() else { return }; backStack.append(route); show(next) }
 
     func restore() async {
         guard !attemptedRestore else { return }
         attemptedRestore = true; restoring = true; readingSavedPassword = true
+        defer { readingSavedPassword = false; restoring = false }
         do {
             let saved = try await Task.detached { try SavedServer.read() }.value
             if server == nil { profile = saved }
         } catch {
             if server == nil { notice = error.localizedDescription }
         }
-        readingSavedPassword = false; restoring = false
-        if !Task.isCancelled { await reconnectSavedServer() }
+        readingSavedPassword = false
+        guard !Task.isCancelled, let profile, server == nil else { return }
+        await reconnectProfile(profile)
     }
 
     func reconnectSavedServer() async {
         guard let profile, server == nil, !restoring else { return }
         restoring = true; notice = nil
         defer { restoring = false }
+        await reconnectProfile(profile)
+    }
+
+    private func reconnectProfile(_ profile: Server) async {
+        notice = nil
         do {
             let ping = try await profile.pingForReconnect(clock: appClock)
             try Task.checkCancellation()
@@ -1006,7 +1313,7 @@ import SwiftUI
 
     func disconnect() {
         guard server != nil, !outputBusy else { return }
-        server = nil; serverName = nil; clearHomeReleases()
+        server = nil; serverName = nil; clearHomeReleases(); clearArtistDirectory(); clearPageCaches()
         history = []; favoriteOverrides = [:]; ratingOverrides = [:]
         clearRemotePlayback(); resetNavigation(); revision += 1
     }
@@ -1015,11 +1322,17 @@ import SwiftUI
         if server != nil { clearRemotePlayback(); resetNavigation() }
         serverName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         if serverName?.isEmpty == true { serverName = nil }
-        server = candidate; clearHomeReleases()
-        history = UserDefaults.standard.data(forKey: candidate.historyKey)
-            .flatMap { try? JSONDecoder().decode([Track].self, from: $0) } ?? []
+        server = candidate; clearHomeReleases(); clearArtistDirectory(); clearPageCaches()
+        history = settings.history(forServerKey: candidate.historyKey)
         favoriteOverrides = [:]; ratingOverrides = [:]; notice = nil
         restorePlaybackCheckpoint(); revision += 1
+    }
+
+    private func clearArtistDirectory() {
+        artistDirectoryTask?.task.cancel()
+        artistDirectoryTask = nil
+        artistDirectoryServerKey = nil
+        artistDirectory = .empty
     }
 
     private func clearHomeReleases() {
@@ -1027,11 +1340,12 @@ import SwiftUI
         checkingHomeReleases = false; homeReleasesIncomplete = false; homeReleaseProgress = nil
     }
 
-    func loadHomeReleases(refresh: Bool = false, defaults: UserDefaults = .standard,
+    func loadHomeReleases(refresh: Bool = false, settings overrideSettings: Settings? = nil,
                           lookup: @escaping ReleaseLookup = { artists, server, albums in
         try await ReleaseCatalog.shared.recentReleases(for: artists, on: server, ownedAlbums: albums)
     }) async {
         guard let server, !checkingHomeReleases else { return }
+        let store = overrideSettings ?? self.settings
         let scan = UUID()
         homeReleaseScan = scan; checkingHomeReleases = true
         homeReleasesIncomplete = false; homeReleaseProgress = nil
@@ -1042,8 +1356,7 @@ import SwiftUI
             }
         }
 
-        let cacheKey = "new-release-albums:" + server.historyKey
-        let cached = defaults.data(forKey: cacheKey).flatMap { try? JSONDecoder().decode(ReleaseSnapshot.self, from: $0) }
+        let cached = store.releaseSnapshot(ReleaseSnapshot.self, forServerKey: server.historyKey)
         let savedReleases = cached?.releases.filter { $0.date.isRecent() } ?? []
         if homeReleases.isEmpty { homeReleases = HomeRelease.merge(albums: [], catalog: savedReleases) }
 
@@ -1057,7 +1370,9 @@ import SwiftUI
             return
         }
         guard homeReleaseScan == scan, !Task.isCancelled else { return }
-        let artists = (reply.artists?.index?.flatMap(\.artist) ?? []).filter {
+        let rawArtists = reply.artists?.index?.flatMap(\.artist) ?? []
+        updateArtistDirectory(with: rawArtists, for: server)
+        let artists = rawArtists.filter {
             let name = ReleaseCatalog.normalizedName($0.name)
             return !name.isEmpty && name != "various artists" && name != "[unknown]"
         }
@@ -1098,12 +1413,10 @@ import SwiftUI
             let snapshot = ReleaseSnapshot(artists: artistKeys, savedAt: .now,
                 releases: visible.filter { seen.insert($0.id).inserted },
                 progress: remaining.isEmpty ? nil : .init(remaining: remaining, matches: releases))
-            let defaultsBox = UncheckedSendableBox(defaults)
-            await withCheckedContinuation { continuation in
-                persistenceQueue.async {
-                    if let data = try? JSONEncoder().encode(snapshot) { defaultsBox.value.set(data, forKey: cacheKey) }
-                    continuation.resume()
-                }
+            if let data = await Task.detached(priority: .utility, operation: {
+                try? JSONEncoder().encode(snapshot)
+            }).value {
+                store.setReleaseSnapshotData(data, forServerKey: server.historyKey)
             }
         }
 
@@ -1172,7 +1485,10 @@ import SwiftUI
             throw MusicError(message: "Reconnect to the playlist’s music server.")
         }
         try await server.savePlaylist(name, tracks: tracks)
-        if self.server?.historyKey == server.historyKey { playlistRevision += 1 }
+        if self.server?.historyKey == server.historyKey {
+            cachedPlaylists = nil
+            playlistRevision += 1
+        }
     }
 
     func addToPlaylist(_ track: Track, playlist: MusicPlaylist) async throws {
@@ -1183,14 +1499,20 @@ import SwiftUI
             URLQueryItem(name: "playlistId", value: playlist.id),
             URLQueryItem(name: "songIdToAdd", value: track.id)
         ])
-        if self.server?.historyKey == server.historyKey { playlistRevision += 1 }
+        if self.server?.historyKey == server.historyKey {
+            cachedPlaylists = nil
+            playlistRevision += 1
+        }
     }
 
     func setFavorite(_ track: Track, to value: Bool) async {
         let previous = favoriteOverrides[track.id]
         await annotate(track, endpoint: value ? "star" : "unstar", parameters: ["id": track.id],
                        optimistic: { favoriteOverrides[track.id] = value },
-                       update: { favoriteRevision += 1 },
+                       update: {
+                           cachedFavorites = nil
+                           favoriteRevision += 1
+                       },
                        revert: { favoriteOverrides[track.id] = previous })
     }
 
@@ -1219,6 +1541,9 @@ import SwiftUI
     }
 
     #if TEACUP_TEST
+    var ownedMacPlayersForTesting: [AVPlayer] {
+        [player] + (macUpcoming?.overlap.map { [$0] } ?? [])
+    }
     func beginDeferredSyncForTesting() -> PlaybackToken {
         let token = playback.allocateToken(); dispatch(.beginSyncNext(commandToken: token)); return token
     }
@@ -1228,7 +1553,8 @@ import SwiftUI
         let token = playback.allocateToken()
         playback.phase = .starting(.init(token: token, entry: entry, resumeAt: 0, length: length, waking: false))
         dlna.wakeLock.update(casting: playback.holdsWakeLock)
-        dispatch(.startConfirmed(token: token, stream: started.stream, sample: started.sample, resumed: started.resumed))
+        dispatch(.startConfirmed(token: token, stream: started.stream, sample: started.sample,
+                                 resumed: started.resumed, streamOffset: started.streamOffset))
         if case .active(var s) = playback.phase { s.length = length; playback.phase = .active(s) }
     }
     @discardableResult
@@ -1239,8 +1565,6 @@ import SwiftUI
     }
     #endif
 }
-
-typealias TeacupPlaybackRequest = PlaybackRequest
 
 func clock(_ time: Double?) -> String {
     guard let time, time.isFinite, time >= 0 else { return "–:––" }

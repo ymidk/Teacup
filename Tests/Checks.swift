@@ -1,6 +1,8 @@
+import AVFoundation
 import Darwin
 import Foundation
 import MediaPlayer
+import MediaToolbox
 import os
 
 struct CheckFailure: LocalizedError {
@@ -14,14 +16,27 @@ struct CheckTimeout: LocalizedError {
     var errorDescription: String? { "Check '\(name)' timed out after \(timeout)." }
 }
 
-struct CheckCase {
+struct CheckCase: Sendable {
     let name: String
     let timeout: Duration
-    let run: @MainActor () async throws -> Void
+    let parallel: Bool
+    let lane: String?
+    let run: @Sendable () async throws -> Void
 
     init(_ name: String, timeout: Duration = .seconds(15), _ run: @escaping @MainActor () async throws -> Void) {
         self.name = name
         self.timeout = timeout
+        self.parallel = false
+        self.lane = nil
+        self.run = { try await run() }
+    }
+
+    init(parallel name: String, lane: String? = nil, timeout: Duration = .seconds(15),
+         _ run: @escaping @Sendable () async throws -> Void) {
+        self.name = name
+        self.timeout = timeout
+        self.parallel = true
+        self.lane = lane
         self.run = run
     }
 }
@@ -171,10 +186,10 @@ func release(_ origin: URL, route: String) async throws {
 }
 
 @main struct Checks {
-    @MainActor static func runWithTimeout(_ check: CheckCase) async throws {
-        let work = Task { @MainActor in
-            try await check.run()
-        }
+    static func runWithTimeout(_ check: CheckCase) async throws {
+        let work = check.parallel
+            ? Task.detached { try await check.run() }
+            : Task { @MainActor in try await check.run() }
         let settled = OSAllocatedUnfairLock(initialState: false)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let finish: @Sendable (Result<Void, Error>) -> Void = { result in
@@ -210,16 +225,17 @@ func release(_ origin: URL, route: String) async throws {
         setvbuf(stdout, nil, _IOLBF, 0)
         let origin = URL(string: CommandLine.arguments[1])!
         let checks: [CheckCase] = [
-            CheckCase("testClockChecks") { try await testClockChecks() },
-            CheckCase("connectionChecks") { try connectionChecks() },
-            CheckCase("metadataChecks") { try metadataChecks() },
-            CheckCase("automaticDropoutChecks") { try automaticDropoutChecks() },
+            CheckCase(parallel: "testClockChecks") { try await testClockChecks() },
+            CheckCase("settingsChecks") { try settingsChecks() },
+            CheckCase(parallel: "connectionChecks") { try connectionChecks() },
+            CheckCase(parallel: "metadataChecks") { try metadataChecks() },
+            CheckCase(parallel: "automaticDropoutChecks") { try automaticDropoutChecks() },
             CheckCase("castWakeLockChecks") { try await castWakeLockChecks() },
             CheckCase("listeningChecks") { try await listeningChecks(origin) },
-            CheckCase("autoplayChecks") { try autoplayChecks() },
+            CheckCase(parallel: "autoplayChecks") { try autoplayChecks() },
             CheckCase("autoplayLibraryCheck") { try await autoplayLibraryCheck(origin) },
-            CheckCase("relayChecks") { try await relayChecks() },
-            CheckCase("relayHandoffBackpressureCheck") { try await relayHandoffBackpressureCheck(origin) },
+            CheckCase(parallel: "relayChecks") { try await relayChecks() },
+            CheckCase(parallel: "relayHandoffBackpressureCheck") { try await relayHandoffBackpressureCheck(origin) },
             CheckCase("recoveryChecks") { try await recoveryChecks(origin) },
             CheckCase("replacementCheck") { try await replacementCheck(origin) },
             CheckCase("handoffCheck(playing: true)") { try await handoffCheck(origin, playing: true) },
@@ -235,16 +251,37 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("endClockResetCheck") { try await endClockResetCheck(origin) },
             CheckCase("pausedQueueRestoreCheck") { try await pausedQueueRestoreCheck(origin) },
             CheckCase("macPlaybackRetryCheck") { try await macPlaybackRetryCheck(origin) },
-            CheckCase("waveformCheck") { try await waveformCheck(origin) },
-            CheckCase("bufferedWaveformCheck") { try await bufferedWaveformCheck(origin) },
+            CheckCase("outputSwitchingIntegrationCheck") { try await outputSwitchingIntegrationCheck(origin) },
+            CheckCase("dlnaLocalSilenceCheck") { try await dlnaLocalSilenceCheck(origin) },
+            CheckCase("macTestAudioMutedCheck") { try await macTestAudioMutedCheck() },
+            CheckCase("dlnaSilentStallFrozenPlayingCheck") { try await dlnaSilentStallFrozenPlayingCheck(origin) },
+            CheckCase("dlnaSilentStallTransferTimeoutCheck") { try await dlnaSilentStallTransferTimeoutCheck(origin) },
+            CheckCase("dlnaSilentStallStoppedCheck") { try await dlnaSilentStallStoppedCheck(origin) },
+            CheckCase("dlnaDelayedNextArmCheck") { try await dlnaDelayedNextArmCheck(origin) },
+            CheckCase(parallel: "flacOffsetSliceCheck") { try await flacOffsetSliceCheck() },
+            CheckCase("dlnaOffsetResumeCheck") { try await dlnaOffsetResumeCheck(origin) },
+            CheckCase(parallel: "equalizerTapSafetyCheck") { try equalizerTapSafetyCheck() },
+            CheckCase(parallel: "collaborationCreditsCheck") { try collaborationCreditsCheck() },
+            CheckCase(parallel: "collaborationLyricsCheck") { try await collaborationLyricsCheck() },
+            CheckCase("libraryCollaborationSplitCheck") { try await libraryCollaborationSplitCheck(origin) },
+            CheckCase("coordinatedArtistLoadingCheck") { try await coordinatedArtistLoadingCheck(origin) },
+            CheckCase("coordinatedHomeLoadingCheck") { try await coordinatedHomeLoadingCheck(origin) },
+            CheckCase("catalogPageLoaderCoalescingCheck") { try await catalogPageLoaderCoalescingCheck() },
+            CheckCase("synchronousCachesCheck") { try await synchronousCachesCheck(origin) },
+            CheckCase("connectionKeyboardCheck") { try connectionKeyboardCheck() },
+            CheckCase(parallel: "artistDirectoryUnitAndPropertyChecks") { try artistDirectoryUnitAndPropertyChecks() },
+            CheckCase(parallel: "sliderFocusVisualCheck") { try sliderFocusVisualCheck() },
+            CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
+            CheckCase(parallel: "bufferedWaveformCheck", lane: "waveform") { try await bufferedWaveformCheck(origin) },
             CheckCase("denonWakeCheck") { try await denonWakeCheck(origin) },
+            CheckCase("denonWakeDroppedStreamCheck") { try await denonWakeDroppedStreamCheck(origin) },
             CheckCase("releaseResumeCheck") { try await releaseResumeCheck(origin) },
-            CheckCase("invariantPlaybackQueueChecks") { try InvariantChecks.playbackQueueChecks() },
-            CheckCase("invariantReleaseDateChecks") { try InvariantChecks.releaseDateChecks() },
-            CheckCase("invariantListenTrackerChecks") { try InvariantChecks.listenTrackerChecks() },
-            CheckCase("invariantByteSpanChecks") { try InvariantChecks.byteSpanChecks() },
-            CheckCase("invariantRemoteAudioRangesChecks") { try await InvariantChecks.remoteAudioRangesChecks() },
-            CheckCase("invariantDLNARelayChecks") { try await InvariantChecks.dlnaRelayChecks() },
+            CheckCase(parallel: "invariantPlaybackQueueChecks") { try InvariantChecks.playbackQueueChecks() },
+            CheckCase(parallel: "invariantReleaseDateChecks") { try InvariantChecks.releaseDateChecks() },
+            CheckCase(parallel: "invariantListenTrackerChecks") { try InvariantChecks.listenTrackerChecks() },
+            CheckCase(parallel: "invariantByteSpanChecks") { try InvariantChecks.byteSpanChecks() },
+            CheckCase(parallel: "invariantRemoteAudioRangesChecks") { try await InvariantChecks.remoteAudioRangesChecks() },
+            CheckCase(parallel: "invariantDLNARelayChecks") { try await InvariantChecks.dlnaRelayChecks() },
             CheckCase("invariantDLNAPlaybackSessionChecks") { try await InvariantChecks.dlnaPlaybackSessionChecks(origin) },
             CheckCase("invariantLibraryPlaybackStateChecks") { try await InvariantChecks.libraryPlaybackStateChecks(origin) },
         ] + PlaybackMachineChecks.all + regressionPropertyChecks
@@ -259,10 +296,59 @@ func release(_ origin: URL, route: String) async throws {
             exit(1)
         }
 
+        let freeParallel = selected.filter { $0.parallel && $0.lane == nil }
+        let lanedParallel = Dictionary(grouping: selected.filter { $0.parallel && $0.lane != nil }) { $0.lane! }
+        let sequentialChecks = selected.filter { !$0.parallel }
         var passed = 0
         var failures: [(name: String, message: String)] = []
         let suiteStart = ContinuousClock.now
-        for check in selected {
+
+        let parallelTask = Task.detached { () -> (Int, [(String, String)]) in
+            await withTaskGroup(of: [(String, Int64, String?)].self) { group in
+                for check in freeParallel {
+                    group.addTask {
+                        let start = ContinuousClock.now
+                        do {
+                            try await runWithTimeout(check)
+                            return [(check.name, durationMillis(start.duration(to: .now)), nil)]
+                        } catch {
+                            return [(check.name, durationMillis(start.duration(to: .now)), error.localizedDescription)]
+                        }
+                    }
+                }
+                for laneChecks in lanedParallel.values {
+                    group.addTask {
+                        var results: [(String, Int64, String?)] = []
+                        for check in laneChecks {
+                            let start = ContinuousClock.now
+                            do {
+                                try await runWithTimeout(check)
+                                results.append((check.name, durationMillis(start.duration(to: .now)), nil))
+                            } catch {
+                                results.append((check.name, durationMillis(start.duration(to: .now)), error.localizedDescription))
+                            }
+                        }
+                        return results
+                    }
+                }
+                var ok = 0
+                var failed: [(String, String)] = []
+                for await batch in group {
+                    for (name, ms, error) in batch {
+                        if let error {
+                            failed.append((name, error))
+                            print("FAIL [\(name)] (\(ms)ms): \(error)")
+                        } else {
+                            ok += 1
+                            print("PASS [\(name)] (\(ms)ms)")
+                        }
+                    }
+                }
+                return (ok, failed)
+            }
+        }
+
+        for check in sequentialChecks {
             let checkStart = ContinuousClock.now
             do {
                 try await runWithTimeout(check)
@@ -276,6 +362,9 @@ func release(_ origin: URL, route: String) async throws {
                 print("FAIL [\(check.name)] (\(ms)ms): \(message)")
             }
         }
+        let (parallelPassed, parallelFailures) = await parallelTask.value
+        passed += parallelPassed
+        failures += parallelFailures
         let totalMs = durationMillis(suiteStart.duration(to: .now))
         print("Summary: \(passed) passed, \(failures.count) failed out of \(selected.count) checks in \(totalMs)ms.")
         if !failures.isEmpty {
@@ -360,6 +449,140 @@ func release(_ origin: URL, route: String) async throws {
                         .contains(where: { $0.kind == .systemSleep }),
                     "A stall across system sleep should name the sleep and keep it in the report.")
         print("Automatic dropout reports preserve active-stream stalls and stay bounded.")
+    }
+
+    @MainActor static func settingsChecks() throws {
+        let suiteName = "local.teacup.settings-check.\(UUID().uuidString)"
+        let legacySuiteName = "local.teacup.settings-legacy.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName),
+              let legacyDefaults = UserDefaults(suiteName: legacySuiteName) else {
+            throw CheckFailure("Could not allocate test UserDefaults suites.")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        legacyDefaults.removePersistentDomain(forName: legacySuiteName)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            legacyDefaults.removePersistentDomain(forName: legacySuiteName)
+        }
+
+        let settings = Settings(defaults: defaults)
+        // 1. Defaults on an empty store.
+        try require(settings.autoplayEnabled == true, "autoplayEnabled default must be true.")
+        try require(settings.replayGainEnabled == false, "replayGainEnabled default must be false.")
+        try require(settings.reportsPlays == true, "reportsPlays default must be true.")
+        try require(settings.macTransition == .gapless, "macTransition default must be .gapless.")
+        try require(settings.equalizerEnabled == false, "equalizerEnabled default must be false.")
+        try require(settings.equalizerGains == [0, 0, 0, 0, 0], "equalizerGains default must be 5 zeros.")
+        try require(settings.crossfadeSeconds == 4, "crossfadeSeconds default must be 4.")
+        try require(settings.selectedOutputID == nil, "selectedOutputID default must be nil.")
+        try require(settings.selectedOutputAddress == nil, "selectedOutputAddress default must be nil.")
+        try require(settings.knownOutputAddresses.isEmpty, "knownOutputAddresses default must be empty.")
+        try require(settings.expandedPlayerPanel == "lyrics", "expandedPlayerPanel default must be lyrics.")
+        try require(settings.localLibrary.isEmpty, "localLibrary default must be empty.")
+        try require(settings.playbackCheckpoint == nil, "playbackCheckpoint default must be nil.")
+        try require(settings.history(forServerKey: "server-history-abc").isEmpty, "history default must be empty.")
+        try require(!settings.keychainMigrated(account: "selected-server"), "keychainMigrated default must be false.")
+
+        // 2. Round-trip every typed property.
+        let sampleTrack = Track(id: "t1", title: "Tea", artist: "Cup", duration: 180)
+        var queue = PlaybackQueue()
+        queue.replace(with: [sampleTrack], startingAt: 0, shuffle: false)
+        let checkpoint = PlaybackCheckpoint(queue: queue, serverID: "server-history-abc", position: 42.5,
+                                            repeatMode: .all, shuffle: true)
+        let outputURL = URL(string: "http://192.168.1.50:8080/description.xml")!
+
+        settings.autoplayEnabled = false
+        settings.replayGainEnabled = true
+        settings.reportsPlays = false
+        settings.macTransition = .crossfade
+        settings.equalizerEnabled = true
+        settings.equalizerGains = [3, 1, 0, -2, 4]
+        settings.crossfadeSeconds = 7.5
+        settings.selectedOutputID = "uuid-denon"
+        settings.selectedOutputAddress = outputURL
+        settings.knownOutputAddresses = ["uuid-denon": outputURL.absoluteString]
+        settings.expandedPlayerPanel = "queue"
+        settings.localLibrary = [sampleTrack]
+        settings.playbackCheckpoint = checkpoint
+        settings.setHistory([sampleTrack], forServerKey: "server-history-abc")
+        struct CacheProbe: Codable, Equatable { let tag: String }
+        settings.setReleaseSnapshotData(try JSONEncoder().encode(CacheProbe(tag: "v1")), forServerKey: "server-history-abc")
+        settings.setKeychainMigrated(account: "selected-server")
+
+        let reloaded = Settings(defaults: defaults)
+        try require(reloaded.autoplayEnabled == false, "autoplayEnabled did not round-trip.")
+        try require(reloaded.replayGainEnabled == true, "replayGainEnabled did not round-trip.")
+        try require(reloaded.reportsPlays == false, "reportsPlays did not round-trip.")
+        try require(reloaded.macTransition == .crossfade, "macTransition did not round-trip.")
+        try require(reloaded.equalizerEnabled == true, "equalizerEnabled did not round-trip.")
+        try require(reloaded.equalizerGains == [3, 1, 0, -2, 4], "equalizerGains did not round-trip.")
+        try require(reloaded.crossfadeSeconds == 7.5, "crossfadeSeconds did not round-trip.")
+        try require(reloaded.selectedOutputID == "uuid-denon", "selectedOutputID did not round-trip.")
+        try require(reloaded.selectedOutputAddress == outputURL, "selectedOutputAddress did not round-trip.")
+        try require(reloaded.knownOutputAddresses == ["uuid-denon": outputURL.absoluteString], "knownOutputAddresses did not round-trip.")
+        try require(reloaded.expandedPlayerPanel == "queue", "expandedPlayerPanel did not round-trip.")
+        try require(reloaded.localLibrary.map(\.id) == ["t1"], "localLibrary did not round-trip.")
+        try require(reloaded.playbackCheckpoint?.position == 42.5 && reloaded.playbackCheckpoint?.repeatMode == .all
+                    && reloaded.playbackCheckpoint?.shuffle == true
+                    && reloaded.playbackCheckpoint?.queue.entries.map(\.track.id) == ["t1"],
+                    "playbackCheckpoint did not round-trip.")
+        try require(reloaded.history(forServerKey: "server-history-abc").map(\.id) == ["t1"], "history did not round-trip.")
+        try require(reloaded.releaseSnapshot(CacheProbe.self, forServerKey: "server-history-abc") == CacheProbe(tag: "v1"),
+                    "releaseSnapshot did not round-trip.")
+        try require(reloaded.keychainMigrated(account: "selected-server"), "keychainMigrated did not round-trip.")
+
+        // 3. Exact legacy raw keys & stored formats written by pre-refactor code are read accurately.
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults.set(false, forKey: "autoplay-enabled")
+        defaults.set(true, forKey: "mac-replay-gain")
+        defaults.set(false, forKey: "report-plays")
+        defaults.set("Standard", forKey: "mac-transition")
+        defaults.set(true, forKey: "equalizer-enabled")
+        defaults.set([5.0, 3.0, 0.0, 0.0, 0.0], forKey: "equalizer-bands")
+        defaults.set(9.0, forKey: "mac-crossfade")
+        defaults.set("legacy-dlna-id", forKey: "selected-dlna-output")
+        defaults.set(outputURL, forKey: "selected-dlna-description")
+        defaults.set(["legacy-dlna-id": outputURL.absoluteString], forKey: "known-dlna-output-addresses")
+        defaults.set("equalizer", forKey: "expanded-player-panel")
+        defaults.set(try JSONEncoder().encode([sampleTrack]), forKey: "local-library")
+        defaults.set(try JSONEncoder().encode(checkpoint), forKey: "playback-checkpoint")
+        defaults.set(try JSONEncoder().encode([sampleTrack]), forKey: "server-history-legacy")
+        defaults.set(try JSONEncoder().encode(CacheProbe(tag: "old")), forKey: "new-release-albums:server-history-legacy")
+        defaults.set(true, forKey: "teacup-migrated-keychain:other-servers")
+
+        let fromLegacy = Settings(defaults: defaults)
+        try require(fromLegacy.autoplayEnabled == false, "Legacy autoplay-enabled key mismatch.")
+        try require(fromLegacy.replayGainEnabled == true, "Legacy mac-replay-gain key mismatch.")
+        try require(fromLegacy.reportsPlays == false, "Legacy report-plays key mismatch.")
+        try require(fromLegacy.macTransition == .standard, "Legacy mac-transition key mismatch.")
+        try require(fromLegacy.equalizerEnabled == true, "Legacy equalizer-enabled key mismatch.")
+        try require(fromLegacy.equalizerGains == [5, 3, 0, 0, 0], "Legacy equalizer-bands key mismatch.")
+        try require(fromLegacy.crossfadeSeconds == 9.0, "Legacy mac-crossfade key mismatch.")
+        try require(fromLegacy.selectedOutputID == "legacy-dlna-id", "Legacy selected-dlna-output key mismatch.")
+        try require(fromLegacy.selectedOutputAddress == outputURL, "Legacy selected-dlna-description key mismatch.")
+        try require(fromLegacy.knownOutputAddresses["legacy-dlna-id"] == outputURL.absoluteString,
+                    "Legacy known-dlna-output-addresses key mismatch.")
+        try require(fromLegacy.expandedPlayerPanel == "equalizer", "Legacy expanded-player-panel key mismatch.")
+        try require(fromLegacy.localLibrary.map(\.id) == ["t1"], "Legacy local-library key mismatch.")
+        try require(fromLegacy.playbackCheckpoint?.position == 42.5, "Legacy playback-checkpoint key mismatch.")
+        try require(fromLegacy.history(forServerKey: "server-history-legacy").map(\.id) == ["t1"],
+                    "Legacy server-history key mismatch.")
+        try require(fromLegacy.releaseSnapshot(CacheProbe.self, forServerKey: "server-history-legacy") == CacheProbe(tag: "old"),
+                    "Legacy new-release-albums key mismatch.")
+        try require(fromLegacy.keychainMigrated(account: "other-servers"), "Legacy keychain migration flag mismatch.")
+
+        // 4. Malformed equalizer-bands length falls back cleanly to 5 zeros, and legacy domain migration preserves existing keys.
+        defaults.set([1.0, 2.0], forKey: "equalizer-bands")
+        try require(fromLegacy.equalizerGains == [0, 0, 0, 0, 0], "Wrong equalizer band count must fall back to flat.")
+
+        legacyDefaults.set(true, forKey: "mac-replay-gain")
+        legacyDefaults.set(6.0, forKey: "mac-crossfade")
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults.set(8.0, forKey: "mac-crossfade")
+        fromLegacy.migrateLegacyDefaults(from: legacySuiteName)
+        try require(fromLegacy.replayGainEnabled == true && fromLegacy.crossfadeSeconds == 8.0
+                    && defaults.bool(forKey: "teacup-migrated-defaults"),
+                    "Legacy defaults migration must copy missing keys without overwriting existing ones.")
     }
 
     static func listeningChecks(_ origin: URL) async throws {
@@ -605,6 +828,7 @@ func release(_ origin: URL, route: String) async throws {
         let nextLoads: Int
         let pauses: Int
         let polls: Int
+        let seeks: Int
     }
 
     static func counts(_ origin: URL, route: String) async throws -> Counts {
@@ -612,26 +836,38 @@ func release(_ origin: URL, route: String) async throws {
         return try JSONDecoder().decode(Counts.self, from: body)
     }
 
-    @MainActor static func recoveryChecks(_ origin: URL) async throws {
+    @MainActor private static func runRecoveryRoute(
+        _ origin: URL, resource: DLNAResource, route: String, loads: Int, plays: Int
+    ) async throws {
+        let clock = TestClock()
+        let device = try await renderer(origin, route: route)
+        let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1", clock: clock)
+        defer { relay.stop() }
+        let stream = try await relay.start()
+        let sample = try await driveTask(clock, origin: origin, route: route) {
+            try await device.startAfterDenonWake(stream, mime: resource.mime, title: "Fixture", artist: nil,
+                relay: relay, wokeAt: clock.now.advanced(by: .seconds(-15)),
+                commandTimeout: 0.2, clock: clock, didSubmit: {})
+        }
+        let count = try await counts(origin, route: route)
+        try require(sample.belongs(to: stream) && (sample.position ?? 0) > 0,
+                    "Recovery must verify advancing position for the chosen stream.")
+        try require(count.loads == loads && count.plays == plays && !count.playedOld,
+                    "Unexpected commands or the wrong stream played in \(route).")
+        print("Receiver recovery passed:", route)
+    }
+
+    static func recoveryChecks(_ origin: URL) async throws {
         let file = URL(fileURLWithPath: CommandLine.arguments[2])
         let resource = DLNAResource(source: file, contentType: "audio/flac", suffix: "flac")
-        for (route, loads, plays) in [("missing-uri", 2, 1), ("missing-play", 1, 2), ("lost-reply", 1, 1)] {
-            let clock = TestClock()
-            let device = try await renderer(origin, route: route)
-            let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1", clock: clock)
-            defer { relay.stop() }
-            let stream = try await relay.start()
-            let sample = try await driveTask(clock, origin: origin, route: route) {
-                try await device.startAfterDenonWake(stream, mime: resource.mime, title: "Fixture", artist: nil,
-                    relay: relay, wokeAt: clock.now.advanced(by: .seconds(-15)),
-                    commandTimeout: 0.2, clock: clock, didSubmit: {})
+        let cases: [(String, Int, Int)] = [("missing-uri", 2, 1), ("missing-play", 1, 2), ("lost-reply", 1, 1)]
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for (route, loads, plays) in cases {
+                group.addTask {
+                    try await runRecoveryRoute(origin, resource: resource, route: route, loads: loads, plays: plays)
+                }
             }
-            let count = try await counts(origin, route: route)
-            try require(sample.belongs(to: stream) && (sample.position ?? 0) > 0,
-                        "Recovery must verify advancing position for the chosen stream.")
-            try require(count.loads == loads && count.plays == plays && !count.playedOld,
-                        "Unexpected commands or the wrong stream played in \(route).")
-            print("Receiver recovery passed:", route)
+            try await group.waitForAll()
         }
     }
 
@@ -1046,7 +1282,7 @@ func release(_ origin: URL, route: String) async throws {
         let checkpoint = PlaybackCheckpoint(queue: queue, serverID: server.historyKey, position: 39,
                                             repeatMode: .one, shuffle: true)
         defaults.set(try JSONEncoder().encode(checkpoint), forKey: PlaybackCheckpoint.key)
-        let library = Library(checkpointDefaults: defaults)
+        let library = Library(settings: Settings(defaults: defaults), persistsCheckpoint: true)
         try await library.connect(otherServer, remember: false)
         try require(library.queue.isEmpty && !library.playing && library.macAudioPlayer.currentItem == nil,
                     "An account change must not expose a different account’s queue.")
@@ -1060,7 +1296,7 @@ func release(_ origin: URL, route: String) async throws {
         try require(library.shuffleEnabled && automatic?.id == queue.entries[1].id && manual?.id == queue.entries[2].id,
                     "Repeat-one must repeat the same entry automatically while manual Next advances.")
         library.seek(27)
-        let reopened = Library(checkpointDefaults: defaults)
+        let reopened = Library(settings: Settings(defaults: defaults), persistsCheckpoint: true)
         try await reopened.connect(server, remember: false)
         try require(reopened.position == 27 && !reopened.playing && reopened.macAudioPlayer.currentItem == nil,
                     "A manual seek in the restored queue must save the new paused position.")
@@ -1081,6 +1317,1153 @@ func release(_ origin: URL, route: String) async throws {
         try require(library.macAudioPlayer.currentItem != nil && library.macAudioPlayer.currentItem !== failedItem,
                     "Play after failure must create a fresh audio item.")
         print("Mac playback retries a failed audio item.")
+    }
+
+    @MainActor static func outputSwitchingIntegrationCheck(_ origin: URL) async throws {
+        let suiteName = "local.teacup.output-switch-fixture"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw CheckFailure("No fixture preferences available.")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let route = "switch-loop"
+        let clock = TestClock()
+        let receiver = try await renderer(origin, route: route)
+        let library = Library(settings: Settings(defaults: defaults), clock: clock)
+        defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        let track = Track(id: flac.absoluteString, title: "Switch Loop Track", duration: 27)
+        library.files = [track]
+        library.addDiscoveredOutput(receiver)
+
+        // 1. Mac -> DLNA -> Mac -> DLNA -> Mac settled cycle
+        library.play([track])
+        let mac1 = try await waitUntil(timeout: .seconds(4)) {
+            library.playing && library.macAudioPlayer.timeControlStatus != .paused
+        }
+        try require(mac1 && library.renderer == nil, "Track must start playing on Mac.")
+
+        // Mac -> DLNA (1st)
+        library.selectOutput(receiver)
+        let dlna1 = try await drive(clock, origin: origin, route: route) {
+            library.renderer == receiver && library.playing && !library.outputBusy
+        }
+        try require(dlna1 && library.player.items().isEmpty && library.macAudioPlayer.rate == 0,
+                    "Mac -> DLNA (1st) must play on DLNA and stop Mac audio.")
+
+        // DLNA -> Mac (1st)
+        library.selectOutput(nil)
+        let mac2 = try await drive(clock, origin: origin, route: route) {
+            library.renderer == nil && !library.outputBusy
+        }
+        try require(mac2 && library.playing && library.macAudioPlayer.rate > 0,
+                    "DLNA -> Mac (1st) must continue playing on Mac.")
+
+        // Advance virtual clock >8s on Mac (simulating normal listening / AirPlay playback before switching back to DLNA).
+        // Bug 2 / Bug 1: stale outputVerifiedAt must NOT silently drop a click on a verified receiver!
+        await clock.advance(by: .seconds(10))
+        library.selectOutput(receiver)
+        let dlna2 = try await drive(clock, origin: origin, route: route) {
+            library.renderer == receiver && library.playing && !library.outputBusy
+        }
+        try require(dlna2 && library.player.items().isEmpty && library.macAudioPlayer.rate == 0,
+                    "Mac/AirPlay -> DLNA after >8s must switch to DLNA and stop local Mac playback.")
+
+        // DLNA -> Mac (2nd)
+        library.selectOutput(nil)
+        let mac3 = try await drive(clock, origin: origin, route: route) {
+            library.renderer == nil && !library.outputBusy
+        }
+        try require(mac3 && library.playing && library.macAudioPlayer.rate > 0,
+                    "DLNA -> Mac (2nd) must continue playing on Mac.")
+
+        // 2. Bug 1: Switching Mac -> DLNA (while still starting / preparingCast) -> Mac must preserve playing state!
+        library.selectOutput(receiver)
+        try require(library.preparingCast && library.renderer == receiver, "DLNA should be starting.")
+        try require(library.player.items().isEmpty && library.macAudioPlayer.rate == 0,
+                    "Local Mac player must be stopped and empty as soon as DLNA starts.")
+        library.selectOutput(nil)
+        let macAfterStartingCancel = try await drive(clock, origin: origin, route: route) {
+            library.renderer == nil && !library.outputBusy
+        }
+        try require(macAfterStartingCancel && library.playing && library.macAudioPlayer.rate > 0,
+                    "Switching DLNA (while starting) -> Mac must keep playback playing on Mac.")
+
+        print("Output switching Mac <-> DLNA loop and mid-start switch preserved playback.")
+    }
+
+    @MainActor static func dlnaLocalSilenceCheck(_ origin: URL) async throws {
+        let suiteName = "local.teacup.dlna-silence-fixture"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw CheckFailure("No fixture preferences available.")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        let first = Track(id: flac.absoluteString, title: "FLAC One", duration: 30)
+        let second = Track(id: flac.absoluteString + "#2", title: "FLAC Two", duration: 30)
+
+        // Start on Mac with 2-track gapless queue, then switch to DLNA and play across natural track end.
+        let route = "end-clock-reset-silence"
+        let clock = TestClock()
+        let receiver = try await renderer(origin, route: route)
+        let library = Library(settings: Settings(defaults: defaults), clock: clock)
+        defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+        library.files = [first, second]
+        library.addDiscoveredOutput(receiver)
+
+        library.play([first, second])
+        let startedMac = try await waitUntil(timeout: .seconds(4)) {
+            library.playing && library.player.items().count >= 1
+        }
+        try require(startedMac, "Must start on Mac before switching to DLNA.")
+
+        library.selectOutput(receiver)
+        try require(library.player.items().isEmpty && library.macAudioPlayer.rate == 0,
+                    "Switching from Mac (gapless queue) to DLNA must empty and pause AVQueuePlayer immediately.")
+        let startedDLNA = try await drive(clock, origin: origin, route: route) {
+            library.renderer == receiver && library.playing && !library.outputBusy
+        }
+        try require(startedDLNA && library.player.items().isEmpty && library.macAudioPlayer.rate == 0,
+                    "While casting Track 1 on DLNA, AVQueuePlayer must stay empty and paused.")
+
+        // Advance through natural track end (end-clock-reset transitions to Track 2).
+        let advancedDLNA = try await drive(clock, origin: origin, route: route) {
+            library.current?.id == second.id && library.playing
+        }
+        try require(advancedDLNA && library.player.items().isEmpty && library.macAudioPlayer.rate == 0
+                    && library.macAudioPlayer.timeControlStatus == .paused,
+                    "Across natural track end on DLNA, AVQueuePlayer must remain completely empty and paused.")
+
+        // Also verify native handoff adoption leaves AVQueuePlayer empty and paused.
+        if let token = library.playback.activeToken {
+            let third = Track(id: flac.absoluteString + "#3", title: "FLAC Three", duration: 30)
+            library.files.append(third)
+            library.enqueue([third], next: true)
+            let armedEntry = library.queue.last!
+            let armedStream = URL(string: "http://127.0.0.1:9123/next.flac")!
+            let sample = DLNAPlaybackSample(state: "PLAYING", trackURI: armedStream.absoluteString,
+                                            position: 1, duration: 30, sampledAt: clock.now)
+            library.dispatch(.outputSampled(token: token, sample: sample, armedEntry: armedEntry,
+                                            armedStream: armedStream, hasQueueUpdate: false))
+            try require(library.current?.id == third.id && library.player.items().isEmpty
+                        && library.macAudioPlayer.rate == 0,
+                        "Across native DLNA handoff adoption, AVQueuePlayer must remain empty and paused.")
+        }
+        print("DLNA cast keeps local AVQueuePlayer empty and silent across natural track end and handoff.")
+    }
+
+    @MainActor static func macTestAudioMutedCheck() async throws {
+        let suiteName = "local.teacup.muted-audio-fixture"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw CheckFailure("No fixture preferences available.")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        let first = Track(id: flac.absoluteString, title: "Muted One", duration: 27,
+                          replayGain: Track.ReplayGain(trackGain: 3.0, trackPeak: nil))
+        let second = Track(id: flac.absoluteString + "#2", title: "Muted Two", duration: 27,
+                           replayGain: Track.ReplayGain(trackGain: -2.0, trackPeak: nil))
+
+        let library = Library(settings: Settings(defaults: defaults))
+        defer { library.stopMacOutput() }
+        try require(!library.audioOutputEnabled, "TEACUP_TEST builds must disable Mac audio output by default.")
+        library.files = [first, second]
+        library.macTransition = .crossfade
+        library.play([first, second])
+
+        let started = try await waitUntil(timeout: .seconds(4)) {
+            library.playing && library.macAudioPlayer.timeControlStatus != .paused
+        }
+        try require(started, "Mac playback scenario must start playing.")
+        try require(library.ownedMacPlayersForTesting.count == 2,
+                    "Crossfade playback must create both the main and overlap AVQueuePlayer.")
+
+        // Exercise volume, ReplayGain, seek, and pause/resume to ensure nothing can unmute test players.
+        library.volume = 1.0
+        library.adjustVolume(by: -0.1)
+        library.replayGainEnabled.toggle()
+        library.replayGainEnabled.toggle()
+        library.seek(5)
+        library.toggle()
+        library.toggle()
+
+        let players = library.ownedMacPlayersForTesting
+        try require(!players.isEmpty && players.allSatisfy { $0.isMuted && $0.volume == 0 },
+                    "Every AVPlayer owned by Library in TEACUP_TEST must stay muted with volume 0.")
+
+        // Production path (audioOutputEnabled: true) remains unmuted without playing any item.
+        let prod = Library(settings: Settings(defaults: defaults), audioOutputEnabled: true)
+        try require(!prod.macAudioPlayer.isMuted && prod.macAudioPlayer.volume > 0,
+                    "Production audioOutputEnabled path must keep AVPlayer unmuted.")
+        print("Test builds mute every Library AVPlayer across Mac playback, crossfade, volume, and ReplayGain.")
+    }
+
+    struct FreezeResult: Decodable, Sendable { let position: Int }
+
+    static func freeze(_ origin: URL, route: String, state: String = "PLAYING", clearURI: Bool = false) async throws -> Int {
+        var components = URLComponents(url: origin.appendingPathComponent(route).appendingPathComponent("freeze"),
+                                       resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "clear_uri", value: clearURI ? "1" : "0")
+        ]
+        let (body, _) = try await URLSession.shared.data(from: components.url!)
+        return try JSONDecoder().decode(FreezeResult.self, from: body).position
+    }
+
+    @MainActor static func dlnaSilentStallFrozenPlayingCheck(_ origin: URL) async throws {
+        let route = "silent-stall-playing"
+        let testClock = TestClock()
+        let receiver = try await renderer(origin, route: route)
+        let library = Library(clock: testClock)
+        defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        library.files = [Track(id: flac.absoluteString, title: "Stalling Track", duration: 30)]
+        library.addDiscoveredOutput(receiver)
+        library.selectOutput(receiver)
+        library.play(library.files)
+
+        let cruising = try await drive(testClock, origin: origin, route: route) {
+            library.playing && library.position >= 6
+        }
+        try require(cruising, "Fixture cast must reach mid-track playback before freezing.")
+
+        let frozenPos = Double(try await freeze(origin, route: route, state: "PLAYING"))
+        let frozenAt = testClock.now
+        let interrupted = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(15)) {
+            !library.playing && library.notice != nil
+        }
+        let expectedNotice = "\(receiver.name) stopped at \(clock(frozenPos)). Press Play to resume."
+        try require(interrupted && !library.playing && library.playback.interruptedPosition == frozenPos
+                    && library.position == frozenPos && library.notice == expectedNotice
+                    && frozenAt.duration(to: testClock.now) <= .seconds(12),
+                    "Frozen PLAYING RelTime must interrupt at \(clock(frozenPos)) with notice; got playing=\(library.playing), pos=\(library.position), int=\(String(describing: library.playback.interruptedPosition)), notice=\(String(describing: library.notice)).")
+
+        // Subsequent frozen PLAYING polls must NOT flip Teacup back to playing.
+        _ = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(6)) { false }
+        try require(!library.playing && library.playback.interruptedPosition == frozenPos && library.notice == expectedNotice,
+                    "Continued frozen PLAYING samples must keep the session interrupted.")
+
+        // Pressing Play restarts from the interrupted position.
+        library.toggle()
+        let resumed = try await drive(testClock, origin: origin, route: route) {
+            library.playing && !library.outputBusy
+        }
+        let count = try await counts(origin, route: route)
+        try require(resumed && library.playing && library.notice == nil && library.position >= frozenPos
+                    && count.loads == 2 && count.plays == 2,
+                    "Play after silent stall must restart the track from \(clock(frozenPos)).")
+        print("Silent DLNA stall (frozen PLAYING RelTime) interrupts and resumes cleanly.")
+    }
+
+    @MainActor static func dlnaSilentStallTransferTimeoutCheck(_ origin: URL) async throws {
+        let route = "silent-stall-timeout"
+        let testClock = TestClock()
+        let receiver = try await renderer(origin, route: route)
+        let library = Library(clock: testClock)
+        library.dlna.relayStallLimit = .milliseconds(250)
+        defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        library.files = [Track(id: flac.absoluteString, title: "Timeout Track", duration: 30)]
+        library.addDiscoveredOutput(receiver)
+        library.selectOutput(receiver)
+        library.play(library.files)
+
+        let playing = try await drive(testClock, origin: origin, route: route) {
+            library.playing && library.position >= 4
+        }
+        try require(playing, "Fixture cast must be playing before simulating relay timeout.")
+        guard let traceID = library.dlna.relay?.traceID else {
+            throw CheckFailure("Expected active DLNARelay during playback.")
+        }
+
+        let beforeFreeze = Date.now
+        let frozenPos = Double(try await freeze(origin, route: route, state: "PLAYING"))
+        // Take 1 poll so lastRawPosition matches frozenPos (well below the 5-poll frozen-RelTime threshold).
+        let pollsBefore = try await counts(origin, route: route).polls
+        _ = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(2)) {
+            try await counts(origin, route: route).polls > pollsBefore
+        }
+
+        // Wait for the real DLNARelay writeWatchdog to time out and drop the stalled TCP connection.
+        let timedOut = try await waitUntil(timeout: .seconds(3)) {
+            PlaybackDiagnostics.shared.recentTransferFault(stream: traceID, since: beforeFreeze)?.trigger == .transferFailed
+        }
+        try require(timedOut, "DLNARelay writeWatchdog must record .receiverWriteTimedOut when the receiver stops reading.")
+
+        // One poll timer tick must deliver .outputTransferFailed and interrupt immediately (before 5 stalled polls).
+        let interrupted = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(2)) {
+            !library.playing && library.notice != nil
+        }
+        let expectedNotice = "\(receiver.name) stopped at \(clock(frozenPos)). Press Play to resume."
+        try require(interrupted && !library.playing && library.playback.interruptedPosition == frozenPos
+                    && library.position == frozenPos && library.notice == expectedNotice,
+                    "Relay write timeout must interrupt playback immediately at \(clock(frozenPos)); got playing=\(library.playing), pos=\(library.position), int=\(String(describing: library.playback.interruptedPosition)), notice=\(String(describing: library.notice)).")
+
+        library.toggle()
+        let resumed = try await drive(testClock, origin: origin, route: route) {
+            library.playing && !library.outputBusy
+        }
+        try require(resumed && library.playing && library.notice == nil && library.position >= frozenPos,
+                    "Play after relay write timeout must restart from \(clock(frozenPos)).")
+        print("DLNA relay write timeout interrupts playback immediately and resumes cleanly.")
+    }
+
+    @MainActor static func dlnaSilentStallStoppedCheck(_ origin: URL) async throws {
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        for (route, clearURI) in [("silent-stall-stopped", false), ("silent-stall-stopped-other-uri", true)] {
+            let testClock = TestClock()
+            let receiver = try await renderer(origin, route: route)
+            let library = Library(clock: testClock)
+            defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+            library.files = [Track(id: flac.absoluteString, title: "Stopped Track", duration: 30)]
+            library.addDiscoveredOutput(receiver)
+            library.selectOutput(receiver)
+            library.play(library.files)
+
+            let playing = try await drive(testClock, origin: origin, route: route) {
+                library.playing && library.position >= 6
+            }
+            try require(playing, "Fixture cast must reach mid-track playback for \(route).")
+            let lastRaw: Double = {
+                if case .active(let session) = library.playback.phase, let raw = session.polling?.lastRawPosition {
+                    return raw
+                }
+                return library.position
+            }()
+            let frozenPos = Double(try await freeze(origin, route: route, state: "STOPPED", clearURI: clearURI))
+            let expectedPos = clearURI ? lastRaw : max(lastRaw, frozenPos)
+
+            let interrupted = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(10)) {
+                !library.playing && library.notice != nil
+            }
+            let expectedNotice = "\(receiver.name) stopped at \(clock(expectedPos)). Press Play to resume."
+            try require(interrupted && !library.playing && library.playback.interruptedPosition == expectedPos
+                        && library.position == expectedPos && library.notice == expectedNotice,
+                        "Mid-track STOPPED (\(route)) must interrupt at \(clock(expectedPos)); got playing=\(library.playing), pos=\(library.position), int=\(String(describing: library.playback.interruptedPosition)), notice=\(String(describing: library.notice)).")
+
+            library.toggle()
+            let resumed = try await drive(testClock, origin: origin, route: route) {
+                library.playing && !library.outputBusy
+            }
+            try require(resumed && library.playing && library.notice == nil && library.position >= expectedPos,
+                        "Play after STOPPED (\(route)) must restart from \(clock(expectedPos)).")
+        }
+        print("Mid-track DLNA STOPPED (same URI and cleared URI) interrupts and resumes cleanly.")
+    }
+
+    @MainActor static func dlnaDelayedNextArmCheck(_ origin: URL) async throws {
+        let route = "delayed-arm"
+        let testClock = TestClock()
+        let receiver = try await renderer(origin, route: route)
+        let library = Library(clock: testClock)
+        defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+        let path = URL(fileURLWithPath: CommandLine.arguments[2]).absoluteString
+        let first = Track(id: path, title: "Long Track One", duration: 180)
+        let second = Track(id: path + "#2", title: "Long Track Two", duration: 180)
+        library.files = [first, second]
+        library.addDiscoveredOutput(receiver)
+        library.selectOutput(receiver)
+        library.play([first, second])
+
+        let started = try await drive(testClock, origin: origin, route: route) {
+            library.playing && !library.outputBusy
+        }
+        try require(started, "Long DLNA track must start playing.")
+
+        // Early in a 3-minute track (first 20s), Teacup must NOT prefetch or send SetNextAVTransportURI.
+        _ = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(20)) { false }
+        let earlyCounts = try await counts(origin, route: route)
+        try require(earlyCounts.nextLoads == 0 && library.dlna.upcoming == nil && library.dlna.armed == nil,
+                    "Early in a 3-minute DLNA track, SetNextAVTransportURI must not arm yet (nextLoads=\(earlyCounts.nextLoads)).")
+
+        // Seeking into the last 45s of the track (140s / 180s, after >15s elapsed) arms the next track cleanly.
+        library.seek(140)
+        let armed = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(10)) {
+            try await counts(origin, route: route).nextLoads > 0 && library.dlna.armed != nil
+        }
+        let lateCounts = try await counts(origin, route: route)
+        try require(armed && lateCounts.nextLoads == 1 && library.dlna.armed?.entry.track.id == second.id,
+                    "Approaching the end of a DLNA track must prepare and arm SetNextAVTransportURI once.")
+        print("DLNA delays next-track preparation and SetNextAVTransportURI until approaching track end.")
+    }
+
+    static func flacOffsetSliceCheck() async throws {
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        let resource = DLNAResource(source: flac, contentType: "audio/flac", suffix: "flac")
+        let target = 13.5
+        let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1", resumeAt: target)
+        defer { relay.stop() }
+        try require(relay.startOffset >= 12.5 && relay.startOffset <= target,
+                    "FLAC slice must start at a frame boundary at or just before \(target)s, got \(relay.startOffset)s.")
+        try require(relay.byteCount < relay.sourceByteCount && relay.byteCount > 0,
+                    "Sliced FLAC relay must serve fewer bytes than the original file.")
+
+        let streamURL = try await relay.start()
+        let (slicedData, response) = try await URLSession.shared.data(from: streamURL)
+        let http = response as? HTTPURLResponse
+        try require(http?.statusCode == 200 && UInt64(slicedData.count) == relay.byteCount,
+                    "Sliced FLAC HTTP response must match relay.byteCount.")
+
+        // Also verify HTTP Range 206 across the header/body boundary.
+        var rangeReq = URLRequest(url: streamURL)
+        rangeReq.setValue("bytes=0-127", forHTTPHeaderField: "Range")
+        let (partialData, partialResp) = try await URLSession.shared.data(for: rangeReq)
+        try require((partialResp as? HTTPURLResponse)?.statusCode == 206 && partialData == slicedData.prefix(128),
+                    "Sliced FLAC Range 206 across header/body boundary must match full GET bytes.")
+
+        // Verify macOS CoreAudio / AVAssetReader decodes the sliced FLAC cleanly with exact remaining duration.
+        let tempURL = flac.deletingLastPathComponent().appendingPathComponent("sliced-decode-check.flac")
+        try slicedData.write(to: tempURL, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let asset = AVURLAsset(url: tempURL)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard let audioTrack = tracks.first else { throw CheckFailure("Sliced FLAC had no decodable audio track.") }
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ])
+        reader.add(output)
+        try require(reader.startReading(), "AVAssetReader failed to start reading sliced FLAC.")
+        var totalDecodedBytes = 0
+        while let sampleBuffer = output.copyNextSampleBuffer() {
+            if let block = CMSampleBufferGetDataBuffer(sampleBuffer) {
+                totalDecodedBytes += CMBlockBufferGetDataLength(block)
+            }
+        }
+        try require(reader.status == .completed,
+                    "AVAssetReader failed decoding sliced FLAC: \(String(describing: reader.error)).")
+        let decodedSeconds = Double(totalDecodedBytes) / (44_100.0 * 4.0)
+        let expectedRemaining = 27.0 - relay.startOffset
+        try require(abs(decodedSeconds - expectedRemaining) < 0.05,
+                    "Decoded sliced FLAC duration \(decodedSeconds)s != expected \(expectedRemaining)s.")
+        print("FLAC frame-boundary slice decodes bit-accurately with exact remaining duration.")
+    }
+
+    @MainActor static func dlnaOffsetResumeCheck(_ origin: URL) async throws {
+        let suiteName = "local.teacup.offset-resume-fixture"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw CheckFailure("No fixture preferences available.")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let flac = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+            .appendingPathComponent("backpressure-audio.flac").standardizedFileURL
+        // 1. Option (a): Real FLAC resume via frame-boundary slice (ZERO Seek SOAP calls!).
+        do {
+            let route = "flac-slice-resume"
+            let testClock = TestClock()
+            let receiver = try await renderer(origin, route: route)
+            let library = Library(settings: Settings(defaults: defaults), clock: testClock)
+            defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+            let track = Track(id: flac.absoluteString, title: "Sliced FLAC", duration: 27)
+            library.files = [track]
+            library.addDiscoveredOutput(receiver)
+            library.play([track])
+            let macReady = try await waitUntil(timeout: .seconds(4)) { library.playing }
+            try require(macReady, "Must start on Mac before seeking and switching to DLNA.")
+            library.seek(12)
+            _ = try await waitUntil(timeout: .seconds(4)) { !library.playback.isLocalSeeking }
+
+            library.selectOutput(receiver)
+            let resumedOnDLNA = try await drive(testClock, origin: origin, route: route) {
+                library.renderer == receiver && library.playing && !library.outputBusy
+            }
+            let c1 = try await counts(origin, route: route)
+            let offset = library.dlna.relay?.startOffset ?? 0
+            try require(resumedOnDLNA && c1.loads == 1 && c1.plays == 1 && c1.seeks == 0
+                        && offset >= 11 && offset <= 12.5 && library.position >= 12,
+                        "FLAC resume on DLNA must use offset slice with 0 Seek calls (seeks=\(c1.seeks), offset=\(offset), pos=\(library.position)).")
+
+            // Forward seek (>= streamOffset) sends a relative Seek to the receiver and maps back to true position.
+            library.seek(20)
+            let soughtForward = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(6)) {
+                !library.outputBusy && library.expectedSeekPosition == nil && library.position >= 19
+            }
+            let c2 = try await counts(origin, route: route)
+            try require(soughtForward && c2.seeks == 1 && c2.loads == 1,
+                        "Forward seek on sliced stream must send 1 relative Seek without reloading (seeks=\(c2.seeks), loads=\(c2.loads)).")
+
+            // Backward seek (< streamOffset) restarts cleanly via a fresh FLAC slice at 3s with NO extra Seek call.
+            library.seek(3)
+            let soughtBack = try await drive(testClock, origin: origin, route: route, maxVirtual: .seconds(8)) {
+                library.playing && !library.outputBusy && library.position < 8
+            }
+            let c3 = try await counts(origin, route: route)
+            let newOffset = library.dlna.relay?.startOffset ?? 0
+            try require(soughtBack && c3.loads == 2 && c3.seeks == 1 && newOffset >= 2 && newOffset <= 3.5,
+                        "Backward seek before slice start must re-slice cleanly without Seek (loads=\(c3.loads), seeks=\(c3.seeks), offset=\(newOffset)).")
+        }
+
+        // 2. Option (b) fallback: Non-FLAC / unslicable file uses pre-Play Seek if accepted,
+        // and falls back cleanly to post-Play Seek if rejected with UPnP 701.
+        let fakeAudio = URL(fileURLWithPath: CommandLine.arguments[2])
+        for (route, expectedSeeks) in [("pre-seek", 1), ("reject-pre-seek", 2)] {
+            defaults.removePersistentDomain(forName: suiteName)
+            let testClock = TestClock()
+            let receiver = try await renderer(origin, route: route)
+            let library = Library(settings: Settings(defaults: defaults), clock: testClock)
+            defer { library.selectOutput(nil); library.stopRelay(); library.dlna.clearUpcoming() }
+            let track = Track(id: fakeAudio.absoluteString, title: "Fallback Track", duration: 30)
+            library.files = [track]
+            library.addDiscoveredOutput(receiver)
+            library.selectOutput(receiver)
+            // Restore paused at 12s then press Play to trigger resumeAt = 12s on unslicable audio.
+            let entry = PlaybackQueue.Entry(track: track)
+            var q = PlaybackQueue()
+            _ = q.replace(with: [track], startingAt: 0, shuffle: false)
+            library.dispatch(.restoreCheckpoint(PlaybackCheckpoint(queue: q, serverID: nil, position: 12, repeatMode: .off, shuffle: false)))
+            _ = entry
+            library.toggle()
+            let started = try await drive(testClock, origin: origin, route: route) {
+                library.playing && !library.outputBusy
+            }
+            let c = try await counts(origin, route: route)
+            try require(started && c.loads == 1 && c.plays == 1 && c.seeks == expectedSeeks && library.position >= 12,
+                        "Fallback resume (\(route)) expected seeks=\(expectedSeeks), got seeks=\(c.seeks), pos=\(library.position).")
+        }
+        print("DLNA resume uses FLAC offset slicing (0 seeks) and pre-Play Seek fallback cleanly.")
+    }
+
+    static func equalizerTapSafetyCheck() throws {
+        let format = AudioStreamBasicDescription(
+            mSampleRate: 44_100,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+
+        func runProcess(
+            tap: EqualizerTap,
+            samples: inout [Float],
+            frames: CMItemCount,
+            flags: MTAudioProcessingTapFlags = 0,
+            sourceStatus: OSStatus = noErr,
+            initialOutCount: CMItemCount? = nil,
+            initialOutFlags: MTAudioProcessingTapFlags = 0
+        ) -> (outCount: CMItemCount, outFlags: MTAudioProcessingTapFlags) {
+            var outCount = initialOutCount ?? frames
+            var outFlags = initialOutFlags
+            samples.withUnsafeMutableBytes { raw in
+                var list = AudioBufferList(
+                    mNumberBuffers: 1,
+                    mBuffers: AudioBuffer(
+                        mNumberChannels: 1,
+                        mDataByteSize: UInt32(raw.count),
+                        mData: raw.baseAddress
+                    )
+                )
+                tap.process(&list, frames: frames, flags: flags, sourceStatus: sourceStatus,
+                            outCount: &outCount, outFlags: &outFlags)
+            }
+            return (outCount, outFlags)
+        }
+
+        // 1. Failed source read must zero garbage buffer, outCount, and outFlags.
+        let failTap = EqualizerTap([6, 3, 0, -2, 4])
+        failTap.prepare(format)
+        var garbage: [Float] = [0.75, -0.5, 0.9, -0.8]
+        let failRes = runProcess(tap: failTap, samples: &garbage, frames: 4,
+                                 sourceStatus: -12780, initialOutCount: 4, initialOutFlags: 0xFF)
+        try require(failRes.outCount == 0 && failRes.outFlags == 0 && garbage.allSatisfy { $0 == 0 },
+                    "Failed source read must zero audio buffer, outCount, and outFlags.")
+
+        // 2. Non-finite sample (NaN/Inf) at EOF must not poison biquad state into rail static on subsequent samples.
+        let nanTap = EqualizerTap([6, 3, 0, 3, 6])
+        nanTap.prepare(format)
+        var poisoned: [Float] = [0.1, .nan, 0, 0, 0, 0]
+        _ = runProcess(tap: nanTap, samples: &poisoned, frames: 6)
+        try require(poisoned.allSatisfy { $0.isFinite && abs($0) < 0.5 },
+                    "NaN sample must not poison EQ biquad state into full-scale static (got \(poisoned)).")
+
+        // 3. StartOfStream must clear prior biquad ringing so it cannot bleed into a new stream.
+        let resetTap = EqualizerTap([12, 0, 0, 0, 0])
+        resetTap.prepare(format)
+        var impulse: [Float] = [1.0, 0, 0, 0]
+        _ = runProcess(tap: resetTap, samples: &impulse, frames: 4)
+        var freshSilence: [Float] = [0, 0, 0, 0]
+        _ = runProcess(tap: resetTap, samples: &freshSilence, frames: 4, flags: kMTAudioProcessingTapFlag_StartOfStream)
+        try require(freshSilence.allSatisfy { $0 == 0 },
+                    "StartOfStream must reset EQ filter state so prior ringing cannot bleed (got \(freshSilence)).")
+
+        // 4. Short / zero frame counts at EndOfStream must succeed cleanly with finite outputs.
+        var shortBuf: [Float] = [0.25, -0.25, 0.5, 0.5]
+        _ = runProcess(tap: resetTap, samples: &shortBuf, frames: 4,
+                       flags: kMTAudioProcessingTapFlag_EndOfStream, initialOutCount: 2)
+        try require(shortBuf.allSatisfy { $0.isFinite }, "Short EOF buffer must stay finite.")
+        var zeroBuf: [Float] = [0, 0]
+        _ = runProcess(tap: resetTap, samples: &zeroBuf, frames: 2,
+                       flags: kMTAudioProcessingTapFlag_EndOfStream, initialOutCount: 0)
+        try require(zeroBuf.allSatisfy { $0 == 0 }, "Zero-frame EOF buffer must stay silent.")
+    }
+
+    static func collaborationCreditsCheck() throws {
+        // 1. OpenSubsonic `artists` array decoded on Track & Album maps each artist with its own ID.
+        let trackJSON = """
+        {
+          "id": "storm-2",
+          "title": "STORM II",
+          "artist": "GENER8ION; Yung Lean",
+          "artistId": "ar-gen",
+          "album": "STORM",
+          "albumId": "al-storm",
+          "artists": [
+            {"id": "ar-gen", "name": "GENER8ION"},
+            {"id": "ar-lean", "name": "Yung Lean"}
+          ]
+        }
+        """
+        let decodedTrack = try JSONDecoder().decode(Track.self, from: Data(trackJSON.utf8))
+        let trackCredits = decodedTrack.creditedArtists
+        try require(trackCredits.map(\.name) == ["GENER8ION", "Yung Lean"]
+                    && trackCredits.map(\.artistID) == ["ar-gen", "ar-lean"],
+                    "Track with OpenSubsonic artists array must map each credited artist with its ID (got \(trackCredits)).")
+
+        let stubAlbum = Album(stubFrom: decodedTrack)
+        try require(stubAlbum?.creditedArtists == trackCredits,
+                    "Album stub from Track must preserve individual credited artists.")
+
+        // 2. Combined `;` display string without `artists` array splits into separate navigable credits.
+        let semicolonOnly = Track(id: "s1", title: "STORM II", artist: "GENER8ION; Yung Lean", artistId: "ar-combined")
+        let semicolonCredits = semicolonOnly.creditedArtists
+        try require(semicolonCredits.map(\.name) == ["GENER8ION", "Yung Lean"]
+                    && semicolonCredits.allSatisfy { $0.artistID == nil },
+                    "Combined semicolon artist string must split into separate credits without reusing the combined ID.")
+
+        // 3. Single artist in `artists` array while `artist` has additional semicolon collaborator preserves primary ID.
+        let partialArtists = Track(
+            id: "s2", title: "STORM II", artist: "GENER8ION; Yung Lean", artistId: "ar-gen",
+            artists: [Artist(id: "ar-gen", name: "GENER8ION", coverArt: nil, albumCount: nil, musicBrainzId: nil)]
+        )
+        let partialCredits = partialArtists.creditedArtists
+        try require(partialCredits.map(\.name) == ["GENER8ION", "Yung Lean"]
+                    && partialCredits.map(\.artistID) == ["ar-gen", nil],
+                    "Partial artists array + semicolon display must preserve primary ID and include collaborator.")
+
+        // 4. Single-ID artist name containing `&` ("Simon & Garfunkel") must NOT be split!
+        let duo = Track(id: "sg1", title: "The Sound of Silence", artist: "Simon & Garfunkel", artistId: "ar-sg")
+        let duoCredits = duo.creditedArtists
+        try require(duoCredits.count == 1 && duoCredits[0].name == "Simon & Garfunkel" && duoCredits[0].artistID == "ar-sg",
+                    "Single-ID duo name like 'Simon & Garfunkel' must not be split (got \(duoCredits)).")
+
+        // 5. Explicit `feat.` splits guests while preserving a duo name before `feat.`.
+        let featured = Track(id: "f1", title: "Guest Track", artist: "Simon & Garfunkel feat. Pharrell & Nile", artistId: "ar-sg")
+        try require(featured.creditedArtists.map(\.name) == ["Simon & Garfunkel", "Pharrell", "Nile"],
+                    "Explicit feat. must split featured collaborators cleanly (got \(featured.creditedArtists)).")
+
+        // 6. Unlinked display list (no artistId) splits on `,` and ` & `.
+        let unlinked = Track(id: "u1", title: "Collab", artist: "GENER8ION, Yung Lean & 070 Shake", artistId: nil)
+        try require(unlinked.creditedArtists.map(\.name) == ["GENER8ION", "Yung Lean", "070 Shake"],
+                    "Unlinked multi-artist list must split on commas and ampersands (got \(unlinked.creditedArtists)).")
+    }
+
+    static func collaborationLyricsCheck() async throws {
+        let storm = Track(
+            id: "storm-2", title: "STORM II", artist: "GENER8ION; Yung Lean", album: "STORM",
+            duration: 185, artistId: "ar-gen",
+            artists: [
+                Artist(id: "ar-gen", name: "GENER8ION", coverArt: nil, albumCount: nil, musicBrainzId: nil),
+                Artist(id: "ar-lean", name: "Yung Lean", coverArt: nil, albumCount: nil, musicBrainzId: nil)
+            ]
+        )
+
+        // 1. Query candidate order: primary credited artist first, then collaborator, comma-joined, then raw string.
+        let candidates = LyricsCatalog.artistQueryCandidates(for: storm)
+        try require(candidates == ["GENER8ION", "Yung Lean", "GENER8ION, Yung Lean", "GENER8ION; Yung Lean"],
+                    "Collaboration lyrics candidates must try primary artist first (got \(candidates)).")
+
+        // 2. Solo artist produces only one candidate (no extra requests).
+        let solo = Track(id: "sg", title: "The Sound of Silence", artist: "Simon & Garfunkel", artistId: "ar-sg")
+        try require(LyricsCatalog.artistQueryCandidates(for: solo) == ["Simon & Garfunkel"],
+                    "Solo/duo artist with single ID must keep a single lyrics candidate.")
+
+        // 3. Matching accepts primary, collaborator, comma/ampersand forms, and rejects unrelated covers.
+        try require(LyricsCatalog.artistMatches(entryArtist: "GENER8ION", for: storm), "Must match primary artist.")
+        try require(LyricsCatalog.artistMatches(entryArtist: "Yung Lean", for: storm), "Must match collaborator.")
+        try require(LyricsCatalog.artistMatches(entryArtist: "GENER8ION, Yung Lean", for: storm), "Must match comma form.")
+        try require(LyricsCatalog.artistMatches(entryArtist: "GENER8ION & Yung Lean", for: storm), "Must match ampersand form.")
+        try require(!LyricsCatalog.artistMatches(entryArtist: "Random Cover Band", for: storm), "Must reject unrelated artist.")
+
+        // 4. Full lookup finds lyrics when LRCLIB only indexes under the second credited artist ("Yung Lean").
+        var exactQueries: [String] = []
+        let foundByCollaborator = try await LyricsCatalog.lookup(
+            storm,
+            fetchExact: { query in
+                let artist = query.first { $0.name == "artist_name" }?.value ?? ""
+                exactQueries.append(artist)
+                guard artist == "Yung Lean" else { return nil }
+                return LyricsCatalog.Entry(
+                    trackName: "STORM II", artistName: "Yung Lean", albumName: "STORM",
+                    duration: 185, instrumental: false, plainLyrics: "Thunder in the night", syncedLyrics: nil
+                )
+            },
+            fetchSearch: { _ in [] }
+        )
+        guard case .lyrics(let lyrics) = foundByCollaborator, lyrics.lines.first?.value == "Thunder in the night" else {
+            throw CheckFailure("Lyrics lookup must retry credited artists and return match.")
+        }
+        try require(exactQueries == ["GENER8ION", "Yung Lean"],
+                    "Lookup must query primary artist first and stop once collaborator matches (got \(exactQueries)).")
+
+        // 5. Search fallback deduplicates normalized forms and matches ampersand-formatted LRCLIB search hits.
+        var searchQueries: [String] = []
+        let foundBySearch = try await LyricsCatalog.lookup(
+            storm,
+            fetchExact: { _ in nil },
+            fetchSearch: { query in
+                let artist = query.first { $0.name == "artist_name" }?.value ?? ""
+                searchQueries.append(artist)
+                guard artist == "GENER8ION" else { return [] }
+                return [
+                    LyricsCatalog.Entry(
+                        trackName: "STORM II", artistName: "GENER8ION & Yung Lean", albumName: "STORM",
+                        duration: 185, instrumental: false, plainLyrics: nil, syncedLyrics: "[00:01.00]Storm rises"
+                    )
+                ]
+            }
+        )
+        guard case .lyrics(let synced) = foundBySearch, synced.synced, synced.lines.first?.value == "Storm rises" else {
+            throw CheckFailure("Lyrics search fallback must match differently separated collaboration credits.")
+        }
+        try require(searchQueries == ["GENER8ION"], "Search must stop on first matching candidate.")
+    }
+
+    @MainActor static func libraryCollaborationSplitCheck(_ origin: URL) async throws {
+        let server = try Server(address: origin.absoluteString, username: "collab-tester", password: "fixture-password",
+                                allowLocalHTTP: true)
+        let library = Library()
+        library.server = server
+
+        let directory = try await library.loadArtistDirectory()
+        let names = Set(directory.artists.map(\.name))
+        let ids = Set(directory.artists.map(\.id))
+
+        // 1. Compound collaborations are hidden; standalone & unsplit duo remain visible.
+        try require(!names.contains("deadmau5 & Lights") && !ids.contains("ar-deadmau5-lights"),
+                    "Compound 'deadmau5 & Lights' must be hidden from Artists list.")
+        try require(!names.contains("Emma Louise & Flume") && !ids.contains("ar-emma-flume"),
+                    "Compound 'Emma Louise & Flume' must be hidden from Artists list.")
+        try require(names.contains("Simon & Garfunkel") && ids.contains("ar-simon-garfunkel"),
+                    "Protected duo 'Simon & Garfunkel' must stay visible in Artists list.")
+
+        guard let deadmau5 = directory.artist(id: "ar-deadmau5") else {
+            throw CheckFailure("Expected Deadmau5 in ArtistDirectory.")
+        }
+        guard let flume = directory.artist(id: "ar-flume") else {
+            throw CheckFailure("Expected Flume in ArtistDirectory.")
+        }
+        guard let simon = directory.artist(id: "ar-simon-garfunkel") else {
+            throw CheckFailure("Expected Simon & Garfunkel in ArtistDirectory.")
+        }
+        guard let lights = directory.artist(named: "Lights") else {
+            throw CheckFailure("Expected synthetic 'Lights' artist in ArtistDirectory.")
+        }
+        guard let emmaLouise = directory.artist(named: "Emma Louise") else {
+            throw CheckFailure("Expected synthetic 'Emma Louise' artist in ArtistDirectory.")
+        }
+
+        // Merged album counts in the Artists list.
+        try require(deadmau5.albumCount == 3, "Deadmau5 merged albumCount must be 3 (got \(String(describing: deadmau5.albumCount))).")
+        try require(flume.albumCount == 3, "Flume merged albumCount must be 3 (got \(String(describing: flume.albumCount))).")
+        try require(simon.albumCount == 2, "Simon & Garfunkel albumCount must stay 2 (got \(String(describing: simon.albumCount))).")
+        try require(ArtistDirectory.isSyntheticID(lights.id) && lights.albumCount == 1,
+                    "Synthetic Lights row must have a synthetic ID and albumCount 1 (got \(lights)).")
+        try require(ArtistDirectory.isSyntheticID(emmaLouise.id) && emmaLouise.albumCount == 1,
+                    "Synthetic Emma Louise row must have a synthetic ID and albumCount 1 (got \(emmaLouise)).")
+
+        // 2. Deadmau5's page fetches own + compound albums concurrently and includes the collaboration album.
+        let deadmau5Page = try await library.loadArtistPage(for: deadmau5)
+        let dmAlbumIDs = Set(deadmau5Page.albums.map(\.id))
+        try require(dmAlbumIDs == ["al-dm-1", "al-dm-2", "al-dm-lights"],
+                    "Deadmau5's page must contain own + collaboration albums (got \(dmAlbumIDs)).")
+        if let collabAlbum = deadmau5Page.albums.first(where: { $0.id == "al-dm-lights" }) {
+            try require(collabAlbum.section(for: deadmau5, directory: directory) == .album,
+                        "Collaboration album must appear under Albums (not Featured On) on Deadmau5's page.")
+        }
+
+        let flumePage = try await library.loadArtistPage(for: flume)
+        try require(Set(flumePage.albums.map(\.id)) == ["al-flume-1", "al-flume-2", "al-emma-flume"],
+                    "Flume's page must include 'Emma Louise & Flume' album.")
+
+        // 3. Synthetic "Lights" opens cleanly and shows the collaboration album under its own name.
+        let lightsPage = try await library.loadArtistPage(for: lights)
+        try require(lightsPage.artist.name == "Lights" && lightsPage.artist.id == lights.id,
+                    "Synthetic artist page must keep synthetic name and ID (got \(lightsPage.artist)).")
+        try require(lightsPage.albums.map(\.id) == ["al-dm-lights"],
+                    "Synthetic Lights page must load the collaboration album (got \(lightsPage.albums.map(\.id))).")
+        try require(lightsPage.albums[0].section(for: lights, directory: directory) == .album,
+                    "Collaboration album must appear under Albums on synthetic Lights page.")
+
+        // 3b. Overlapping albums returned by both own and compound IDs are deduplicated by album ID.
+        let dupDir = ArtistDirectory(rawArtists: [
+            Artist(id: "ar-dup-main", name: "DupMain", coverArt: nil, albumCount: 2, musicBrainzId: nil),
+            Artist(id: "ar-dup-collab", name: "DupMain & DupGuest", coverArt: nil, albumCount: 2, musicBrainzId: nil)
+        ])
+        let dupPage = try await server.artistPage(for: dupDir.artist(id: "ar-dup-main")!, directory: dupDir)
+        try require(dupPage.albums.map(\.id) == ["al-dup-shared", "al-dup-solo", "al-dup-extra"]
+                    && dupPage.artist.albumCount == 3,
+                    "Concurrent multi-source artist fetch must deduplicate albums by ID (got \(dupPage.albums.map(\.id))).")
+
+        // 4. Track & album credits split into two clickable credits; clicking opens Deadmau5 and synthetic Lights.
+        let albumDetail = try await server.request("getAlbum", ["id": "al-dm-lights"]).album
+        guard let collabTrack = albumDetail?.song?.first, let collabRecord = albumDetail?.record else {
+            throw CheckFailure("Expected fixture album and track for 'al-dm-lights'.")
+        }
+        let trackCredits = collabTrack.creditedArtists(using: directory)
+        try require(trackCredits.map(\.name) == ["deadmau5", "Lights"],
+                    "Collaboration track credits must split into ['deadmau5', 'Lights'] (got \(trackCredits)).")
+        try require(trackCredits[0].artistID == "ar-deadmau5" && trackCredits[1].artistID == lights.id,
+                    "Split credits must link to real Deadmau5 ID and synthetic Lights ID (got \(trackCredits)).")
+        try require(collabRecord.creditedArtists(using: directory) == trackCredits,
+                    "Album credits must split identically to track credits.")
+
+        await library.openArtist(trackCredits[0].name, id: trackCredits[0].artistID, catalogID: trackCredits[0].catalogID)
+        try require(library.route.key == .artist("ar-deadmau5"), "Clicking first credit must open Deadmau5.")
+        await library.openArtist(trackCredits[1].name, id: trackCredits[1].artistID, catalogID: trackCredits[1].catalogID)
+        try require(library.route.key == .artist(lights.id), "Clicking second credit must open synthetic Lights.")
+
+        // Simon & Garfunkel track credits remain unsplit.
+        let sgTrack = try await server.request("getAlbum", ["id": "al-sg-1"]).album?.song?.first
+        guard let sgTrack else { throw CheckFailure("Expected fixture track for 'al-sg-1'.") }
+        let sgCredits = sgTrack.creditedArtists(using: directory)
+        try require(sgCredits.count == 1 && sgCredits[0].name == "Simon & Garfunkel" && sgCredits[0].artistID == "ar-simon-garfunkel",
+                    "Simon & Garfunkel track must remain a single unsplit credit (got \(sgCredits)).")
+
+        // 5. Lyrics candidates include primary piece first, then collaborator, then original compound string.
+        let candidates = LyricsCatalog.artistQueryCandidates(for: collabTrack, directory: directory)
+        try require(candidates.first == "deadmau5"
+                    && candidates.contains("Lights")
+                    && candidates.last == "deadmau5 & Lights"
+                    && (candidates.firstIndex(of: "Lights") ?? Int.max) < (candidates.firstIndex(of: "deadmau5 & Lights") ?? -1),
+                    "Lyrics candidates must list primary piece, then collaborators, then original compound (got \(candidates)).")
+        try require(LyricsCatalog.artistMatches(entryArtist: "deadmau5", for: collabTrack, directory: directory)
+                    && LyricsCatalog.artistMatches(entryArtist: "Lights", for: collabTrack, directory: directory)
+                    && LyricsCatalog.artistMatches(entryArtist: "deadmau5 & Lights", for: collabTrack, directory: directory)
+                    && !LyricsCatalog.artistMatches(entryArtist: "Unrelated Band", for: collabTrack, directory: directory),
+                    "Lyrics matching must accept split pieces and compound name while rejecting unrelated artists.")
+
+        let (lyricsResult, queriedArtists) = try await runCollaborationLyricsLookup(collabTrack, directory: directory)
+        guard case .lyrics(let foundLyrics) = lyricsResult, foundLyrics.lines.first?.value == "Hold onto the summer" else {
+            throw CheckFailure("Lyrics lookup with ArtistDirectory must find lyrics indexed under a split collaborator.")
+        }
+        try require(queriedArtists == ["deadmau5", "Lights"],
+                    "Lyrics lookup must try primary artist 'deadmau5' before 'Lights' (got \(queriedArtists)).")
+        try require(LyricsCatalog.artistQueryCandidates(for: sgTrack, directory: directory) == ["Simon & Garfunkel"],
+                    "Protected duo must keep a single lyrics candidate.")
+    }
+
+    private static func runCollaborationLyricsLookup(
+        _ track: Track,
+        directory: ArtistDirectory
+    ) async throws -> (LyricsCatalog.Result, [String]) {
+        var queriedArtists: [String] = []
+        let result = try await LyricsCatalog.lookup(
+            track,
+            directory: directory,
+            fetchExact: { query in
+                let artist = query.first { $0.name == "artist_name" }?.value ?? ""
+                queriedArtists.append(artist)
+                guard artist == "Lights" else { return nil }
+                return LyricsCatalog.Entry(
+                    trackName: "When the Summer Dies", artistName: "Lights", albumName: "When the Summer Dies",
+                    duration: 215, instrumental: false, plainLyrics: "Hold onto the summer", syncedLyrics: nil
+                )
+            },
+            fetchSearch: { _ in [] }
+        )
+        return (result, queriedArtists)
+    }
+
+    static func artistDirectoryUnitAndPropertyChecks() throws {
+        func artist(_ id: String, _ name: String, albums: Int? = 1, cover: String? = nil) -> Artist {
+            Artist(id: id, name: name, coverArt: cover, albumCount: albums, musicBrainzId: nil)
+        }
+
+        // 0. Multi-word library names stay whole inside a larger collaboration, and stay standalone themselves.
+        do {
+            let dir = ArtistDirectory(rawArtists: [
+                artist("ab", "Above & Beyond"),
+                artist("avb", "Armin van Buuren"),
+                artist("c", "Above & Beyond & Armin van Buuren"),
+                artist("sg", "Simon & Garfunkel")
+            ])
+            try require(dir.compoundIDs == ["c"],
+                        "Only the three-way collaboration is a compound; 'Above & Beyond' and 'Simon & Garfunkel' stay whole.")
+            try require(dir.artist(named: "Above") == nil && dir.artist(named: "Beyond") == nil,
+                        "Splitting must not invent 'Above' or 'Beyond' artists.")
+            try require(dir.sourceIDs(for: dir.artist(id: "ab")!) == ["ab", "c"]
+                        && dir.sourceIDs(for: dir.artist(id: "avb")!) == ["avb", "c"],
+                        "Both whole names must gain the collaboration's albums.")
+        }
+
+        // 1. All supported collaboration separators split when at least one piece matches a standalone artist.
+        let separators = [" & ", ", ", " x ", " X ", " + ", " vs ", " vs. ", " with ", " and "]
+        for (idx, sep) in separators.enumerated() {
+            let raw = [
+                artist("a1", "Deadmau5", albums: 2),
+                artist("c1", "deadmau5\(sep)Guest\(idx)", albums: 1)
+            ]
+            let dir = ArtistDirectory(rawArtists: raw)
+            try require(dir.compoundIDs == ["c1"], "Separator '\(sep)' must classify compound as collaboration.")
+            try require(dir.artist(id: "c1") == nil, "Hidden compound for '\(sep)' must not appear in visible artists.")
+            try require(dir.artist(id: "a1")?.albumCount == 3, "Standalone albumCount must merge for '\(sep)'.")
+            try require(dir.sourceIDs(for: dir.artist(id: "a1")!) == ["a1", "c1"], "Extra source ID must attach for '\(sep)'.")
+            guard let synth = dir.artist(named: "Guest\(idx)") else {
+                throw CheckFailure("Synthetic row missing for separator '\(sep)'.")
+            }
+            try require(ArtistDirectory.isSyntheticID(synth.id) && dir.sourceIDs(for: synth) == ["c1"],
+                        "Synthetic row must be backed by compound for '\(sep)'.")
+            let credits = dir.credits(forArtistID: "c1", name: nil) ?? []
+            try require(credits.map(\.name) == ["deadmau5", "Guest\(idx)"]
+                        && credits[0].artistID == "a1" && credits[1].artistID == synth.id,
+                        "Credits mismatch for separator '\(sep)': \(credits)")
+        }
+
+        // 2. Protected multi-word band/duo names whose pieces match no standalone artist stay unchanged.
+        let protectedNames = [
+            "Simon & Garfunkel",
+            "Above & Beyond",
+            "Florence and the Machine",
+            "Earth, Wind & Fire",
+            "Tyler, The Creator",
+            "The xx",
+            "X Ambassadors",
+            "Malcolm X",
+            "R&B",
+            "Witherspoon",
+            "Android"
+        ]
+        let protectedRaw = [artist("dm", "Deadmau5", albums: 2)] + protectedNames.enumerated().map {
+            artist("p-\($0.offset)", $0.element, albums: 2)
+        }
+        let protectedDir = ArtistDirectory(rawArtists: protectedRaw)
+        try require(protectedDir.compoundIDs.isEmpty,
+                    "Protected band names must never be split (got \(protectedDir.compoundIDs)).")
+        for (i, name) in protectedNames.enumerated() {
+            let kept = protectedDir.artist(id: "p-\(i)")
+            try require(kept?.name == name && protectedDir.sourceIDs(for: kept!) == ["p-\(i)"],
+                        "Protected name '\(name)' must stay intact.")
+        }
+
+        // 3. Case-insensitive and diacritic-insensitive matching + merging synthetic rows across compounds.
+        let mergedDir = ArtistDirectory(rawArtists: [
+            artist("c-dm-l", "deadmau5 & Lights", albums: 1, cover: "ca-1"),
+            artist("c-fl-l", "Flume x lights", albums: 2, cover: "ca-2"),
+            artist("c-bey", "Beyonce & Jay-Z", albums: 1),
+            artist("a-dm", "Deadmau5", albums: 2),
+            artist("a-fl", "Flume", albums: 3),
+            artist("a-bey", "Beyoncé", albums: 4)
+        ])
+        try require(mergedDir.compoundIDs == ["c-dm-l", "c-fl-l", "c-bey"],
+                    "Compounds appearing before standalones and with diacritics must still split.")
+        let synthLightsRows = mergedDir.artists.filter { ReleaseCatalog.normalizedName($0.name) == "lights" }
+        try require(synthLightsRows.count == 1, "Synthetic rows sharing piece name must merge into one row.")
+        let synthLights = synthLightsRows[0]
+        try require(synthLights.albumCount == 3 && Set(mergedDir.sourceIDs(for: synthLights)) == ["c-dm-l", "c-fl-l"],
+                    "Merged synthetic Lights row must sum albumCount (3) and retain both compound source IDs.")
+        try require(mergedDir.artist(id: "a-bey")?.albumCount == 5,
+                    "Diacritic-insensitive matching must merge 'Beyonce & Jay-Z' into 'Beyoncé'.")
+
+        // 4. Semicolon & feat. splitting keep working alongside directory collaboration splitting.
+        let featCollab = Track(id: "t-fc", title: "Track", artist: "deadmau5 & Lights feat. Shotty Horroh", artistId: "c-dm-l")
+        let featCredits = featCollab.creditedArtists(using: mergedDir)
+        try require(featCredits.map(\.name) == ["deadmau5", "Lights", "Shotty Horroh"]
+                    && featCredits[0].artistID == "a-dm"
+                    && featCredits[1].artistID == synthLights.id
+                    && featCredits[2].artistID == nil,
+                    "feat. combined with known collaboration must split all three artists (got \(featCredits)).")
+
+        // 5. Property-based tests for library-aware collaboration splitting invariants.
+        let standalonePool = ["Deadmau5", "Flume", "Fred again..", "Skrillex", "Four Tet", "Kaskade"]
+        let guestPool = ["Lights", "Emma Louise", "Baby Keem", "Toro y Moi", "Chet Faker", "Kilo Kish"]
+        let protectedPool = [
+            "Simon & Garfunkel",
+            "Above & Beyond",
+            "Florence and the Machine",
+            "Earth, Wind & Fire"
+        ]
+
+        struct Scenario: Sendable {
+            let standaloneIndices: [Int]
+            let compounds: [(firstIsStandalone: Bool, first: Int, second: Int, sepIdx: Int, flipCase: Bool, albums: Int)]
+            let protectedMask: [Bool]
+        }
+
+        let compoundGen = Gen<(Bool, Int, Int, Int, Bool)>.zip(
+            Gen<Bool>.bool(),
+            Gen<Int>.int(in: 0...(standalonePool.count - 1)),
+            Gen<Int>.int(in: 0...(guestPool.count - 1)),
+            Gen<Int>.int(in: 0...(separators.count - 1)),
+            Gen<Bool>.bool()
+        ).flatMap { tuple in
+            Gen<Int>.int(in: 1...4).map { albums in
+                (tuple.0, tuple.1, tuple.2, tuple.3, tuple.4, albums)
+            }
+        }
+        let scenarioGen = Gen<([Int], [(Bool, Int, Int, Int, Bool, Int)], [Bool])>.zip(
+            Gen<Int>.array(of: Gen<Int>.int(in: 0...(standalonePool.count - 1)), count: 1...standalonePool.count),
+            Gen<(Bool, Int, Int, Int, Bool, Int)>.array(of: compoundGen, count: 1...6),
+            Gen<Bool>.array(of: Gen<Bool>.bool(), count: protectedPool.count...protectedPool.count)
+        ).map { Scenario(standaloneIndices: $0.0, compounds: $0.1, protectedMask: $0.2) }
+
+        try forAll("artistDirectorySplitInvariants", iterations: 120, scenarioGen) { scenario in
+            var uniqueStandalones: [Int] = []
+            for idx in scenario.standaloneIndices where !uniqueStandalones.contains(idx) {
+                uniqueStandalones.append(idx)
+            }
+            var raw: [Artist] = []
+            var expectedCounts: [String: Int] = [:]
+            var expectedSources: [String: Set<String>] = [:]
+
+            for idx in uniqueStandalones {
+                let id = "st-\(idx)"
+                let baseAlbums = (idx % 3) + 1
+                raw.append(artist(id, standalonePool[idx], albums: baseAlbums))
+                expectedCounts[id] = baseAlbums
+                expectedSources[id] = [id]
+            }
+
+            var protectedIDs: [String] = []
+            for (pIdx, include) in scenario.protectedMask.enumerated() where include {
+                let id = "pr-\(pIdx)"
+                raw.append(artist(id, protectedPool[pIdx], albums: 2))
+                protectedIDs.append(id)
+            }
+
+            var expectedHidden = Set<String>()
+            var expectedSynthSources: [String: Set<String>] = [:]
+            var expectedSynthCounts: [String: Int] = [:]
+            var compoundRecords: [(id: String, name: String, firstName: String, secondName: String)] = []
+
+            for (cIdx, spec) in scenario.compounds.enumerated() {
+                let stIdx = uniqueStandalones[spec.first % uniqueStandalones.count]
+                let stID = "st-\(stIdx)"
+                let stName = spec.flipCase ? standalonePool[stIdx].lowercased() : standalonePool[stIdx]
+                let guestName = spec.flipCase ? guestPool[spec.second].lowercased() : guestPool[spec.second]
+                let sep = separators[spec.sepIdx]
+                let firstName = spec.firstIsStandalone ? stName : guestName
+                let secondName = spec.firstIsStandalone ? guestName : stName
+                let compoundName = "\(firstName)\(sep)\(secondName)"
+                let cid = "co-\(cIdx)"
+
+                raw.append(artist(cid, compoundName, albums: spec.albums))
+                expectedHidden.insert(cid)
+                expectedSources[stID, default: [stID]].insert(cid)
+                expectedCounts[stID, default: 0] += spec.albums
+                let guestNorm = ReleaseCatalog.normalizedName(guestName)
+                expectedSynthSources[guestNorm, default: []].insert(cid)
+                expectedSynthCounts[guestNorm, default: 0] += spec.albums
+                compoundRecords.append((cid, compoundName, firstName, secondName))
+            }
+
+            let dir = ArtistDirectory(rawArtists: raw)
+
+            // Every collaboration is hidden; every protected band stays visible & unsplit.
+            try require(dir.compoundIDs == expectedHidden, "Hidden compound set mismatch.")
+            for cid in expectedHidden {
+                try require(dir.artist(id: cid) == nil, "Hidden compound \(cid) leaked into visible list.")
+            }
+            for pid in protectedIDs {
+                guard let kept = dir.artist(id: pid) else {
+                    throw CheckFailure("Protected band \(pid) disappeared.")
+                }
+                try require(dir.sourceIDs(for: kept) == [pid], "Protected band \(pid) gained unexpected sources.")
+            }
+
+            // Every standalone artist merges sources and albumCount accurately.
+            for idx in uniqueStandalones {
+                let id = "st-\(idx)"
+                guard let merged = dir.artist(id: id) else { throw CheckFailure("Standalone \(id) missing.") }
+                try require(Set(dir.sourceIDs(for: merged)) == expectedSources[id], "Standalone source IDs mismatch.")
+                try require(merged.albumCount == expectedCounts[id], "Standalone albumCount mismatch.")
+            }
+
+            // Every unmatched guest gets exactly one synthetic row with merged sources & albumCount.
+            let allIDs = dir.artists.map(\.id)
+            try require(Set(allIDs).count == allIDs.count, "Duplicate artist IDs in directory.")
+            for (guestNorm, sources) in expectedSynthSources {
+                let matching = dir.artists.filter { ReleaseCatalog.normalizedName($0.name) == guestNorm }
+                try require(matching.count == 1, "Expected 1 synthetic row for \(guestNorm), got \(matching.count).")
+                let synth = matching[0]
+                try require(ArtistDirectory.isSyntheticID(synth.id), "Guest \(guestNorm) must have synthetic ID.")
+                try require(Set(dir.sourceIDs(for: synth)) == sources, "Synthetic source IDs mismatch for \(guestNorm).")
+                try require(synth.albumCount == expectedSynthCounts[guestNorm], "Synthetic albumCount mismatch for \(guestNorm).")
+            }
+
+            // Credits & lyrics candidates preserve piece order and end with the compound name.
+            for record in compoundRecords {
+                let track = Track(id: "t-\(record.id)", title: "Song", artist: record.name, artistId: record.id)
+                let credits = track.creditedArtists(using: dir)
+                try require(credits.count == 2
+                            && credits[0].name == record.firstName
+                            && credits[1].name == record.secondName
+                            && credits.allSatisfy { $0.artistID != nil },
+                            "Track credits mismatch for '\(record.name)': \(credits)")
+                let candidates = LyricsCatalog.artistQueryCandidates(for: track, directory: dir)
+                try require(candidates.first == record.firstName
+                            && candidates.contains(record.secondName)
+                            && candidates.contains(record.name),
+                            "Lyrics candidates mismatch for '\(record.name)': \(candidates)")
+            }
+
+            // Reversing raw artist order preserves hidden set, visible IDs, source sets, and album counts.
+            let reversedDir = ArtistDirectory(rawArtists: raw.reversed())
+            try require(reversedDir.compoundIDs == dir.compoundIDs, "Compound detection must be order-independent.")
+            try require(Set(reversedDir.artists.map(\.id)) == Set(dir.artists.map(\.id)),
+                        "Visible artist IDs must be order-independent.")
+            for a in dir.artists {
+                guard let b = reversedDir.artist(id: a.id) else { throw CheckFailure("Missing \(a.id) after reverse.") }
+                try require(a.albumCount == b.albumCount, "Album counts must be order-independent.")
+                try require(Set(dir.sourceIDs(for: a)) == Set(reversedDir.sourceIDs(for: b)),
+                            "Source ID sets must be order-independent.")
+            }
+        }
+    }
+
+    static func sliderFocusVisualCheck() throws {
+        // Active pointer drag shows halo but no keyboard focus ring.
+        let whileDragging = AccentSlider.visualState(enabled: true, hovered: true, dragging: true, focused: true, pointerFocused: true)
+        try require(whileDragging.halo && !whileDragging.focusRing,
+                    "Active mouse drag should show halo without keyboard focus ring.")
+
+        // After pointer drag ends and pointer leaves, both halo and focus ring must clear!
+        let afterDragLeft = AccentSlider.visualState(enabled: true, hovered: false, dragging: false, focused: true, pointerFocused: true)
+        try require(!afterDragLeft.halo && !afterDragLeft.focusRing,
+                    "After mouse drag ends and pointer leaves, halo and focus ring must disappear.")
+
+        // Hovering without focus shows halo only.
+        let hovering = AccentSlider.visualState(enabled: true, hovered: true, dragging: false, focused: false, pointerFocused: false)
+        try require(hovering.halo && !hovering.focusRing, "Hovering should show halo without focus ring.")
+
+        // Keyboard Tab focus (pointerFocused == false) shows both halo and focus ring.
+        let keyboardTab = AccentSlider.visualState(enabled: true, hovered: false, dragging: false, focused: true, pointerFocused: false)
+        try require(keyboardTab.halo && keyboardTab.focusRing, "Keyboard focus must show both halo and focus ring.")
+
+        // Disabled slider never shows halo or focus ring.
+        let disabled = AccentSlider.visualState(enabled: false, hovered: true, dragging: true, focused: true, pointerFocused: false)
+        try require(!disabled.halo && !disabled.focusRing, "Disabled slider must not show halo or focus ring.")
     }
 
     static func bufferedWaveformCheck(_ origin: URL) async throws {
@@ -1129,7 +2512,7 @@ func release(_ origin: URL, route: String) async throws {
         let firstRun = Library(clock: clock)
         firstRun.server = server
         let firstScan = Task {
-            await firstRun.loadHomeReleases(refresh: true, defaults: defaults) { batch, _, _ in
+            await firstRun.loadHomeReleases(refresh: true, settings: Settings(defaults: defaults)) { batch, _, _ in
                 if batch.contains(where: { $0.id == "41" || $0.id == "42" }) {
                     try await clock.sleep(for: .seconds(10))
                     throw CheckFailure("The second batch is temporarily unavailable.")
@@ -1148,7 +2531,7 @@ func release(_ origin: URL, route: String) async throws {
         let reopened = Library()
         reopened.server = server
         let recorder = ReleaseResumeRecorder()
-        await reopened.loadHomeReleases(defaults: defaults) { batch, _, _ in
+        await reopened.loadHomeReleases(settings: Settings(defaults: defaults)) { batch, _, _ in
             let visible = await reopened.homeReleases.map(\.title)
             await recorder.record(batch.map(\.id), visible: visible)
             return [second]
@@ -1275,6 +2658,252 @@ func release(_ origin: URL, route: String) async throws {
         try require(submitted && sample.state == "PLAYING" && afterPlay.source == "SINET" && count.loads == 2,
                     "Denon cold start must confirm network input, recover from an early 701 load rejection, and start promptly.")
         print("Denon wake uses a single telnet session, confirms network input, and retries early load rejections.")
+    }
+
+    @MainActor static func denonWakeDroppedStreamCheck(_ origin: URL) async throws {
+        struct TelnetState: Decodable { let port: UInt16 }
+        let (data, _) = try await URLSession.shared.data(from: origin.appendingPathComponent("denon-telnet"))
+        let telnet = try JSONDecoder().decode(TelnetState.self, from: data)
+        let clock = TestClock()
+        let device = try await renderer(origin, route: "denon-wake-drop")
+        let audio = URL(fileURLWithPath: CommandLine.arguments[2])
+        let resource = DLNAResource(source: audio, contentType: "audio/flac", suffix: "flac")
+        let relay = try await DLNARelay.prepare(resource: resource, peer: device.address, clock: clock)
+        defer { relay.stop() }
+        let stream = try await relay.start()
+        let wokeAt = clock.now
+        let sample = try await driveTask(clock, origin: origin, route: "denon-wake-drop") {
+            try await device.startAfterDenonWake(
+                stream, mime: resource.mime, title: "Wake Track", artist: "Artist", relay: relay,
+                wokeAt: wokeAt, telnetPort: telnet.port, clock: clock
+            ) {}
+        }
+        let count = try await counts(origin, route: "denon-wake-drop")
+        try require(sample.state == "PLAYING" && count.loads == 2 && count.plays == 2,
+                    "A woken Denon that drops the stream and stops must be reloaded with SetAVTransportURI, not sent a bare Play (loads \(count.loads), plays \(count.plays)).")
+        print("A woken Denon that drops the first stream is reloaded rather than sent a bare Play.")
+    }
+
+    @MainActor static func coordinatedArtistLoadingCheck(_ origin: URL) async throws {
+        let server = try Server(address: origin.absoluteString, username: "loading-test", password: "fixture-password",
+                                allowLocalHTTP: true)
+        let clock = TestClock()
+        let library = Library(clock: clock)
+        library.server = server
+        let directory = try await library.loadArtistDirectory(refresh: true)
+        guard let deadmau5 = directory.artist(id: "ar-deadmau5"),
+              let flume = directory.artist(id: "ar-flume") else {
+            throw CheckFailure("Missing fixture artists for coordinated artist load check.")
+        }
+
+        // Primary artist load fetches discography AND top songs together, filtering duplicates and videos.
+        let dmInitial = try await library.loadArtistInitial(for: deadmau5)
+        try require(Set(dmInitial.albums.map(\.id)) == ["al-dm-1", "al-dm-2", "al-dm-lights"],
+                    "Coordinated artist load must merge solo and collaboration albums.")
+        try require(dmInitial.topSongs.map(\.id) == ["top-dm-1", "top-dm-2"],
+                    "Coordinated artist load must return deduplicated non-video top songs alongside albums, got \(dmInitial.topSongs.map(\.id)).")
+
+        // A failing getTopSongs endpoint must not fail the artist page.
+        let flumeInitial = try await library.loadArtistInitial(for: flume)
+        try require(Set(flumeInitial.albums.map(\.id)) == ["al-flume-1", "al-flume-2", "al-emma-flume"]
+                    && flumeInitial.topSongs.isEmpty,
+                    "Artist page must still load albums cleanly when getTopSongs fails.")
+
+        // Artist page snapshot cache serves hits synchronously within TTL and expires after 90s.
+        let snapshot = Library.ArtistPageSnapshot(
+            artist: dmInitial.artist, albums: dmInitial.albums, topSongs: dmInitial.topSongs,
+            featuredAlbums: [], mostPlayedSongs: [], similarArtists: [], similarFromGenres: false,
+            releaseCatalog: nil, secondaryLoaded: true, loadedAt: clock.now
+        )
+        library.storeArtistPageSnapshot(snapshot, for: deadmau5.id)
+        let hit = library.cachedArtistPage(for: deadmau5)
+        try require(hit?.albums.count == 3 && hit?.topSongs.count == 2 && hit?.secondaryLoaded == true,
+                    "Artist page cache must return stored snapshot immediately within TTL.")
+
+        await clock.advance(by: .seconds(91))
+        try require(library.cachedArtistPage(for: deadmau5) == nil,
+                    "Artist page cache must expire after its 90-second TTL.")
+
+        // Disconnecting clears cached artist snapshots.
+        library.storeArtistPageSnapshot(
+            Library.ArtistPageSnapshot(
+                artist: dmInitial.artist, albums: dmInitial.albums, topSongs: dmInitial.topSongs,
+                featuredAlbums: [], mostPlayedSongs: [], similarArtists: [], similarFromGenres: false,
+                releaseCatalog: nil, secondaryLoaded: true, loadedAt: clock.now
+            ),
+            for: deadmau5.id
+        )
+        library.disconnect()
+        library.server = server
+        try require(library.cachedArtistPage(for: deadmau5) == nil,
+                    "Disconnecting must wipe cached artist page snapshots.")
+        print("Coordinated artist loading returns albums and top songs together and caches cleanly.")
+    }
+
+    @MainActor static func coordinatedHomeLoadingCheck(_ origin: URL) async throws {
+        let server = try Server(address: origin.absoluteString, username: "loading-test", password: "fixture-password",
+                                allowLocalHTTP: true)
+        let library = Library()
+        library.server = server
+
+        let home = await library.loadHomeInitial()
+        try require(home.newestAlbums.map(\.id) == ["al-dm-lights", "al-sg-1"]
+                    && home.playlists.map(\.id) == ["pl-1", "pl-2"]
+                    && !home.playlistsFailed && home.newestError == nil,
+                    "Coordinated Home load must return newest albums and playlists together.")
+        try require(library.cachedHome?.newestAlbums.count == 2 && library.cachedPlaylists?.count == 2,
+                    "Coordinated Home load must populate Home and playlist session caches.")
+
+        library.disconnect()
+        try require(library.cachedHome == nil && library.cachedPlaylists == nil,
+                    "Disconnecting must wipe Home and playlist session caches.")
+        print("Coordinated Home loading populates all primary sections together and caches cleanly.")
+    }
+
+    @MainActor static func catalogPageLoaderCoalescingCheck() async throws {
+        struct Row: Identifiable, Sendable { let id: Int }
+        let clock = TestClock()
+
+        // Fast multi-page load (< publishDelay): publishes ONCE with all items deduplicated.
+        var fastPublishes: [[Int]] = []
+        let fastResult = try await CatalogPageLoader.load(
+            pageSize: 2,
+            clock: clock,
+            publishDelay: .milliseconds(350),
+            publishInterval: .milliseconds(450),
+            onPage: { batch in fastPublishes.append(batch.map(\.id)) },
+            fetchPage: { offset, _ in
+                switch offset {
+                case 0: return [Row(id: 1), Row(id: 2)]
+                case 2: return [Row(id: 2), Row(id: 3)]
+                case 4: return [Row(id: 4)]
+                default: return []
+                }
+            }
+        )
+        try require(fastResult.map(\.id) == [1, 2, 3, 4] && fastPublishes == [[1, 2, 3, 4]],
+                    "Fast multi-page catalog must publish once without intermediate re-sort jumps, got \(fastPublishes).")
+
+        // Slow multi-page load: publishes progressively once publishDelay elapses, throttled by publishInterval.
+        var slowPublishes: [[Int]] = []
+        let slowTask = Task { @MainActor in
+            try await CatalogPageLoader.load(
+                pageSize: 2,
+                clock: clock,
+                publishDelay: .milliseconds(350),
+                publishInterval: .milliseconds(450),
+                onPage: { batch in slowPublishes.append(batch.map(\.id)) },
+                fetchPage: { offset, _ in
+                    switch offset {
+                    case 0:
+                        try await clock.sleep(for: .milliseconds(400))
+                        return [Row(id: 10), Row(id: 11)]
+                    case 2:
+                        try await clock.sleep(for: .milliseconds(200))
+                        return [Row(id: 12), Row(id: 13)]
+                    case 4:
+                        try await clock.sleep(for: .milliseconds(300))
+                        return [Row(id: 14)]
+                    default:
+                        return []
+                    }
+                }
+            )
+        }
+        try await clock.waitForSleepers(1)
+        await clock.advance(by: .milliseconds(400))
+        try await clock.waitForSleepers(1)
+        try require(slowPublishes == [[10, 11]], "First slow page after 400ms must publish progressively, got \(slowPublishes).")
+        await clock.advance(by: .milliseconds(200))
+        try await clock.waitForSleepers(1)
+        try require(slowPublishes == [[10, 11]], "Second page only 200ms later must coalesce instead of re-sorting immediately.")
+        await clock.advance(by: .milliseconds(300))
+        let slowResult = try await slowTask.value
+        try require(slowResult.map(\.id) == [10, 11, 12, 13, 14]
+                    && slowPublishes == [[10, 11], [10, 11, 12, 13, 14]],
+                    "Slow multi-page catalog must throttle intermediate publishes and end with complete items, got \(slowPublishes).")
+        print("CatalogPageLoader coalesces fast loads into one publish and throttles slow progressive loads.")
+    }
+
+    @MainActor static func synchronousCachesCheck(_ origin: URL) async throws {
+        let server = try Server(address: origin.absoluteString, username: "loading-test", password: "fixture-password",
+                                allowLocalHTTP: true)
+        await AlbumDetailCache.shared.clear()
+        try require(AlbumDetailCache.shared.cachedDetail(on: server, id: "al-dm-lights") == nil,
+                    "Cleared AlbumDetailCache must return nil synchronously.")
+
+        // catalogTracks warms AlbumDetailCache so subsequent album opens hit synchronously.
+        let stub = Album(stubFrom: Track(id: "t", title: "When the Summer Dies", artist: "deadmau5 & Lights",
+                                         album: "When the Summer Dies", albumId: "al-dm-lights"))!
+        let tracks = try await server.catalogTracks(from: [stub])
+        try require(tracks.map(\.id) == ["tr-dm-lights-1"], "catalogTracks must return album tracks.")
+        let cachedDetail = AlbumDetailCache.shared.cachedDetail(on: server, id: "al-dm-lights")
+        try require(cachedDetail?.song?.map(\.id) == ["tr-dm-lights-1"],
+                    "AlbumDetailCache must serve prefetched albums synchronously with zero async hop.")
+
+        // LyricsCatalog synchronous cache stores and isolates results by track + directory candidates.
+        LyricsCatalog.clearCache()
+        let song = Track(id: "lyric-cache-1", title: "When the Summer Dies", artist: "deadmau5 & Lights",
+                         duration: 215, artistId: "ar-deadmau5-lights")
+        try require(LyricsCatalog.cachedResult(for: song) == nil, "Cleared lyrics cache must return nil.")
+        let lyricLines = SongLyrics(synced: false, lines: [SongLyrics.Line(start: nil, value: "Test line")])
+        LyricsCatalog.storeCachedResult(.lyrics(lyricLines), for: song)
+        if case .lyrics(let hit) = LyricsCatalog.cachedResult(for: song) {
+            try require(hit.lines.first?.value == "Test line", "Lyrics cache must return stored lyrics.")
+        } else {
+            throw CheckFailure("Lyrics cache missed immediately after store.")
+        }
+        let splitDir = ArtistDirectory(rawArtists: [
+            Artist(id: "ar-deadmau5", name: "Deadmau5", coverArt: nil, albumCount: 2, musicBrainzId: nil),
+            Artist(id: "ar-deadmau5-lights", name: "deadmau5 & Lights", coverArt: nil, albumCount: 1, musicBrainzId: nil)
+        ])
+        try require(LyricsCatalog.cachedResult(for: song, directory: splitDir) == nil,
+                    "Lyrics cache key must distinguish enriched artist candidates from unsplit candidates.")
+        LyricsCatalog.clearCache()
+        print("Synchronous album detail and lyrics caches hit immediately without async flashes.")
+    }
+
+    @MainActor static func connectionKeyboardCheck() throws {
+        // Return in Server advances to Username even when other fields are filled.
+        try require(
+            ConnectionSheet.returnOutcome(from: .address, address: "music.local", username: "u", password: "p", working: false) == .focus(.username),
+            "Return in Server must advance focus to Username."
+        )
+        // Return in Username advances to Password.
+        try require(
+            ConnectionSheet.returnOutcome(from: .username, address: "music.local", username: "u", password: "p", working: false) == .focus(.password),
+            "Return in Username must advance focus to Password."
+        )
+        // Return in Password connects when complete, or jumps to the first missing field.
+        try require(
+            ConnectionSheet.returnOutcome(from: .password, address: "music.local", username: "u", password: "p", working: false) == .connect,
+            "Return in Password must connect when all fields are present."
+        )
+        try require(
+            ConnectionSheet.returnOutcome(from: .password, address: "  ", username: "u", password: "p", working: false) == .focus(.address),
+            "Return in Password with empty Server must focus Server."
+        )
+        try require(
+            ConnectionSheet.returnOutcome(from: .password, address: "music.local", username: "", password: "p", working: false) == .focus(.username),
+            "Return in Password with empty Username must focus Username."
+        )
+        // Return does nothing while a connection attempt is in flight.
+        try require(
+            ConnectionSheet.returnOutcome(from: .password, address: "music.local", username: "u", password: "p", working: true) == .none,
+            "Return must be ignored while connecting."
+        )
+
+        // Global playback shortcuts suspend while editing text or while a modal sheet is open.
+        let library = Library()
+        try require(!library.playbackShortcutsSuspended, "Playback shortcuts should be active by default.")
+        library.modalSheetActive = true
+        try require(library.playbackShortcutsSuspended, "Playback shortcuts must suspend while a modal sheet is open.")
+        library.modalSheetActive = false
+        library.textInputActive = true
+        try require(library.playbackShortcutsSuspended, "Playback shortcuts must suspend while a text field is focused.")
+        library.textInputActive = false
+        try require(!library.playbackShortcutsSuspended, "Playback shortcuts must resume once sheets and text input end.")
+        print("Connection sheet keyboard flow and playback shortcut suspension passed.")
     }
 }
 

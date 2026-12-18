@@ -17,21 +17,72 @@ from xml.sax.saxutils import escape
 SERVICE = "urn:schemas-upnp-org:service:AVTransport:1"
 DEVICE_ID = "A001AD00-ABCD-4000-8000-D00100000001"
 CANCELLATION_CASES = {"replace", "pause", "switch-output"}
+SILENT_STALL_CASES = {"silent-stall-playing", "silent-stall-timeout", "silent-stall-stopped", "silent-stall-stopped-other-uri"}
 
 
 class Renderer:
     def __init__(self):
         self.lock = threading.Lock()
         self.gate = threading.Event()
-        self.loads = self.plays = self.stops = self.next_loads = self.pauses = self.polls = 0
+        self.loads = self.plays = self.stops = self.next_loads = self.pauses = self.polls = self.seeks = 0
         self.uri = "http://127.0.0.1/previous-track"
         self.started = None
         self.virtual_offset = 0.0
+        self.pre_seek_offset = None
         self.next_uri = None
         self.provisional_play = False
         self.report_false_start = False
         self.paused = False
         self.played_old = False
+        self.frozen_position = None
+        self.stalled_state = None
+        self.stalled_uri = None
+        self.stream_sock = None
+
+    def close_stream_socket(self):
+        sock = self.stream_sock
+        self.stream_sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def open_stalled_stream(self, uri):
+        parsed = urlsplit(uri)
+        if not parsed.hostname or not parsed.port:
+            return
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16_384)
+            sock.settimeout(2.0)
+            sock.connect((parsed.hostname, parsed.port))
+            req = f"GET {parsed.path} HTTP/1.1\r\nHost: {parsed.hostname}\r\n\r\n".encode()
+            sock.sendall(req)
+            sock.recv(16_384)
+        except OSError:
+            sock.close()
+            return
+        with self.lock:
+            if self.uri != uri:
+                sock.close()
+                return
+            self.close_stream_socket()
+            self.stream_sock = sock
+
+    def drop_stream(self, uri):
+        # A woken Denon fetches the start of the audio, then drops the connection and sits in STOPPED.
+        self.open_stalled_stream(uri)
+        with self.lock:
+            self.close_stream_socket()
+
+    def freeze(self, *, state="PLAYING", clear_uri=False):
+        with self.lock:
+            pos = int(self.elapsed_seconds()) if self.started is not None else 0
+            self.frozen_position = pos
+            self.stalled_state = state
+            self.stalled_uri = "" if clear_uri else None
+            return {"position": pos}
 
     def elapsed_seconds(self):
         if self.started is None:
@@ -60,8 +111,13 @@ class Renderer:
                 self.uri = fields["CurrentURI"]
                 self.started = None
                 self.virtual_offset = 0.0
+                self.pre_seek_offset = None
                 self.provisional_play = False
                 self.paused = False
+                self.frozen_position = None
+                self.stalled_state = None
+                self.stalled_uri = None
+                self.close_stream_socket()
             elif action == "SetNextAVTransportURI":
                 self.next_uri = fields["NextURI"]
                 if mode in {"slow-queue-update", "slow-catalog-update", "rapid-skip-preload"} and self.next_loads == 0:
@@ -78,14 +134,38 @@ class Renderer:
                 if mode == "missing-play" and self.plays == 1:
                     return ("sleep", 0.4), {}
                 self.played_old |= self.uri.endswith("/previous-track")
+                if mode == "denon-wake-drop" and self.loads == 1:
+                    return ("stream-drop", self.uri), {}
                 if mode == "false-start-paused":
                     self.report_false_start = True
                     return ("none", 0), {}
                 self.paused = False
                 self.started = time.monotonic()
-                self.virtual_offset = 0.0
+                if self.pre_seek_offset is not None:
+                    self.virtual_offset = self.pre_seek_offset
+                    self.pre_seek_offset = None
+                else:
+                    self.virtual_offset = 0.0
                 if mode == "lost-reply" and self.plays == 1:
                     return ("sleep", 0.4), {}
+                if mode in SILENT_STALL_CASES and self.loads == 1:
+                    return ("stream-stall", self.uri), {}
+            elif action == "Seek":
+                self.seeks += 1
+                if mode == "reject-pre-seek" and self.started is None:
+                    return ("none", 0), {"errorCode": "701"}
+                target = fields.get("Target", "")
+                parts = target.split(":")
+                if len(parts) == 3:
+                    try:
+                        seconds = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+                        if self.started is None:
+                            self.pre_seek_offset = seconds
+                        else:
+                            self.started = time.monotonic()
+                            self.virtual_offset = seconds
+                    except ValueError:
+                        pass
             elif action == "Pause":
                 self.paused = True
                 if mode == "slow-queue-update":
@@ -97,13 +177,20 @@ class Renderer:
                 self.stops += 1
                 self.started = None
                 self.virtual_offset = 0.0
+                self.pre_seek_offset = None
+                self.frozen_position = None
+                self.stalled_state = None
+                self.stalled_uri = None
+                self.close_stream_socket()
             elif action == "GetTransportInfo":
                 self.polls += 1
+                if self.stalled_state is not None:
+                    return ("none", 0), {"CurrentTransportState": self.stalled_state}
                 if self.report_false_start:
                     self.report_false_start = False
                     self.paused = True
                     return ("none", 0), {"CurrentTransportState": "PLAYING"}
-                if mode == "end-clock-reset" and self.loads == 1 and self.started is not None:
+                if mode in {"end-clock-reset", "end-clock-reset-silence"} and self.loads == 1 and self.started is not None:
                     if self.elapsed_seconds() >= 6:
                         return ("none", 0), {"CurrentTransportState": "STOPPED"}
                 if self.paused:
@@ -112,17 +199,22 @@ class Renderer:
                     return ("none", 0), {"CurrentTransportState": "TRANSITIONING"}
                 return ("none", 0), {"CurrentTransportState": "PLAYING" if self.started is not None or self.provisional_play else "STOPPED"}
             elif action == "GetPositionInfo":
+                if self.frozen_position is not None:
+                    elapsed = self.frozen_position
+                    uri = self.stalled_uri if self.stalled_uri is not None else self.uri
+                    return ("none", 0), {"TrackURI": uri, "RelTime": f"{elapsed // 3600:02d}:{(elapsed % 3600) // 60:02d}:{elapsed % 60:02d}", "TrackDuration": "00:00:30"}
                 elapsed = int(self.elapsed_seconds()) if self.started is not None else 0
                 if mode == "slow-position":
                     elapsed = max(0, elapsed - 4)
                 if mode == "slow-transition":
                     elapsed = max(0, elapsed - 5)
-                if mode == "end-clock-reset" and self.loads == 1:
+                if mode in {"end-clock-reset", "end-clock-reset-silence"} and self.loads == 1:
                     if 2 <= elapsed < 4:
                         elapsed = 28
                     elif elapsed >= 4:
                         elapsed = 0
-                return ("none", 0), {"TrackURI": self.uri, "RelTime": f"00:00:{elapsed:02d}", "TrackDuration": "00:00:30"}
+                duration = "00:03:00" if mode == "delayed-arm" else "00:00:30"
+                return ("none", 0), {"TrackURI": self.uri, "RelTime": f"{elapsed // 3600:02d}:{(elapsed % 3600) // 60:02d}:{elapsed % 60:02d}", "TrackDuration": duration}
             return ("none", 0), {}
 
     def advance(self, *, playing):
@@ -139,7 +231,7 @@ class Renderer:
 
     def counts(self):
         with self.lock:
-            return {"loads": self.loads, "plays": self.plays, "stops": self.stops, "playedOld": self.played_old, "nextLoads": self.next_loads, "pauses": self.pauses, "polls": self.polls}
+            return {"loads": self.loads, "plays": self.plays, "stops": self.stops, "playedOld": self.played_old, "nextLoads": self.next_loads, "pauses": self.pauses, "polls": self.polls, "seeks": self.seeks}
 
 
 class DenonTelnetStub:
@@ -206,7 +298,7 @@ class DenonTelnetStub:
 
 class Fixture(BaseHTTPRequestHandler):
     denon_telnet = DenonTelnetStub()
-    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "denon-wake", *CANCELLATION_CASES)}
+    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "end-clock-reset-silence", "denon-wake", "denon-wake-drop", "switch-loop", "delayed-arm", "flac-slice-resume", "pre-seek", "reject-pre-seek", *CANCELLATION_CASES, *SILENT_STALL_CASES)}
 
     def log_message(self, *_):
         pass
@@ -266,13 +358,161 @@ class Fixture(BaseHTTPRequestHandler):
         if self.path.startswith("/rest/"):
             response = {"status": "ok", "version": "1.16.1", "type": "fixture"}
             endpoint = self.path.split("?", 1)[0]
+            qs = parse_qs(parsed.query)
             if endpoint == "/rest/scrobble.view":
                 type(self).scrobbles.append(self.path.split("?", 1)[1])
             repeat = {"id": "heard-sibling", "title": "Another Song", "albumId": "heard-album"}
             if endpoint == "/rest/getArtists.view":
-                response["artists"] = {"index": [{"artist": [
+                artists = [
                     {"id": str(number), "name": f"Artist {number:02}"} for number in range(1, 43)
-                ]}]}
+                ]
+                if qs.get("u", [""])[0] != "release-scan":
+                    artists.extend([
+                        {"id": "ar-deadmau5", "name": "Deadmau5", "coverArt": "ca-deadmau5", "albumCount": 2},
+                        {"id": "ar-deadmau5-lights", "name": "deadmau5 & Lights", "coverArt": "ca-dm-lights", "albumCount": 1},
+                        {"id": "ar-flume", "name": "Flume", "coverArt": "ca-flume", "albumCount": 2},
+                        {"id": "ar-emma-flume", "name": "Emma Louise & Flume", "coverArt": "ca-emma-flume", "albumCount": 1},
+                        {"id": "ar-simon-garfunkel", "name": "Simon & Garfunkel", "coverArt": "ca-sg", "albumCount": 2},
+                    ])
+                response["artists"] = {"index": [{"artist": artists}]}
+            elif endpoint == "/rest/getArtist.view":
+                artist_id = qs.get("id", [""])[0]
+                catalog = {
+                    "ar-deadmau5": {
+                        "id": "ar-deadmau5",
+                        "name": "Deadmau5",
+                        "coverArt": "ca-deadmau5",
+                        "albumCount": 2,
+                        "album": [
+                            {"id": "al-dm-1", "name": "4x4=12", "artist": "Deadmau5", "artistId": "ar-deadmau5", "year": 2010},
+                            {"id": "al-dm-2", "name": "Random Album Title", "artist": "Deadmau5", "artistId": "ar-deadmau5", "year": 2008},
+                        ],
+                    },
+                    "ar-deadmau5-lights": {
+                        "id": "ar-deadmau5-lights",
+                        "name": "deadmau5 & Lights",
+                        "coverArt": "ca-dm-lights",
+                        "albumCount": 1,
+                        "album": [
+                            {
+                                "id": "al-dm-lights",
+                                "name": "When the Summer Dies",
+                                "artist": "deadmau5 & Lights",
+                                "artistId": "ar-deadmau5-lights",
+                                "artists": [{"id": "ar-deadmau5-lights", "name": "deadmau5 & Lights"}],
+                                "year": 2021,
+                            }
+                        ],
+                    },
+                    "ar-flume": {
+                        "id": "ar-flume",
+                        "name": "Flume",
+                        "coverArt": "ca-flume",
+                        "albumCount": 2,
+                        "album": [
+                            {"id": "al-flume-1", "name": "Skin", "artist": "Flume", "artistId": "ar-flume", "year": 2016},
+                            {"id": "al-flume-2", "name": "Hi This Is Flume", "artist": "Flume", "artistId": "ar-flume", "year": 2019},
+                        ],
+                    },
+                    "ar-emma-flume": {
+                        "id": "ar-emma-flume",
+                        "name": "Emma Louise & Flume",
+                        "coverArt": "ca-emma-flume",
+                        "albumCount": 1,
+                        "album": [
+                            {
+                                "id": "al-emma-flume",
+                                "name": "DUMB",
+                                "artist": "Emma Louise & Flume",
+                                "artistId": "ar-emma-flume",
+                                "artists": [{"id": "ar-emma-flume", "name": "Emma Louise & Flume"}],
+                                "year": 2025,
+                            }
+                        ],
+                    },
+                    "ar-simon-garfunkel": {
+                        "id": "ar-simon-garfunkel",
+                        "name": "Simon & Garfunkel",
+                        "coverArt": "ca-sg",
+                        "albumCount": 2,
+                        "album": [
+                            {"id": "al-sg-1", "name": "Bridge Over Troubled Water", "artist": "Simon & Garfunkel", "artistId": "ar-simon-garfunkel", "year": 1970},
+                            {"id": "al-sg-2", "name": "Bookends", "artist": "Simon & Garfunkel", "artistId": "ar-simon-garfunkel", "year": 1968},
+                        ],
+                    },
+                    "ar-dup-main": {
+                        "id": "ar-dup-main",
+                        "name": "DupMain",
+                        "albumCount": 2,
+                        "album": [
+                            {"id": "al-dup-shared", "name": "Shared Album", "artist": "DupMain & DupGuest", "artistId": "ar-dup-collab", "year": 2022},
+                            {"id": "al-dup-solo", "name": "Solo Album", "artist": "DupMain", "artistId": "ar-dup-main", "year": 2020},
+                        ],
+                    },
+                    "ar-dup-collab": {
+                        "id": "ar-dup-collab",
+                        "name": "DupMain & DupGuest",
+                        "albumCount": 2,
+                        "album": [
+                            {"id": "al-dup-shared", "name": "Shared Album", "artist": "DupMain & DupGuest", "artistId": "ar-dup-collab", "year": 2022},
+                            {"id": "al-dup-extra", "name": "Extra Collab Album", "artist": "DupMain & DupGuest", "artistId": "ar-dup-collab", "year": 2023},
+                        ],
+                    },
+                }
+                if artist_id in catalog:
+                    response["artist"] = catalog[artist_id]
+                else:
+                    response["status"] = "failed"
+                    response["error"] = {"code": 70, "message": f"Artist not found: {artist_id}"}
+            elif endpoint == "/rest/getAlbum.view":
+                album_id = qs.get("id", [""])[0]
+                albums = {
+                    "al-dm-lights": {
+                        "id": "al-dm-lights",
+                        "name": "When the Summer Dies",
+                        "artist": "deadmau5 & Lights",
+                        "artistId": "ar-deadmau5-lights",
+                        "artists": [{"id": "ar-deadmau5-lights", "name": "deadmau5 & Lights"}],
+                        "year": 2021,
+                        "song": [
+                            {
+                                "id": "tr-dm-lights-1",
+                                "title": "When the Summer Dies",
+                                "artist": "deadmau5 & Lights",
+                                "artistId": "ar-deadmau5-lights",
+                                "artists": [{"id": "ar-deadmau5-lights", "name": "deadmau5 & Lights"}],
+                                "album": "When the Summer Dies",
+                                "albumId": "al-dm-lights",
+                                "duration": 215,
+                            }
+                        ],
+                    },
+                    "al-sg-1": {
+                        "id": "al-sg-1",
+                        "name": "Bridge Over Troubled Water",
+                        "artist": "Simon & Garfunkel",
+                        "artistId": "ar-simon-garfunkel",
+                        "artists": [{"id": "ar-simon-garfunkel", "name": "Simon & Garfunkel"}],
+                        "year": 1970,
+                        "song": [
+                            {
+                                "id": "tr-sg-1",
+                                "title": "Bridge Over Troubled Water",
+                                "artist": "Simon & Garfunkel",
+                                "artistId": "ar-simon-garfunkel",
+                                "artists": [{"id": "ar-simon-garfunkel", "name": "Simon & Garfunkel"}],
+                                "album": "Bridge Over Troubled Water",
+                                "albumId": "al-sg-1",
+                                "duration": 292,
+                            }
+                        ],
+                    },
+                }
+                if album_id in albums:
+                    response["album"] = albums[album_id]
+                else:
+                    response["status"] = "failed"
+                    response["error"] = {"code": 70, "message": f"Album not found: {album_id}"}
             elif endpoint == "/rest/getSonicSimilarTracks.view":
                 if "id=seed" in self.path:
                     response["sonicMatch"] = [{"entry": repeat}]
@@ -287,6 +527,29 @@ class Fixture(BaseHTTPRequestHandler):
             elif endpoint == "/rest/getRandomSongs.view":
                 fresh = {"id": "unplayed-library-song", "title": "Unplayed Song", "albumId": "unplayed-album"}
                 response["randomSongs"] = {"song": [repeat, fresh]}
+            elif endpoint == "/rest/getTopSongs.view":
+                artist_name = qs.get("artist", [""])[0].lower()
+                if artist_name == "deadmau5":
+                    response["topSongs"] = {"song": [
+                        {"id": "top-dm-1", "title": "Strobe", "artist": "Deadmau5", "album": "For Lack of a Better Name", "albumId": "al-dm-1", "duration": 637},
+                        {"id": "top-dm-1", "title": "Strobe (Duplicate)", "artist": "Deadmau5", "duration": 637},
+                        {"id": "top-dm-vid", "title": "Strobe Video", "artist": "Deadmau5", "isVideo": True, "duration": 637},
+                        {"id": "top-dm-2", "title": "Ghosts 'n' Stuff", "artist": "Deadmau5", "album": "For Lack of a Better Name", "albumId": "al-dm-1", "duration": 328},
+                    ]}
+                elif artist_name == "flume":
+                    response["status"] = "failed"
+                    response["error"] = {"code": 70, "message": "Top songs unavailable"}
+            elif endpoint == "/rest/getAlbumList2.view":
+                if qs.get("type", [""])[0] == "newest":
+                    response["albumList2"] = {"album": [
+                        {"id": "al-dm-lights", "name": "When the Summer Dies", "artist": "deadmau5 & Lights", "artistId": "ar-deadmau5-lights", "year": 2021},
+                        {"id": "al-sg-1", "name": "Bridge Over Troubled Water", "artist": "Simon & Garfunkel", "artistId": "ar-simon-garfunkel", "year": 1970},
+                    ]}
+            elif endpoint == "/rest/getPlaylists.view":
+                response["playlists"] = {"playlist": [
+                    {"id": "pl-1", "name": "Late Night", "owner": "loading-test"},
+                    {"id": "pl-2", "name": "Focus", "owner": "other-user"},
+                ]}
             self.reply(json.dumps({"subsonic-response": response}), "application/json")
             return
         if len(parts) != 2 or parts[0] not in self.renderers:
@@ -308,6 +571,11 @@ class Fixture(BaseHTTPRequestHandler):
         elif endpoint == "stall" and mode == "stopped-handoff":
             self.renderers[mode].stall()
             self.reply("{}", "application/json")
+        elif endpoint == "freeze" and mode in SILENT_STALL_CASES:
+            qs = parse_qs(parsed.query)
+            state = qs.get("state", ["PLAYING"])[0]
+            clear_uri = qs.get("clear_uri", ["0"])[0] == "1"
+            self.reply(json.dumps(self.renderers[mode].freeze(state=state, clear_uri=clear_uri)), "application/json")
         elif endpoint == "description":
             self.reply(
                 f"<root><device><friendlyName>Test Receiver</friendlyName><UDN>uuid:{DEVICE_ID}</UDN>"
@@ -334,6 +602,10 @@ class Fixture(BaseHTTPRequestHandler):
             time.sleep(delay)
         elif wait_kind == "gate":
             self.renderers[mode].wait_gate(delay)
+        elif wait_kind == "stream-stall":
+            self.renderers[mode].open_stalled_stream(delay)
+        elif wait_kind == "stream-drop":
+            self.renderers[mode].drop_stream(delay)
         body = "".join(f"<{key}>{escape(value)}</{key}>" for key, value in response.items())
         self.reply(
             '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>'

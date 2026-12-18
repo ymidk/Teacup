@@ -1,6 +1,5 @@
 import AppKit
 import OSLog
-import SwiftUI
 
 /// Network receiver discovery, volume control, dropout capture, system sleep/wake,
 /// and thin DLNA effect execution for the playback state machine.
@@ -73,9 +72,8 @@ extension Library {
         outputVerifiedAt.removeAll(keepingCapacity: true); verifiedOutputs = []
         defer { scanningOutputs = false; restoringOutput = false }
 
-        let defaults = UserDefaults.standard
-        var known = defaults.dictionary(forKey: Self.knownOutputKey) as? [String: String] ?? [:]
-        if let preferredOutput, let address = defaults.url(forKey: Self.selectedOutputAddressKey) { known[preferredOutput] = address.absoluteString }
+        var known = settings.knownOutputAddresses
+        if let preferredOutput, let address = settings.selectedOutputAddress { known[preferredOutput] = address.absoluteString }
         if let renderer { known[renderer.rememberedID] = renderer.descriptionURL.absoluteString }
         let started = appClock.now
         await withTaskGroup(of: DLNARenderer?.self) { group in
@@ -124,17 +122,18 @@ extension Library {
     func selectOutput(_ destination: DLNARenderer?) {
         guard canSelectOutput else { return }
         if let destination {
-            guard outputs.contains(destination) else { return }
-            var known = UserDefaults.standard.dictionary(forKey: Self.knownOutputKey) as? [String: String] ?? [:]
+            guard verifiedOutputs.contains(destination) || renderer == destination else { return }
+            outputVerifiedAt[destination.rememberedID] = appClock.now
+            var known = settings.knownOutputAddresses
             if known.count >= 8, known[destination.rememberedID] == nil, let cachedID = known.keys.sorted().first {
                 known.removeValue(forKey: cachedID)
             }
             known[destination.rememberedID] = destination.descriptionURL.absoluteString
-            UserDefaults.standard.set(known, forKey: Self.knownOutputKey)
+            settings.knownOutputAddresses = known
         }
         preferredOutput = destination?.rememberedID
-        UserDefaults.standard.set(preferredOutput, forKey: Self.selectedOutputKey)
-        UserDefaults.standard.set(destination?.descriptionURL, forKey: Self.selectedOutputAddressKey)
+        settings.selectedOutputID = preferredOutput
+        settings.selectedOutputAddress = destination?.descriptionURL
         restoringOutput = false
         activateOutput(destination, prewake: true)
     }
@@ -153,9 +152,6 @@ extension Library {
         monitorVolume(destination)
         dispatch(.selectOutput(descriptor, prewake: prewake, hasPendingCleanup: hasCleanup, playedOnPrevious: playedHere))
     }
-
-    func cancelCast() { dispatch(.cancelStart) }
-    func clearNextCast() { dlna.clearUpcoming() }
 
     func stopRelay() {
         cancelAllPlaybackTimers()
@@ -241,14 +237,8 @@ extension Library {
         dispatch(.finishSyncNext(commandToken: cmdToken))
     }
 
-    func adoptReceiverTrack(_ armed: DLNAPlaybackSession.Upcoming, sample: DLNAPlaybackSample) -> Bool {
-        guard dlna.upcoming === armed, armed.relay != nil,
-              let token = playback.activeToken, let stream = armed.stream else { return false }
-        dispatch(.outputSampled(token: token, sample: sample, armedEntry: armed.entry, armedStream: stream, hasQueueUpdate: false))
-        return playback.queue.currentID == armed.entry.id
-    }
-
     func startDLNAOutput(token: PlaybackToken, entry: PlaybackQueue.Entry, resumeAt: Double) {
+        stopMacOutput()
         guard let device = renderer,
               let resource = castResource(entry.track, fallback: playableURL(for: entry.track)) else { return }
         lastObservedTransferFault = .distantPast
@@ -257,7 +247,8 @@ extension Library {
             switch result {
             case .success(let confirmed):
                 self.dispatch(.startConfirmed(token: token, stream: confirmed.stream,
-                                              sample: confirmed.sample, resumed: confirmed.resumed))
+                                              sample: confirmed.sample, resumed: confirmed.resumed,
+                                              streamOffset: confirmed.streamOffset))
             case .failure(let error):
                 self.dispatch(.startFailed(token: token, message: error.localizedDescription))
             }
@@ -299,12 +290,15 @@ extension Library {
         }
     }
 
-    func checkDLNATransferFault() {
+    func checkDLNATransferFault(token: PlaybackToken) {
         guard let relay = dlna.relay,
               let fault = PlaybackDiagnostics.shared.recentTransferFault(stream: relay.traceID,
                                                                          since: lastObservedTransferFault) else { return }
         lastObservedTransferFault = fault.time
         captureDropout(fault.trigger, at: fault.time, covering: fault.span)
+        if fault.trigger == .transferFailed {
+            dispatch(.outputTransferFailed(token: token))
+        }
     }
 
     func dropoutMark(at time: Date = .now) -> PlaybackDiagnostics.Mark? {

@@ -365,21 +365,13 @@ extension Server {
             .filter { !$0.isEmpty && seenArtistIDs.insert($0).inserted }
             .prefix(3)
         if !artistIDs.isEmpty {
-            let artistGroups = try await withThrowingTaskGroup(of: (Int, [Track]).self, returning: [[Track]].self) { group in
-                for (index, id) in artistIDs.enumerated() {
-                    group.addTask {
-                        do {
-                            let result = try await request("getSimilarSongs2", ["id": id, "count": "30"], timeout: 5)
-                            return (index, result.similarSongs2?.song ?? [])
-                        } catch {
-                            try Task.checkCancellation()
-                            return (index, [])
-                        }
-                    }
+            let artistGroups = try await concurrentTryMap(Array(artistIDs)) { id in
+                do {
+                    return try await request("getSimilarSongs2", ["id": id, "count": "30"], timeout: 5).similarSongs2?.song ?? []
+                } catch {
+                    try Task.checkCancellation()
+                    return []
                 }
-                var result = Array(repeating: [Track](), count: artistIDs.count)
-                for try await (index, tracks) in group { result[index] = tracks }
-                return result
             }
             for tracks in artistGroups { add(tracks, source: .artist) }
         }
@@ -403,26 +395,18 @@ extension Server {
                 }
                 return [(genre, nil, nil)]
             }
-            let groups = try await withThrowingTaskGroup(of: (Int, [Track]).self, returning: [[Track]].self) { group in
-                for (index, item) in requests.enumerated() {
-                    group.addTask {
-                        do {
-                            var params = ["genre": item.genre, "size": "45"]
-                            if let from = item.fromYear, let to = item.toYear {
-                                params["fromYear"] = from
-                                params["toYear"] = to
-                            }
-                            let result = try await request("getRandomSongs", params, timeout: 5)
-                            return (index, result.randomSongs?.song ?? [])
-                        } catch {
-                            try Task.checkCancellation()
-                            return (index, [])
-                        }
+            let groups = try await concurrentTryMap(requests) { item in
+                do {
+                    var params = ["genre": item.genre, "size": "45"]
+                    if let from = item.fromYear, let to = item.toYear {
+                        params["fromYear"] = from
+                        params["toYear"] = to
                     }
+                    return try await request("getRandomSongs", params, timeout: 5).randomSongs?.song ?? []
+                } catch {
+                    try Task.checkCancellation()
+                    return []
                 }
-                var result = Array(repeating: [Track](), count: requests.count)
-                for try await (index, tracks) in group { result[index] = tracks }
-                return result
             }
             for tracks in groups { add(tracks, source: .genre) }
         }

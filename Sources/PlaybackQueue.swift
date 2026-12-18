@@ -132,7 +132,7 @@ struct PlaybackQueue: Codable, Sendable {
 }
 
 struct PlaybackCheckpoint: Codable, Sendable {
-    static let key = "playback-checkpoint"
+    static var key: String { Settings.Key.playbackCheckpoint }
     var queue: PlaybackQueue
     let serverID: String?
     let position: Double

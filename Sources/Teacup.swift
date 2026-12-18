@@ -1,25 +1,60 @@
 import AppKit
-import AVFoundation
-import AVKit
-import CoreAudio
-import CryptoKit
-import Darwin
-import ImageIO
-import OSLog
-import Security
 import SwiftUI
 import UniformTypeIdentifiers
 
 #if !TEACUP_TEST
+@MainActor final class TextInputResponderObserver {
+    private let onChange: (Bool) -> Void
+    private var notificationTokens: [NSObjectProtocol] = []
+    private var keyWindowObserver: NSKeyValueObservation?
+
+    init(onChange: @escaping (Bool) -> Void) {
+        self.onChange = onChange
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification,
+            NSText.didBeginEditingNotification,
+            NSText.didEndEditingNotification
+        ]
+        for name in names {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+            notificationTokens.append(token)
+        }
+        refresh()
+    }
+
+    private func refresh() {
+        let keyWindow = NSApp.keyWindow
+        keyWindowObserver = keyWindow?.observe(\.firstResponder, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.updateState() }
+        }
+        updateState()
+    }
+
+    private func updateState() {
+        let editing = NSApp.keyWindow?.firstResponder is NSTextView
+        onChange(editing)
+    }
+}
+
 @main struct TeacupApp: App {
     @StateObject private var library: Library
     private let systemNowPlaying: SystemNowPlaying
+    private let textInputObserver: TextInputResponderObserver
 
     init() {
         SavedServer.migrateDefaultsIfNeeded()
-        let library = Library(checkpointDefaults: .standard)
+        let library = Library(settings: .standard, persistsCheckpoint: true)
         _library = StateObject(wrappedValue: library)
         systemNowPlaying = SystemNowPlaying(library: library)
+        textInputObserver = TextInputResponderObserver { [weak library] active in
+            if let library, library.textInputActive != active {
+                library.textInputActive = active
+            }
+        }
     }
     var body: some Scene {
         Window("Teacup", id: "library") { Shelf(library: library) }
@@ -38,35 +73,36 @@ import UniformTypeIdentifiers
                         }
                     }
                     .keyboardShortcut("o")
+                    .disabled(library.modalSheetActive)
                 }
                 CommandMenu("Playback") {
                     Button("Play/Pause", action: library.toggle)
                         .keyboardShortcut(.space, modifiers: [])
-                        .disabled(library.queue.isEmpty || !library.canStartPlayback)
+                        .disabled(library.playbackShortcutsSuspended || library.queue.isEmpty || !library.canStartPlayback)
                     Button("Previous Track", action: library.previous)
                         .keyboardShortcut(.leftArrow)
-                        .disabled(library.current == nil || !library.canStartPlayback)
+                        .disabled(library.playbackShortcutsSuspended || library.current == nil || !library.canStartPlayback)
                     Button("Next Track", action: library.next)
                         .keyboardShortcut(.rightArrow)
-                        .disabled(!library.canAdvance)
+                        .disabled(library.playbackShortcutsSuspended || !library.canAdvance)
                     Divider()
                     Button("Back 10 Seconds") { library.seek(library.position - 10) }
                         .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
-                        .disabled(library.length <= 0 || library.outputBusy)
+                        .disabled(library.playbackShortcutsSuspended || library.length <= 0 || library.outputBusy)
                     Button("Forward 10 Seconds") { library.seek(library.position + 10) }
                         .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
-                        .disabled(library.length <= 0 || library.outputBusy)
+                        .disabled(library.playbackShortcutsSuspended || library.length <= 0 || library.outputBusy)
                     Divider()
                     Button("Volume Up") { library.adjustVolume(by: 0.05) }
                         .keyboardShortcut(.upArrow)
-                        .disabled(library.renderer != nil && library.receiverVolume == nil)
+                        .disabled(library.playbackShortcutsSuspended || (library.renderer != nil && library.receiverVolume == nil))
                     Button("Volume Down") { library.adjustVolume(by: -0.05) }
                         .keyboardShortcut(.downArrow)
-                        .disabled(library.renderer != nil && library.receiverVolume == nil)
+                        .disabled(library.playbackShortcutsSuspended || (library.renderer != nil && library.receiverVolume == nil))
                     Divider()
                     Button("Mark Dropout") { Task { await library.markDropout() } }
                         .keyboardShortcut("d", modifiers: [.command, .shift])
-                        .disabled(!library.canMarkDropout)
+                        .disabled(library.modalSheetActive || !library.canMarkDropout)
                 }
             }
     }

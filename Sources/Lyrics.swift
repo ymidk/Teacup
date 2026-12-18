@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct SongLyrics: Sendable {
     struct Line: Sendable {
@@ -28,7 +29,7 @@ struct SongLyrics: Sendable {
 }
 
 enum LyricsCatalog {
-    private struct Entry: Decodable {
+    struct Entry: Decodable, Sendable {
         let trackName: String
         let artistName: String
         let albumName: String?
@@ -44,38 +45,145 @@ enum LyricsCatalog {
 
     private static let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
 
-    static func lookup(_ song: Track) async throws -> Result {
+    private struct CacheState {
+        var entries: [String: Result] = [:]
+        var order: [String] = []
+    }
+
+    private static let cacheCapacity = 64
+    private static let cache = OSAllocatedUnfairLock<CacheState>(initialState: CacheState())
+
+    static func cacheKey(for song: Track, directory: ArtistDirectory = .empty) -> String {
+        let candidates = artistQueryCandidates(for: song, directory: directory).joined(separator: "\u{1F}")
+        return "\(song.id)\u{1E}\(candidates)"
+    }
+
+    static func cachedResult(for song: Track, directory: ArtistDirectory = .empty) -> Result? {
+        let key = cacheKey(for: song, directory: directory)
+        return cache.withLock { $0.entries[key] }
+    }
+
+    static func storeCachedResult(_ result: Result, for song: Track, directory: ArtistDirectory = .empty) {
+        let key = cacheKey(for: song, directory: directory)
+        cache.withLock { state in
+            if state.entries[key] == nil {
+                state.order.append(key)
+                if state.order.count > cacheCapacity {
+                    let evicted = state.order.removeFirst()
+                    state.entries[evicted] = nil
+                }
+            }
+            state.entries[key] = result
+        }
+    }
+
+    static func clearCache() {
+        cache.withLock { state in
+            state.entries.removeAll()
+            state.order.removeAll()
+        }
+    }
+
+    static func artistQueryCandidates(for song: Track, directory: ArtistDirectory = .empty) -> [String] {
+        var candidates: [String] = []
+        var seen = Set<String>()
+        func append(_ raw: String?) {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else { return }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted { candidates.append(trimmed) }
+        }
+        let credited = song.creditedArtists(using: directory).map(\.name)
+        for name in credited { append(name) }
+        if credited.count > 1 {
+            append(credited.joined(separator: ", "))
+        }
+        append(song.artist)
+        return candidates
+    }
+
+    static func artistMatches(entryArtist: String, for song: Track, directory: ArtistDirectory = .empty) -> Bool {
+        let candidates = artistQueryCandidates(for: song, directory: directory)
+        let entryNorm = normalized(entryArtist)
+        guard !entryNorm.isEmpty else { return false }
+        if candidates.contains(where: { normalized($0) == entryNorm }) { return true }
+        let creditedNorms = Set(song.creditedArtists(using: directory).map { normalized($0.name) }.filter { !$0.isEmpty })
+        guard creditedNorms.count > 1 else { return false }
+        let entryParts = Set(
+            ArtistCredits.splitDisplay(entryArtist, allowAmbiguous: true)
+                .flatMap { ArtistDirectory.splitCollaboration($0) }
+                .map { normalized($0) }
+                .filter { !$0.isEmpty }
+        )
+        return !entryParts.isEmpty && entryParts.isSubset(of: creditedNorms)
+    }
+
+    static func lookup(_ song: Track, directory: ArtistDirectory = .empty, forceRefresh: Bool = false) async throws -> Result {
+        if !forceRefresh, let cached = cachedResult(for: song, directory: directory) {
+            return cached
+        }
+        let result = try await lookup(
+            song,
+            directory: directory,
+            fetchExact: { query in try await request("get-cached", query: query) },
+            fetchSearch: { query in try await request("search", query: query) ?? [] }
+        )
+        storeCachedResult(result, for: song, directory: directory)
+        return result
+    }
+
+    static func lookup(
+        _ song: Track,
+        directory: ArtistDirectory = .empty,
+        fetchExact: ([URLQueryItem]) async throws -> Entry?,
+        fetchSearch: ([URLQueryItem]) async throws -> [Entry]
+    ) async throws -> Result {
         let title = song.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let artist = song.artist?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !title.isEmpty, !artist.isEmpty else { return .notFound }
+        let artistCandidates = artistQueryCandidates(for: song, directory: directory)
+        guard !title.isEmpty, !artistCandidates.isEmpty else { return .notFound }
         let album = song.album?.trimmingCharacters(in: .whitespacesAndNewlines)
         let duration = song.duration.flatMap { (1...3600).contains($0) ? $0 : nil }
-        let signature = [URLQueryItem(name: "track_name", value: title), URLQueryItem(name: "artist_name", value: artist)]
-        var exact = signature
-        if let album, !album.isEmpty { exact.append(URLQueryItem(name: "album_name", value: album)) }
-        if let duration { exact.append(URLQueryItem(name: "duration", value: String(Int(duration.rounded())))) }
 
         let keyTitle = normalized(title)
-        let keyArtist = normalized(artist)
+        let keyAlbum = normalized(album ?? "")
         func matches(_ entry: Entry) -> Bool {
-            guard normalized(entry.trackName) == keyTitle, normalized(entry.artistName) == keyArtist else { return false }
+            guard normalized(entry.trackName) == keyTitle,
+                  artistMatches(entryArtist: entry.artistName, for: song, directory: directory) else { return false }
             if let duration { return entry.duration.map { abs($0 - duration) <= 2 } ?? false }
             return true
         }
 
-        if let entry: Entry = try await request("get-cached", query: exact), matches(entry) {
-            return result(entry)
+        for artist in artistCandidates {
+            var exact = [URLQueryItem(name: "track_name", value: title), URLQueryItem(name: "artist_name", value: artist)]
+            if let album, !album.isEmpty { exact.append(URLQueryItem(name: "album_name", value: album)) }
+            if let duration { exact.append(URLQueryItem(name: "duration", value: String(Int(duration.rounded())))) }
+            if let entry = try await fetchExact(exact), matches(entry) {
+                let outcome = result(entry)
+                if case .notFound = outcome { continue }
+                return outcome
+            }
         }
 
-        let catalog: [Entry] = try await request("search", query: signature) ?? []
-        let candidates = catalog.filter(matches)
-        let keyAlbum = normalized(album ?? "")
-        let sameAlbum = candidates.filter { normalized($0.albumName ?? "") == keyAlbum }
-        let eligible = sameAlbum.isEmpty ? candidates : sameAlbum
-        if eligible.count == 1, let entry = eligible.first { return result(entry) }
-        if duration != nil, !sameAlbum.isEmpty,
-           let entry = sameAlbum.first(where: { $0.syncedLyrics?.isEmpty == false }) ?? sameAlbum.first {
-            return result(entry)
+        var searchedNormalized = Set<String>()
+        for artist in artistCandidates {
+            let norm = normalized(artist)
+            guard !norm.isEmpty, searchedNormalized.insert(norm).inserted else { continue }
+            let signature = [URLQueryItem(name: "track_name", value: title), URLQueryItem(name: "artist_name", value: artist)]
+            let catalog = try await fetchSearch(signature)
+            let matched = catalog.filter(matches)
+            let sameAlbum = matched.filter { normalized($0.albumName ?? "") == keyAlbum }
+            let eligible = sameAlbum.isEmpty ? matched : sameAlbum
+            if eligible.count == 1, let entry = eligible.first {
+                let outcome = result(entry)
+                if case .notFound = outcome { continue }
+                return outcome
+            }
+            if duration != nil, !sameAlbum.isEmpty,
+               let entry = sameAlbum.first(where: { $0.syncedLyrics?.isEmpty == false }) ?? sameAlbum.first {
+                let outcome = result(entry)
+                if case .notFound = outcome { continue }
+                return outcome
+            }
         }
         return .notFound
     }

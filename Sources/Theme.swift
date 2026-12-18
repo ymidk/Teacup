@@ -1,14 +1,8 @@
 import AppKit
 import AVFoundation
-import AVKit
 import CoreAudio
-import CryptoKit
-import Darwin
 import ImageIO
-import OSLog
-import Security
 import SwiftUI
-import UniformTypeIdentifiers
 
 // Teacup dark palette.
 let canvas = Color(red: 0x29 / 255.0, green: 0x25 / 255.0, blue: 0x24 / 255.0)
@@ -37,7 +31,7 @@ extension View {
         }
     }
 
-    func verticalEdgeFade(_ edge: CGFloat = 18) -> some View {
+    func verticalEdgeFade(_ edge: CGFloat) -> some View {
         mask {
             VStack(spacing: 0) {
                 LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
@@ -53,10 +47,22 @@ extension View {
 enum CatalogCover {
     private static let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
 
+    private static func memoryKey(_ id: UUID, maxPixels: Int) -> String {
+        "cover-art-archive|\(id.uuidString)#\(maxPixels)"
+    }
+
+    @MainActor static func cachedArtwork(_ id: UUID, maxPixels: Int = 250) -> NSImage? {
+        ArtworkMemoryCache.shared.image(for: memoryKey(id, maxPixels: maxPixels))
+    }
+
     @MainActor static func artwork(_ id: UUID, maxPixels: Int = 250) async -> NSImage? {
+        let memKey = memoryKey(id, maxPixels: maxPixels)
+        if let cached = ArtworkMemoryCache.shared.image(for: memKey) { return cached }
         let key = "cover-art-archive|\(id.uuidString)"
         guard let cgImage = await CoverCache.shared.cgImage(for: key, maxPixels: maxPixels, load: { await download(id) }) else { return nil }
-        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        ArtworkMemoryCache.shared.store(image, for: memKey, cost: cgImage.width * cgImage.height * 4)
+        return image
     }
 
     private static func download(_ id: UUID, thumbnail: Bool = true) async -> Data? {
@@ -106,7 +112,7 @@ struct HoverZoomModifier: ViewModifier {
     }
 }
 
-struct RecordArt: View {
+@MainActor struct RecordArt: View {
     let id: String?
     let server: Server?
     var pixels = 360
@@ -114,6 +120,7 @@ struct RecordArt: View {
     var zoomsOnHover = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var artwork: NSImage?
+    @State private var loadedKey: String?
 
     private var artworkKey: String? {
         let local = server.flatMap { server in id.map { server.root.absoluteString + "|" + server.username + "|" + $0 + "|\(pixels)" } }
@@ -121,12 +128,23 @@ struct RecordArt: View {
         return parts.isEmpty ? nil : parts.joined(separator: "|")
     }
 
+    private var cachedImage: NSImage? {
+        if let id, let server, let local = server.cachedArtwork(id, size: pixels) {
+            return local
+        }
+        if let catalog = release?.catalog, let archived = CatalogCover.cachedArtwork(catalog.id, maxPixels: pixels) {
+            return archived
+        }
+        return nil
+    }
+
     var body: some View {
+        let displayed = (loadedKey == artworkKey ? artwork : nil) ?? cachedImage
         LinearGradient(colors: [chrome, surface],
                        startPoint: .topLeading, endPoint: .bottomTrailing)
             .overlay {
-                if let artwork {
-                    Image(nsImage: artwork)
+                if let displayed {
+                    Image(nsImage: displayed)
                         .resizable()
                         .scaledToFill()
                         .modifier(HoverZoomModifier(enabled: zoomsOnHover, reduceMotion: reduceMotion))
@@ -154,15 +172,61 @@ struct RecordArt: View {
             }
             .accessibilityHidden(true)
             .task(id: artworkKey) {
+                let key = artworkKey
+                if let cached = cachedImage {
+                    artwork = cached
+                    loadedKey = key
+                    return
+                }
                 artwork = nil
+                loadedKey = key
                 if let id, let server, let local = await server.artwork(id, size: pixels), !Task.isCancelled {
-                    artwork = local
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                        artwork = local
+                        loadedKey = key
+                    }
                     return
                 }
                 guard !Task.isCancelled, let catalog = release?.catalog,
                       let archived = await CatalogCover.artwork(catalog.id, maxPixels: pixels), !Task.isCancelled else { return }
-                artwork = archived
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                    artwork = archived
+                    loadedKey = key
+                }
             }
+    }
+}
+
+/// Shows a subtle progress indicator only after `delay` elapses so fast loads and cache hits never flash a spinner.
+@MainActor struct DelayedProgressView: View {
+    let title: String?
+    var delay: Duration = .milliseconds(180)
+    @Environment(\.appClock) private var clock
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var visible = false
+
+    init(_ title: String? = nil, delay: Duration = .milliseconds(180)) {
+        self.title = title
+        self.delay = delay
+    }
+
+    var body: some View {
+        Group {
+            if let title {
+                ProgressView(title).controlSize(.small)
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .opacity(visible ? 1 : 0)
+        .accessibilityHidden(!visible)
+        .task {
+            do { try await clock.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .easeIn(duration: 0.14)) {
+                visible = true
+            }
+        }
     }
 }
 
@@ -171,7 +235,6 @@ struct RecordArt: View {
     let name: String
     var id: String? = nil
     var catalogID: UUID? = nil
-    var color = mutedText
     var beforeOpening: () -> Void = {}
 
     var body: some View {
@@ -182,9 +245,28 @@ struct RecordArt: View {
             Text(name).lineLimit(1)
         }
         .buttonStyle(TextLinkButton())
-        .foregroundStyle(color)
+        .foregroundStyle(mutedText)
         .accessibilityLabel("Open artist \(name)")
         .help("Open artist \(name)")
+    }
+}
+
+@MainActor struct ArtistCreditList: View {
+    let library: Library
+    let credits: [CreditedArtist]
+    var separator = ", "
+    var beforeOpening: () -> Void = {}
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(Array(credits.enumerated()), id: \.element.id) { index, credit in
+                if index > 0 {
+                    Text(separator).foregroundStyle(mutedText).lineLimit(1)
+                }
+                ArtistCredit(library: library, name: credit.name, id: credit.artistID,
+                             catalogID: credit.catalogID, beforeOpening: beforeOpening)
+            }
+        }
     }
 }
 
@@ -559,7 +641,6 @@ struct SubtleRow: ViewModifier {
     var fill: Color = .clear
     var pressed = false
     var showsKeyboardFocus = false
-    var hoverColor = Color.white
     var cornerRadius: CGFloat = 10
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
@@ -580,7 +661,7 @@ struct SubtleRow: ViewModifier {
             }
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(hoverColor.opacity(highlight * 0.45))
+                    .fill(Color.white.opacity(highlight * 0.45))
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: highlight)
             }
             .contentShape(Rectangle())
@@ -592,7 +673,6 @@ struct SubtleButton: ButtonStyle {
     var row = false
     var prominent = false
     var framed = false
-    var hoverColor = selection
     /// The hover highlight's outline, for a button that sits inside a container that is not a plain rounded rectangle.
     var highlight: AnyShape? = nil
     @Environment(\.isEnabled) private var isEnabled
@@ -600,7 +680,7 @@ struct SubtleButton: ButtonStyle {
     @ViewBuilder func makeBody(configuration: Configuration) -> some View {
         if row {
             configuration.label
-                .modifier(SubtleRow(pressed: configuration.isPressed, showsKeyboardFocus: true, hoverColor: .white))
+                .modifier(SubtleRow(pressed: configuration.isPressed, showsKeyboardFocus: true))
                 .opacity(isEnabled ? 1 : 0.36)
         } else {
             configuration.label
@@ -609,7 +689,6 @@ struct SubtleButton: ButtonStyle {
                 .fontWeight(prominent ? .semibold : nil)
                 .contentShape(Rectangle())
                 .modifier(ButtonFeedback(pressed: configuration.isPressed,
-                                         hoverColor: prominent ? .white : hoverColor,
                                          container: framed ? surface : nil,
                                          highlight: highlight))
         }
@@ -645,7 +724,6 @@ struct TextLinkButton: ButtonStyle {
 struct ButtonFeedback: ViewModifier {
     var pressed = false
     var underlined = false
-    var hoverColor = selection
     var container: Color? = nil
     var highlight: AnyShape? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -753,6 +831,344 @@ extension View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
+    }
+}
+
+@MainActor struct SymbolButton: View {
+    let symbol: String
+    let label: String
+    var active = false
+    var font: Font = .system(size: 15, weight: .medium)
+    var width: CGFloat = 30
+    var height: CGFloat = 32
+    var activeColor: Color = selection
+    var inactiveColor: Color = textColor
+    var highlight: AnyShape? = nil
+    var isToggle = false
+    var tooltip: Alignment? = nil
+    var helpText: String? = nil
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let base = Button(action: action) {
+            Image(systemName: symbol)
+                .font(font)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: symbol)
+                .frame(width: width, height: height)
+                .foregroundStyle(active ? activeColor : inactiveColor)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: active)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(SubtleButton(highlight: highlight))
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(isToggle && active ? .isSelected : [])
+
+        if let tooltip {
+            base.modifier(ControlTooltip(label: label, alignment: tooltip))
+        } else {
+            base.help(helpText ?? label)
+        }
+    }
+}
+
+@MainActor struct IconMenu<Content: View>: View {
+    var symbol = "ellipsis.circle"
+    let label: String
+    var width: CGFloat = 36
+    var height: CGFloat = 26
+    var font: Font? = nil
+    var tooltip = false
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let menu = Menu(content: content) {
+            Image(systemName: symbol)
+                .font(font)
+                .frame(width: width, height: height)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .modifier(ButtonFeedback())
+        .accessibilityLabel(label)
+
+        if tooltip {
+            menu.modifier(ControlTooltip(label: label))
+        } else {
+            menu.help(label)
+        }
+    }
+}
+
+@MainActor struct SearchBar: View {
+    let placeholder: String
+    @Binding var text: String
+    var searching = false
+    var focus: FocusState<Bool>.Binding? = nil
+    var onSubmit: (() -> Void)? = nil
+    var onClear: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "magnifyingglass").foregroundStyle(mutedText).accessibilityHidden(true)
+            field
+            if searching {
+                ProgressView().controlSize(.small).accessibilityLabel("Searching")
+            }
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                    onClear?()
+                } label: { Image(systemName: "xmark.circle.fill") }
+                .buttonStyle(SubtleButton())
+                .accessibilityLabel("Clear Search")
+                .help("Clear Search")
+            }
+        }
+        .padding(10)
+        .background(surface, in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    @ViewBuilder private var field: some View {
+        let base = TextField(placeholder, text: $text).textFieldStyle(.plain)
+        if let focus {
+            base.focused(focus).onSubmit { onSubmit?() }
+        } else {
+            base
+        }
+    }
+}
+
+@MainActor struct NoticeBanner: View {
+    let message: String
+    var floating = false
+    let dismiss: () -> Void
+
+    var body: some View {
+        let content = HStack(alignment: floating ? .center : .top, spacing: floating ? 10 : 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(floating ? .body : .caption)
+                .foregroundStyle(.orange)
+                .padding(.top, floating ? 0 : 2)
+            Text(message)
+                .font(floating ? .callout : .caption)
+                .foregroundStyle(textColor)
+                .fixedSize(horizontal: false, vertical: true)
+            if !floating { Spacer() }
+            SymbolButton(symbol: "xmark", label: floating ? "Dismiss notice" : "Dismiss Message",
+                         font: floating ? .caption.weight(.semibold) : .system(size: 15, weight: .medium),
+                         width: floating ? 24 : 30, height: floating ? 24 : 32,
+                         tooltip: floating ? nil : .bottom, helpText: "Dismiss", action: dismiss)
+        }
+        if floating {
+            content
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: 420, alignment: .leading)
+                .frostedSurface(in: RoundedRectangle(cornerRadius: 14), shade: chrome.opacity(0.68))
+                .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+        } else {
+            content
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(surface.opacity(0.9), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+}
+
+@MainActor struct FailureBanner: View {
+    let message: String
+    var tinted = false
+    var retry: (() -> Void)? = nil
+
+    var body: some View {
+        HStack {
+            Label(message, systemImage: "exclamationmark.circle").font(.callout)
+            if tinted { Spacer() }
+            if let retry {
+                Button("Retry", action: retry).buttonStyle(SubtleButton())
+            }
+        }
+        .padding(tinted ? 12 : 0)
+        .background(tinted ? selection.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+@MainActor struct SectionHeader<Trailing: View>: View {
+    let title: String
+    @ViewBuilder let trailing: () -> Trailing
+
+    init(_ title: String, @ViewBuilder trailing: @escaping () -> Trailing) {
+        self.title = title
+        self.trailing = trailing
+    }
+
+    init(_ title: String) where Trailing == EmptyView {
+        self.title = title
+        self.trailing = { EmptyView() }
+    }
+
+    var body: some View {
+        HStack(alignment: .center) {
+            Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            Spacer()
+            trailing()
+        }
+    }
+}
+
+@MainActor struct ChevronRow: View {
+    let title: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(mutedText).accessibilityHidden(true)
+            }
+            .padding(9)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SubtleButton(row: true))
+    }
+}
+
+@MainActor struct ArtworkRow: View {
+    let title: String
+    let subtitle: String?
+    let cover: String?
+    let server: Server?
+    var artSize: CGFloat = 42
+    var pixels = 120
+    var card = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: card ? 10 : 12) {
+                RecordArt(id: cover, server: server, pixels: pixels, zoomsOnHover: true)
+                    .frame(width: artSize, height: artSize)
+                VStack(alignment: .leading, spacing: card ? 4 : 3) {
+                    Text(title).font(.callout.weight(.semibold)).lineLimit(1)
+                    if let subtitle { Text(subtitle).font(.caption).foregroundStyle(mutedText).lineLimit(1) }
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(mutedText).accessibilityHidden(true)
+            }
+            .padding(card ? 8 : 7)
+            .contentShape(Rectangle())
+            .background(card ? surface : .clear, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(SubtleButton(row: true))
+    }
+}
+
+@MainActor struct EmptyState: View {
+    let title: String
+    var text: String? = nil
+    let icon: String
+    var card = true
+
+    var body: some View {
+        if card {
+            VStack(alignment: .leading, spacing: 8) {
+                Image(systemName: icon).font(.title2).foregroundStyle(selection).accessibilityHidden(true)
+                Text(title).font(.headline)
+                if let text { Text(text).foregroundStyle(mutedText) }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(surface, in: RoundedRectangle(cornerRadius: 10))
+        } else {
+            VStack(spacing: 8) {
+                Image(systemName: icon).font(.title2).accessibilityHidden(true)
+                Text(title).font(.callout)
+            }
+            .foregroundStyle(mutedText)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 34)
+        }
+    }
+}
+
+@MainActor struct MediaCard: View {
+    let title: String
+    let cover: String?
+    let server: Server?
+    var release: HomeRelease? = nil
+    var externalURL: URL? = nil
+    var canPlay = false
+    var onOpen: (() -> Void)? = nil
+    var onPlay: (() -> Void)? = nil
+    @State private var hovered = false
+
+    var body: some View {
+        Group {
+            if let externalURL {
+                Link(destination: externalURL) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        artwork
+                            .overlay(alignment: .topTrailing) {
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(5)
+                                    .background(.black.opacity(0.65), in: Circle())
+                                    .padding(7)
+                                    .accessibilityHidden(true)
+                            }
+                        Text(title).font(.callout.weight(.semibold)).foregroundStyle(textColor).lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(TextLinkButton())
+                .help("View \(title) on MusicBrainz (opens in browser)")
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Button { onOpen?() } label: { artwork }
+                            .buttonStyle(.plain)
+                            .help(title)
+                        if hovered && canPlay, let onPlay {
+                            Button(action: onPlay) {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .background(selection, in: Circle())
+                                    .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                            }
+                            .buttonStyle(SubtleButton(highlight: AnyShape(Circle())))
+                            .padding(8)
+                            .accessibilityLabel("Play \(title)")
+                            .help("Play \(title)")
+                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                        }
+                    }
+                    .onHover { hovered = $0 }
+                    Button { onOpen?() } label: {
+                        Text(title).font(.callout.weight(.semibold)).foregroundStyle(textColor).lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(TextLinkButton())
+                    .help(title)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+        }
+    }
+
+    private var artwork: some View {
+        RecordArt(id: cover, server: server, release: release, zoomsOnHover: true)
+            .aspectRatio(1, contentMode: .fit)
     }
 }
 

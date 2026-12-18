@@ -1,14 +1,5 @@
 import AppKit
-import AVFoundation
-import AVKit
-import CoreAudio
-import CryptoKit
-import Darwin
-import ImageIO
-import OSLog
-import Security
 import SwiftUI
-import UniformTypeIdentifiers
 
 @MainActor struct LibraryPage: View {
     @Environment(\.appearsActive) private var windowActive
@@ -38,6 +29,8 @@ import UniformTypeIdentifiers
     @State private var releaseCatalog: ReleaseCatalog.Result?
     @State private var checkingArtistReleases = false
     @State private var artistCatalogLoaded = false
+    @State private var artistSecondaryLoaded = false
+    @State private var loadingArtistExtras = false
     @State private var topArtistSongs: [Track] = []
     @State private var mostPlayedArtistSongs: [Track] = []
     @State private var featuredArtistAlbums: [Album] = []
@@ -48,22 +41,136 @@ import UniformTypeIdentifiers
     @State private var recentAlbums: [Album] = []
     @State private var homePlaylistError = false
     @State private var homePlaylistRetry = 0
+    @State private var homeLoadedHistorySignature: [String] = []
+    @State private var homeLoadedPlaylistRevision = -1
     @State private var genres: [LibraryGenre] = []
     @State private var decades: [Int] = []
     @State private var directories: [Artist] = []
     @State private var folderEntries: [Track] = []
     @State private var artists: [Artist] = []
     @State private var songs: [Track] = []
+    @State private var catalogVersion = 0
     @State private var offset = 0
     @State private var more = false
+    @State private var genreSongOffset = 0
+    @State private var genreMoreSongs = false
+    @State private var hasLoadedGenreAlbums = false
+    @State private var hasLoadedGenreSongs = false
     @State private var busy = false
+    @State private var loadingMore = false
     @State private var hasLoadedPage = false
+    @State private var refreshNonce = 0
     @State private var failure: String?
     @FocusState private var searchFocused: Bool
     @State private var searchSubmission = 0
     @State private var immediateSearch = false
+    @State private var searchInFlight = false
     @State private var resultsQuery: String?
     private let batch = 60
+
+    init(
+        library: Library,
+        route: Library.Route,
+        active: Bool,
+        motionVisible: Bool,
+        connect: @escaping () -> Void,
+        addFiles: @escaping () -> Void,
+        buildPlaylist: @escaping () -> Void
+    ) {
+        self.library = library
+        self.route = route
+        self.active = active
+        self.motionVisible = motionVisible
+        self.connect = connect
+        self.addFiles = addFiles
+        self.buildPlaylist = buildPlaylist
+
+        guard let server = library.server else { return }
+        switch route {
+        case .page(.home):
+            if let cached = library.cachedHome {
+                _recentAlbums = State(initialValue: cached.recentAlbums)
+                _albums = State(initialValue: cached.newestAlbums)
+                _playlists = State(initialValue: cached.playlists)
+                _homePlaylistError = State(initialValue: cached.playlistsFailed)
+                _homeLoadedHistorySignature = State(initialValue: cached.historySignature)
+                _homeLoadedPlaylistRevision = State(initialValue: cached.playlistRevision)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.artists):
+            if library.hasLoadedArtistDirectory {
+                _artists = State(initialValue: library.artistDirectory.artists)
+                _catalogVersion = State(initialValue: 1)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.albums):
+            if let cached = library.cachedAlbums {
+                _albums = State(initialValue: cached)
+                _catalogVersion = State(initialValue: 1)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.songs):
+            if let cached = library.cachedSongs {
+                _songs = State(initialValue: cached)
+                _catalogVersion = State(initialValue: 1)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.playlists):
+            if let cached = library.cachedPlaylists {
+                _playlists = State(initialValue: cached)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.genres):
+            if let cached = library.cachedGenres {
+                _genres = State(initialValue: cached)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.decades):
+            if let cached = library.cachedDecades {
+                _decades = State(initialValue: cached)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.folders):
+            if let cached = library.cachedDirectories {
+                _directories = State(initialValue: cached)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .page(.favorites):
+            if let cached = library.cachedFavorites {
+                _songs = State(initialValue: cached)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .album(let album):
+            if let detail = AlbumDetailCache.shared.cachedDetail(on: server, id: album.id) {
+                let tracks = detail.song ?? []
+                _songs = State(initialValue: tracks)
+                _detailCoverID = State(initialValue: detail.record?.coverArt ?? tracks.first?.coverArt)
+                var seen = Set<String>()
+                _detailArtists = State(initialValue: (detail.record?.artists ?? []).filter { !$0.id.isEmpty && seen.insert($0.id).inserted })
+                if let id = detail.record?.artistId ?? album.artistId,
+                   let name = detail.record?.artist ?? album.artist, !id.isEmpty {
+                    _detailArtist = State(initialValue: Artist(id: id, name: name, coverArt: nil, albumCount: nil, musicBrainzId: nil))
+                }
+                _hasLoadedPage = State(initialValue: true)
+            }
+        case .artist(let artist):
+            if let cached = library.cachedArtistPage(for: artist) {
+                _detailArtist = State(initialValue: cached.artist)
+                _albums = State(initialValue: cached.albums)
+                _topArtistSongs = State(initialValue: cached.topSongs)
+                _featuredArtistAlbums = State(initialValue: cached.featuredAlbums)
+                _mostPlayedArtistSongs = State(initialValue: cached.mostPlayedSongs)
+                _similarArtists = State(initialValue: cached.similarArtists)
+                _similarFromGenres = State(initialValue: cached.similarFromGenres)
+                _releaseCatalog = State(initialValue: cached.releaseCatalog)
+                _artistCatalogLoaded = State(initialValue: true)
+                _artistSecondaryLoaded = State(initialValue: cached.secondaryLoaded)
+                _hasLoadedPage = State(initialValue: true)
+            }
+        default:
+            break
+        }
+    }
 
     private var searchQuery: String {
         library.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -74,9 +181,29 @@ import UniformTypeIdentifiers
         let submission: Int
     }
 
+    private struct PageLoadKey: Equatable {
+        let subKey: Int
+        let refreshNonce: Int
+    }
+
+    private struct ArtistSecondaryKey: Equatable {
+        let loaded: Bool
+        let albumIDs: [String]
+        let refreshNonce: Int
+    }
+
     private var loadingPage: Bool {
         if route == .page(.home) { return !hasLoadedPage && library.server != nil }
-        return busy || (!hasLoadedPage && library.server != nil && route.needsServer)
+        if case .genre = route {
+            let tabLoaded = genreShowsSongs ? hasLoadedGenreSongs : hasLoadedGenreAlbums
+            return !tabLoaded && library.server != nil
+        }
+        return (!hasLoadedPage && library.server != nil && route.needsServer) || (busy && !hasLoadedPage)
+    }
+
+    private var currentMore: Bool {
+        if case .genre = route, genreShowsSongs { return genreMoreSongs }
+        return more
     }
 
     var body: some View {
@@ -90,6 +217,10 @@ import UniformTypeIdentifiers
         .background(canvas)
         .task(id: backdropCoverID) {
             guard let server = library.server, let cover = backdropCoverID else { return }
+            if let hiRes = server.cachedArtwork(cover, size: 1000) {
+                detailArtwork = hiRes
+                return
+            }
             if let preview = await server.artwork(cover, size: 360), !Task.isCancelled {
                 detailArtwork = preview
             }
@@ -108,15 +239,9 @@ import UniformTypeIdentifiers
                 }
             }
         }
-        .task { await loadArtistHighlights() }
-        .task { await loadArtistTopSongs() }
-        .task(id: artistCatalogLoaded ? albums.map(\.id) : nil) {
-            guard artistCatalogLoaded else { return }
-            await loadSimilarArtistsFromGenres()
-        }
-        .task(id: artistCatalogLoaded ? albums.map(\.id) : nil) {
-            guard artistCatalogLoaded else { return }
-            await loadArtistLibrarySections()
+        .task(id: artistSecondaryTaskKey) {
+            guard artistCatalogLoaded, !artistSecondaryLoaded else { return }
+            await loadArtistSecondarySections()
         }
         .task(id: route == .page(.search) ? SearchRequest(query: searchQuery, submission: searchSubmission) : nil) {
             if route == .page(.search) { await runSearch(searchQuery) }
@@ -149,11 +274,11 @@ import UniformTypeIdentifiers
                 case .page(.artists):
                     indexed(artists, name: \.name) { section, _, _ in
                         ForEach(section) { artist in
-                            Button { library.navigate(.artist(artist)) } label: {
-                                indexRow(title: artist.name, subtitle: artist.albumCount.map { "\($0) \($0 == 1 ? "album" : "albums")" },
-                                         cover: artist.coverArt)
+                            ArtworkRow(title: artist.name,
+                                       subtitle: artist.albumCount.map { "\($0) \($0 == 1 ? "album" : "albums")" },
+                                       cover: artist.coverArt, server: library.server) {
+                                library.navigate(.artist(artist))
                             }
-                            .buttonStyle(SubtleButton(row: true))
                         }
                     }
                 case .page(.albums):
@@ -199,101 +324,103 @@ import UniformTypeIdentifiers
                 standardPageScroll
             }
         }
-        .task(id: route == .page(.home) ? library.history.prefix(48).map(\.id) : []) {
-            guard route == .page(.home), let server = library.server else { return }
-            let albums = await server.recentlyPlayedAlbums(from: library.history)
-            if !Task.isCancelled { recentAlbums = albums }
+        .task(id: route == .page(.home) ? refreshNonce : -1) {
+            guard route == .page(.home), library.server != nil else { return }
+            if hasLoadedPage && refreshNonce == 0 { return }
+            await loadHomeCoordinated()
         }
-        .task(id: route == .page(.home) ? [library.playlistRevision, homePlaylistRetry] : []) {
-            guard route == .page(.home), let server = library.server else { return }
+        .task(id: route == .page(.home) && hasLoadedPage ? Array(library.history.prefix(48).map(\.id)) : []) {
+            guard route == .page(.home), hasLoadedPage, let server = library.server else { return }
+            let signature = Array(library.history.prefix(48).map(\.id))
+            guard signature != homeLoadedHistorySignature else { return }
+            let loaded = await server.recentlyPlayedAlbums(from: library.history)
+            if !Task.isCancelled {
+                recentAlbums = loaded
+                homeLoadedHistorySignature = signature
+                library.updateCachedHome(recentAlbums: loaded, historySignature: signature)
+            }
+        }
+        .task(id: route == .page(.home) && hasLoadedPage ? [library.playlistRevision, homePlaylistRetry] : []) {
+            guard route == .page(.home), hasLoadedPage, let server = library.server else { return }
+            if library.playlistRevision == homeLoadedPlaylistRevision && homePlaylistRetry == 0 && !homePlaylistError {
+                return
+            }
             homePlaylistError = false
             do {
                 let available = try await server.request("getPlaylists").playlists?.playlist ?? []
-                if !Task.isCancelled { playlists = available }
+                if !Task.isCancelled {
+                    playlists = available
+                    homeLoadedPlaylistRevision = library.playlistRevision
+                    library.cachePlaylists(available)
+                    library.updateCachedHome(playlists: available, playlistsFailed: false, playlistRevision: library.playlistRevision)
+                }
             } catch {
-                if !Task.isCancelled { homePlaylistError = true }
+                if !Task.isCancelled {
+                    homePlaylistError = true
+                    library.updateCachedHome(playlistsFailed: true)
+                }
             }
         }
         .task(id: artistAction) {
             if let artistAction { await performArtistAction(artistAction) }
         }
-        .task(id: active ? windowActive : nil) {
-            guard route == .page(.home), active, library.server != nil else { return }
+        .task(id: route == .page(.home) && hasLoadedPage && active ? windowActive : nil) {
+            guard route == .page(.home), hasLoadedPage, active, library.server != nil else { return }
             repeat {
-                while busy && !Task.isCancelled {
-                    try? await library.appClock.sleep(for: .milliseconds(25))
-                }
-                guard !Task.isCancelled else { return }
-                await refreshRecentlyAdded()
-                guard windowActive else { return }
                 do { try await library.appClock.sleep(for: .seconds(60)) }
                 catch { return }
+                guard !Task.isCancelled, windowActive else { return }
+                await refreshRecentlyAdded()
             } while !Task.isCancelled
         }
         .task(id: pageLoadKey) {
             guard route != .page(.search), route != .page(.home) else { return }
-            while busy && !Task.isCancelled {
-                try? await library.appClock.sleep(for: .milliseconds(25))
-            }
-            if !Task.isCancelled { await loadPage(more: false) }
+            await loadPage(more: false, forceRefresh: refreshNonce > 0)
         }
         .onChange(of: active) {
             if !active { searchFocused = false }
         }
     }
 
-    private var pageLoadKey: Int {
+    private var artistSecondaryTaskKey: ArtistSecondaryKey? {
+        guard case .artist = route, artistCatalogLoaded else { return nil }
+        return ArtistSecondaryKey(loaded: artistSecondaryLoaded, albumIDs: albums.map(\.id), refreshNonce: refreshNonce)
+    }
+
+    private var pageLoadKey: PageLoadKey {
+        let subKey: Int
         switch route {
-        case .genre: return genreShowsSongs ? 1 : 0
-        case .playlist, .page(.playlists): return library.playlistRevision
-        case .page(.favorites): return library.favoriteRevision
-        default: return 0
+        case .genre: subKey = genreShowsSongs ? 1 : 0
+        case .playlist, .page(.playlists): subKey = library.playlistRevision
+        case .page(.favorites): subKey = library.favoriteRevision
+        default: subKey = 0
         }
+        return PageLoadKey(subKey: subKey, refreshNonce: refreshNonce)
     }
 
     private func indexed<Item: Identifiable & Sendable, Rows: View>(
         _ items: [Item], name: KeyPath<Item, String>, detail: @escaping (Item) -> String = { _ in "" },
         @ViewBuilder rows: @escaping ([Item], [Item], Int) -> Rows
     ) -> some View {
-        AlphabeticalBrowser(title: route.title, items: items, name: name, detail: detail, active: active,
-                            loading: loadingPage, failure: failure, retry: { Task { await refresh() } }, rows: rows)
-    }
-
-    private func indexRow(title: String, subtitle: String?, cover: String?) -> some View {
-        HStack(spacing: 12) {
-            RecordArt(id: cover, server: library.server, pixels: 120, zoomsOnHover: true)
-                .frame(width: 42, height: 42)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.callout.weight(.semibold)).lineLimit(1)
-                if let subtitle { Text(subtitle).font(.caption).foregroundStyle(mutedText).lineLimit(1) }
-            }
-            Spacer()
-            Image(systemName: "chevron.right").font(.caption).foregroundStyle(mutedText).accessibilityHidden(true)
-        }
-        .padding(7)
-        .contentShape(Rectangle())
+        AlphabeticalBrowser(title: route.title, items: items, contentVersion: catalogVersion,
+                            name: name, detail: detail, active: active,
+                            loading: busy || (!hasLoadedPage && library.server != nil),
+                            failure: failure, retry: { refresh() }, rows: rows)
     }
 
     private var standardPageScroll: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 23) {
                 if let failure {
-                    HStack {
-                        Label(failure, systemImage: "exclamationmark.circle")
-                            .font(.callout)
-                        Spacer()
-                        if route != .page(.settings) {
-                            Button("Retry") { Task { await refresh() } }.buttonStyle(SubtleButton())
-                        }
-                    }
-                    .padding(12)
-                    .background(selection.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                    FailureBanner(message: failure, tinted: true,
+                                  retry: route == .page(.settings) ? nil : { refresh() })
                 }
                 if route.needsServer && library.server == nil {
                     if library.restoring {
                         serverConnectionButton
                     } else {
-                        empty("Connect your library", text: "Browse your music from a Navidrome or Subsonic server.", icon: "externaldrive")
+                        EmptyState(title: "Connect your library",
+                                   text: "Browse your music from a Navidrome or Subsonic server.", icon: "externaldrive")
                         serverConnectionButton
                     }
                 } else {
@@ -313,45 +440,41 @@ import UniformTypeIdentifiers
         switch route {
         case .page(.home):
             if library.server == nil {
-                disconnectedLibrary
-            } else if albums.isEmpty && !loadingPage && failure == nil {
-                empty("No albums yet", text: nil, icon: "square.stack")
-                Button("Browse Albums") { library.navigate(.page(.albums)) }.buttonStyle(SubtleButton(framed: true))
-            }
-            if !recentAlbums.isEmpty {
-                HStack(alignment: .center) {
-                    groupHeading("Recently Played", destination: .history)
-                    Spacer()
-                    let remoteSeeds = library.history.prefix(6).filter { $0.localURL == nil }
-                    if !remoteSeeds.isEmpty {
-                        Button {
-                            if let seed = remoteSeeds.randomElement() { library.startRadio(seed) }
-                        } label: {
-                            Label("Discovery Mix", systemImage: "sparkles")
-                                .font(.callout)
-                        }
-                        .buttonStyle(SubtleButton(framed: true))
-                        .disabled(!library.canRequestPlayback)
-                    }
+                if library.restoring {
+                    serverConnectionButton
+                } else {
+                    disconnectedLibrary
                 }
-                albumGrid(recentAlbums)
-            }
-            if !albums.isEmpty {
-                groupHeading("Recently Added", destination: .albums)
-                albumGrid(albums)
-            } else if loadingPage && library.server != nil {
-                ProgressView("Loading library…").controlSize(.small)
-            }
-            if library.server != nil { newReleases(preview: true) }
-            if library.server != nil {
-                HStack(alignment: .center) {
-                    groupHeading("Playlists", destination: .playlists)
-                    Spacer()
-                    Button(action: buildPlaylist) {
-                        Label("Build Playlist…", systemImage: "plus")
-                            .font(.callout)
+            } else if !hasLoadedPage {
+                DelayedProgressView("Loading library…")
+            } else {
+                if albums.isEmpty && recentAlbums.isEmpty && failure == nil {
+                    EmptyState(title: "No albums yet", icon: "square.stack")
+                    Button("Browse Albums") { library.navigate(.page(.albums)) }.buttonStyle(SubtleButton(framed: true))
+                }
+                if !recentAlbums.isEmpty {
+                    SectionHeader("Recently Played") {
+                        seeAll(.page(.history))
+                        let remoteSeeds = library.history.prefix(6).filter { $0.localURL == nil }
+                        if !remoteSeeds.isEmpty {
+                            Button {
+                                if let seed = remoteSeeds.randomElement() { library.startRadio(seed) }
+                            } label: { Label("Discovery Mix", systemImage: "sparkles").font(.callout) }
+                            .buttonStyle(SubtleButton(framed: true))
+                            .disabled(!library.canRequestPlayback)
+                        }
                     }
-                    .buttonStyle(SubtleButton(framed: true))
+                    albumGrid(recentAlbums)
+                }
+                if !albums.isEmpty {
+                    SectionHeader("Recently Added") { seeAll(.page(.albums)) }
+                    albumGrid(albums)
+                }
+                newReleases(preview: true)
+                SectionHeader("Playlists") {
+                    seeAll(.page(.playlists))
+                    Button(action: buildPlaylist) { Label("Build Playlist…", systemImage: "plus").font(.callout) }
+                        .buttonStyle(SubtleButton(framed: true))
                 }
                 if homePlaylistError {
                     Button("Retry Playlists") { homePlaylistRetry += 1 }.buttonStyle(SubtleButton())
@@ -360,41 +483,23 @@ import UniformTypeIdentifiers
                     library.navigate(.playlist($0))
                 }
             }
-            if !library.files.isEmpty {
-                groupHeading("Local Files", destination: .files)
+            if !library.files.isEmpty && (library.server == nil && !library.restoring || hasLoadedPage) {
+                SectionHeader("Local Files") { seeAll(.page(.files)) }
                 tracks(Array(library.files.prefix(5)))
             }
         case .newReleases:
             newReleases(preview: false)
         case .page(.search):
-            HStack(spacing: 9) {
-                Image(systemName: "magnifyingglass").foregroundStyle(mutedText).accessibilityHidden(true)
-                TextField("Song, artist, or album", text: $library.searchText)
-                    .textFieldStyle(.plain)
-                    .focused($searchFocused)
-                    .task(id: active ? library.searchFocusRequest : nil) {
-                        guard active else { return }
-                        do { try await library.appClock.sleep(for: .milliseconds(45)) }
-                        catch { return }
-                        searchFocused = true
-                    }
-                    .onSubmit { submitSearch() }
-                if library.server != nil && !searchQuery.isEmpty && resultsQuery != searchQuery && failure == nil {
-                    ProgressView().controlSize(.small).accessibilityLabel("Searching")
+            SearchBar(placeholder: "Song, artist, or album", text: $library.searchText,
+                      searching: library.server != nil && searchInFlight && failure == nil,
+                      focus: $searchFocused, onSubmit: submitSearch, onClear: { searchFocused = true })
+                .defaultFocus($searchFocused, true)
+                .task(id: active ? library.searchFocusRequest : nil) {
+                    guard active else { return }
+                    do { try await library.appClock.sleep(for: .milliseconds(45)) }
+                    catch { return }
+                    searchFocused = true
                 }
-                if !library.searchText.isEmpty {
-                    Button {
-                        library.searchText = ""
-                        searchFocused = true
-                    } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(SubtleButton())
-                    .accessibilityLabel("Clear Search")
-                    .help("Clear Search")
-                }
-            }
-            .defaultFocus($searchFocused, true)
-            .padding(10)
-            .background(surface, in: RoundedRectangle(cornerRadius: 9))
             if searchQuery.isEmpty {
                 Text(library.server == nil ? "Search your local files." : "Search your local files and connected server.")
                     .foregroundStyle(mutedText)
@@ -406,32 +511,21 @@ import UniformTypeIdentifiers
                 if !artists.isEmpty { Text("Artists").font(.title3.bold()); artistList }
                 if !albums.isEmpty { Text("Albums").font(.title3.bold()); albumGrid(albums) }
                 if !songs.isEmpty { Text("Server Tracks").font(.title3.bold()); tracks(songs) }
-                if resultsQuery == searchQuery && matches.isEmpty && songs.isEmpty && artists.isEmpty && albums.isEmpty && failure == nil {
-                    empty("No matches", text: "Try another song, artist, or album.", icon: "magnifyingglass")
-                } else if resultsQuery != searchQuery && matches.isEmpty && songs.isEmpty && artists.isEmpty && albums.isEmpty && library.server != nil && failure == nil {
-                    ProgressView("Searching…").controlSize(.small)
+                if resultsQuery == searchQuery && !searchInFlight && matches.isEmpty && songs.isEmpty && artists.isEmpty && albums.isEmpty && failure == nil {
+                    EmptyState(title: "No matches", text: "Try another song, artist, or album.", icon: "magnifyingglass")
                 }
             }
         case .page(.artists), .page(.albums), .page(.songs):
             EmptyView()
         case .page(.decades):
-            if decades.isEmpty && !loadingPage && failure == nil { empty("No albums with a year", text: nil, icon: "calendar") }
+            if decades.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No albums with a year", icon: "calendar") }
             LazyVStack(alignment: .leading, spacing: 6) {
                 ForEach(decades, id: \.self) { year in
-                    Button { library.navigate(.decade(year)) } label: {
-                        HStack {
-                            Text(String(year) + "s")
-                            Spacer()
-                            Image(systemName: "chevron.right").foregroundStyle(mutedText)
-                        }
-                        .padding(9)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(SubtleButton(row: true))
+                    ChevronRow(title: "\(year)s") { library.navigate(.decade(year)) }
                 }
             }
         case .decade:
-            if albums.isEmpty && !loadingPage && failure == nil { empty("No albums in this decade", text: nil, icon: "calendar") }
+            if albums.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No albums in this decade", icon: "calendar") }
             albumGrid(albums)
             loadMore
         case .page(.browse):
@@ -439,7 +533,7 @@ import UniformTypeIdentifiers
                 library.navigate(.page($0))
             }
         case .page(.folders):
-            if directories.isEmpty && !loadingPage && failure == nil { empty("No folders", text: nil, icon: "folder") }
+            if directories.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No folders", icon: "folder") }
             collectionLinks(directories, title: \.name) {
                 library.navigate(.directory(id: $0.id, title: $0.name))
             }
@@ -447,13 +541,13 @@ import UniformTypeIdentifiers
             collectionLinks(folderEntries, title: \.title) {
                 library.navigate(.directory(id: $0.id, title: $0.title))
             }
-            if folderEntries.isEmpty && songs.isEmpty && !loadingPage && failure == nil { empty("This folder is empty", text: nil, icon: "folder") }
+            if folderEntries.isEmpty && songs.isEmpty && !loadingPage && failure == nil { EmptyState(title: "This folder is empty", icon: "folder") }
             if !songs.isEmpty {
                 Button("Queue Songs") { library.enqueue(songs) }
                 tracks(songs)
             }
         case .page(.genres):
-            if genres.isEmpty && !loadingPage && failure == nil { empty("No genres", text: nil, icon: "guitars") }
+            if genres.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No genres", icon: "guitars") }
             collectionLinks(genres, title: \.value) { library.navigate(.genre($0)) }
         case .genre:
             Picker("Browse Genre", selection: $genreShowsSongs) {
@@ -463,70 +557,43 @@ import UniformTypeIdentifiers
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(maxWidth: 220, alignment: .leading)
-            .disabled(busy)
             if genreShowsSongs {
-                if songs.isEmpty && !loadingPage && failure == nil { empty("No songs in this genre", text: nil, icon: "music.note") }
+                if songs.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No songs in this genre", icon: "music.note") }
                 tracks(songs)
             } else {
-                if albums.isEmpty && !loadingPage && failure == nil { empty("No albums in this genre", text: nil, icon: "square.stack") }
+                if albums.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No albums in this genre", icon: "square.stack") }
                 albumGrid(albums)
             }
             loadMore
         case .page(.playlists):
             Button(action: buildPlaylist) { Label("Build Playlist…", systemImage: "plus") }
                 .buttonStyle(SubtleButton(prominent: true, framed: true))
-            if playlists.isEmpty && !loadingPage && failure == nil { empty("No playlists", text: "Save a queue to create one.", icon: "music.note.list") }
+            if playlists.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No playlists", text: "Save a queue to create one.", icon: "music.note.list") }
             LazyVStack(alignment: .leading, spacing: 4) {
                 ForEach(playlists) { playlist in
-                    Button { library.navigate(.playlist(playlist)) } label: {
-                        HStack {
-                            Text(playlist.name)
-                            Spacer()
-                            Image(systemName: "chevron.right").foregroundStyle(mutedText)
-                        }
-                        .padding(9)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(SubtleButton(row: true))
-                    .contextMenu { playlistContextMenu(playlist) }
+                    ChevronRow(title: playlist.name) { library.navigate(.playlist(playlist)) }
+                        .contextMenu { playlistContextMenu(playlist) }
                 }
             }
         case .playlist(let playlist):
-            pageTitle(playlist.name)
-            HStack(spacing: 10) {
-                Button { library.play(songs) } label: { Label("Play Playlist", systemImage: "play.fill") }
-                    .buttonStyle(SubtleButton(prominent: true, framed: true))
-                    .disabled(!library.canRequestPlayback)
-                Button { library.shuffle(songs) } label: { Label("Shuffle", systemImage: "shuffle") }
-                    .buttonStyle(SubtleButton(framed: true))
-                    .disabled(!library.canRequestPlayback)
-                Menu {
-                    Button("Queue Songs") { library.enqueue(songs) }
-                } label: {
-                    Image(systemName: "ellipsis.circle").frame(width: 36, height: 26).contentShape(Rectangle())
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .modifier(ButtonFeedback())
-                .accessibilityLabel("Playlist Actions")
-                .help("Playlist Actions")
+            Text(playlist.name).font(.system(size: 34, weight: .bold, design: .rounded)).accessibilityAddTraits(.isHeader)
+            collectionActions(playLabel: "Play Playlist", shuffleLabel: "Shuffle", menuLabel: "Playlist Actions",
+                              playDisabled: !library.canRequestPlayback, disabled: songs.isEmpty,
+                              onPlay: { library.play(songs) }, onShuffle: { library.shuffle(songs) }) {
+                Button("Queue Songs") { library.enqueue(songs) }
             }
-            .controlSize(.large)
-            .disabled(songs.isEmpty)
-            if songs.isEmpty && !loadingPage && failure == nil { empty("This playlist is empty", text: nil, icon: "music.note.list") }
+            if songs.isEmpty && !loadingPage && failure == nil { EmptyState(title: "This playlist is empty", icon: "music.note.list") }
             tracks(songs, numbered: true, showsArtist: true)
         case .page(.favorites):
             let favorites = songs.filter { library.favoriteOverrides[$0.id] != false }
-            if favorites.isEmpty && !loadingPage && failure == nil { empty("No favorite songs", text: nil, icon: "heart") }
+            if favorites.isEmpty && !loadingPage && failure == nil { EmptyState(title: "No favorite songs", icon: "heart") }
             tracks(favorites)
         case .page(.history):
-            if library.history.isEmpty { empty("No listening history", text: "Songs you play in Teacup will appear here.", icon: "clock.arrow.circlepath") }
+            if library.history.isEmpty { EmptyState(title: "No listening history", text: "Songs you play in Teacup will appear here.", icon: "clock.arrow.circlepath") }
             tracks(library.history)
         case .page(.files):
             if library.files.isEmpty {
-                empty("Your local library is empty", text: "Add audio files from this Mac to start listening.", icon: "folder")
+                EmptyState(title: "Your local library is empty", text: "Add audio files from this Mac to start listening.", icon: "folder")
             } else { tracks(library.files) }
         case .page(.settings):
             VStack(alignment: .leading, spacing: 28) {
@@ -553,80 +620,61 @@ import UniformTypeIdentifiers
         case .album(let album):
             albumTitle(album)
             if loadingPage && songs.isEmpty {
-                ProgressView("Loading tracks…").controlSize(.small)
+                DelayedProgressView("Loading tracks…")
             } else if songs.isEmpty && failure == nil {
-                empty("No tracks in this album", text: nil, icon: "music.note")
+                EmptyState(title: "No tracks in this album", icon: "music.note")
             }
             tracks(songs, numbered: true)
         case .artist(let reference):
             let artist = detailArtist ?? reference
-            VStack(alignment: .leading, spacing: 10) {
-                Text(artist.name)
-                    .font(.system(size: 42, weight: .bold, design: .rounded))
-                    .accessibilityAddTraits(.isHeader)
-                    .lineLimit(3)
+            let actionsDisabled = albums.isEmpty || artistAction != nil || !library.canRequestPlayback
+            detailHeader(title: artist.name, spacing: 10, shadow: true) {
                 if let count = artist.albumCount {
-                    Text("\(count) \(count == 1 ? "album" : "albums")")
-                        .font(.callout)
-                        .foregroundStyle(mutedText)
+                    Text("\(count) \(count == 1 ? "album" : "albums")").font(.callout).foregroundStyle(mutedText)
                 }
                 HStack(spacing: 10) {
-                    Button { artistAction = .play } label: { Label("Play Artist", systemImage: "play.fill") }
-                        .buttonStyle(SubtleButton(prominent: true, framed: true))
-                        .disabled(albums.isEmpty || artistAction != nil || !library.canRequestPlayback)
-                    Button { artistAction = .shuffle } label: { Label("Shuffle Artist", systemImage: "shuffle") }
-                        .buttonStyle(SubtleButton(framed: true))
-                        .disabled(albums.isEmpty || artistAction != nil || !library.canRequestPlayback)
-                    Menu {
+                    collectionActions(playLabel: "Play Artist", shuffleLabel: "Shuffle Artist", menuLabel: "Artist Actions",
+                                      playDisabled: actionsDisabled, menuDisabled: actionsDisabled, large: false,
+                                      onPlay: { artistAction = .play }, onShuffle: { artistAction = .shuffle }) {
                         Button("Start Artist Radio") { artistAction = .radio }
-                    } label: {
-                        Image(systemName: "ellipsis.circle").frame(width: 36, height: 26).contentShape(Rectangle())
                     }
-                    .menuStyle(.button)
-                    .buttonStyle(.plain)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .modifier(ButtonFeedback())
-                    .accessibilityLabel("Artist Actions")
-                    .help("Artist Actions")
-                    .disabled(albums.isEmpty || artistAction != nil || !library.canRequestPlayback)
                     if artistAction != nil {
                         ProgressView().controlSize(.small).accessibilityLabel("Loading artist catalog")
                     }
                 }
             }
-            .foregroundStyle(textColor)
-            .shadow(color: .black.opacity(0.62), radius: 5, y: 1)
-            .frame(maxWidth: 550, minHeight: 262, alignment: .bottomLeading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            artistSongSection("Top Songs", songs: topArtistSongs)
-            artistNewReleases
-            artistDiscography(artist)
-            artistSongSection("Most Played", songs: mostPlayedArtistSongs)
-            artistSimilarSection
+            if hasLoadedPage {
+                artistSongSection("Top Songs", songs: topArtistSongs)
+                artistDiscography(artist)
+                artistNewReleases
+                artistSongSection("Most Played", songs: mostPlayedArtistSongs)
+                artistSimilarSection
+            } else if loadingPage {
+                DelayedProgressView("Loading…")
+            }
         }
         if loadingPage && route != .page(.search) {
             switch route {
-            case .album, .newReleases, .page(.home): EmptyView()
-            default: ProgressView("Loading…").controlSize(.small)
+            case .album, .artist, .newReleases, .page(.home): EmptyView()
+            default: DelayedProgressView("Loading…")
             }
         }
     }
 
     @ViewBuilder private func artistSongSection(_ title: String, songs: [Track]) -> some View {
         if !songs.isEmpty {
-            Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            SectionHeader(title)
             tracks(songs, numbered: true, showsArtwork: true)
         }
     }
 
     @ViewBuilder private func artistDiscography(_ artist: Artist) -> some View {
-        let sections = Dictionary(grouping: albums + featuredArtistAlbums) { $0.section(for: artist) }
+        let sections = Dictionary(grouping: albums + featuredArtistAlbums) {
+            $0.section(for: artist, directory: library.artistDirectory)
+        }
         ForEach(Album.ArtistSection.allCases) { section in
             if let entries = sections[section], !entries.isEmpty {
-                HStack {
-                    Text(section.rawValue).font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                    Spacer()
+                SectionHeader(section.rawValue) {
                     if section == .album {
                         Button("Queue Songs") { artistAction = .queue }.disabled(artistAction != nil)
                     }
@@ -638,14 +686,14 @@ import UniformTypeIdentifiers
                 })
             }
         }
-        if albums.isEmpty && featuredArtistAlbums.isEmpty && !loadingPage && failure == nil {
-            empty("No releases in your library", text: nil, icon: "square.stack")
+        if albums.isEmpty && featuredArtistAlbums.isEmpty && !loadingPage && artistSecondaryLoaded && failure == nil {
+            EmptyState(title: "No releases in your library", icon: "square.stack")
         }
     }
 
     @ViewBuilder private var artistSimilarSection: some View {
         if !similarArtists.isEmpty {
-            Text("Similar Artists").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            SectionHeader("Similar Artists")
             if similarFromGenres {
                 Text("Based on shared genres").font(.caption).foregroundStyle(mutedText)
             }
@@ -668,32 +716,76 @@ import UniformTypeIdentifiers
         }
     }
 
-    private func loadArtistLibrarySections() async {
+    private func loadArtistSecondarySections() async {
         guard case .artist(let artist) = route, let server = library.server else { return }
-        async let guest = server.featuredAlbums(for: artist, beside: albums)
-        let owned = albums.filter { $0.section(for: artist) != .featured }
-        let catalog = (try? await server.catalogTracks(from: owned)) ?? []
+        let serverKey = server.historyKey
+        let directory = library.artistDirectory
+        let resolvedArtist = detailArtist ?? artist
+        let currentAlbums = albums
+        let owned = currentAlbums.filter { $0.section(for: resolvedArtist, directory: directory) != .featured }
+
+        loadingArtistExtras = true
+        checkingArtistReleases = true
+        defer {
+            loadingArtistExtras = false
+            checkingArtistReleases = false
+        }
+
+        async let featuredTask = server.featuredAlbums(for: resolvedArtist, beside: currentAlbums, directory: directory)
+        async let catalogTask = (try? await server.catalogTracks(from: owned)) ?? []
+        async let artistInfoTask: Reply.ArtistInfo? = {
+            guard !ArtistDirectory.isSyntheticID(resolvedArtist.id) else { return nil }
+            return try? await server.request("getArtistInfo2",
+                                             ["id": resolvedArtist.id, "count": "12", "includeNotPresent": "false"],
+                                             timeout: 5).artistInfo2
+        }()
+
+        let artistInfo = await artistInfoTask
         guard !Task.isCancelled else { return }
-        mostPlayedArtistSongs = Array(catalog.filter { ($0.playCount ?? 0) > 0 }.sorted {
+
+        let knownID = resolvedArtist.musicBrainzId ?? artist.musicBrainzId
+        let mbid = knownID.flatMap(UUID.init(uuidString:)) == nil ? artistInfo?.musicBrainzId : knownID
+        async let releasesTask = try? await ReleaseCatalog.shared.recentReleases(artist: resolvedArtist.name, id: mbid)
+
+        var seen: Set<String> = [resolvedArtist.id]
+        let related = (artistInfo?.similarArtist ?? []).filter { !$0.id.isEmpty && $0.id != "-1" && seen.insert($0.id).inserted }
+
+        let catalog = await catalogTask
+        let featured = await featuredTask
+        guard !Task.isCancelled else { return }
+
+        let mostPlayed = Array(catalog.filter { ($0.playCount ?? 0) > 0 }.sorted {
             ($0.playCount ?? 0) == ($1.playCount ?? 0)
                 ? $0.title.localizedStandardCompare($1.title) == .orderedAscending
                 : ($0.playCount ?? 0) > ($1.playCount ?? 0)
         }.prefix(5))
-        let featured = await guest
-        if !Task.isCancelled { featuredArtistAlbums = featured }
+
+        mostPlayedArtistSongs = mostPlayed
+        featuredArtistAlbums = featured
+
+        if !related.isEmpty {
+            similarArtists = related
+            similarFromGenres = false
+            await fillMissingArtistCovers(related, server: server, forGenreMatches: false)
+        } else {
+            await loadSimilarArtistsFromGenres(artist: resolvedArtist, owned: owned, catalog: catalog, server: server)
+        }
+
+        if let result = await releasesTask, !Task.isCancelled {
+            releaseCatalog = result
+        }
+        guard !Task.isCancelled else { return }
+        artistSecondaryLoaded = true
+        persistArtistSnapshot(for: artist.id, serverKey: serverKey, secondaryLoaded: true)
     }
 
-    private func loadSimilarArtistsFromGenres() async {
-        guard case .artist(let artist) = route, let server = library.server, similarArtists.isEmpty else { return }
-        let owned = albums.filter { $0.section(for: artist) != .featured }
+    private func loadSimilarArtistsFromGenres(artist: Artist, owned: [Album], catalog: [Track], server: Server) async {
         var genres = owned.compactMap(\.genre).filter { !$0.isEmpty }
         if genres.isEmpty {
-            let tracks = (try? await server.catalogTracks(from: Array(owned.prefix(2)))) ?? []
-            genres = tracks.compactMap(\.genre).filter { !$0.isEmpty }
+            genres = catalog.compactMap(\.genre).filter { !$0.isEmpty }
         }
         let counts = Dictionary(grouping: genres, by: { $0 }).mapValues(\.count)
-        guard !Task.isCancelled, similarArtists.isEmpty,
-              let genre = counts.max(by: { $0.value < $1.value })?.key else { return }
+        guard !Task.isCancelled, let genre = counts.max(by: { $0.value < $1.value })?.key else { return }
         let response = try? await server.request("getRandomSongs", ["genre": genre, "size": "60"], timeout: 5)
         let candidates = (response?.randomSongs?.song ?? []).flatMap { track -> [Artist] in
             if let artists = track.artists, !artists.isEmpty { return artists }
@@ -704,10 +796,27 @@ import UniformTypeIdentifiers
         }
         var seen: Set<String> = [artist.id]
         let references = Array(candidates.filter { seen.insert($0.id).inserted }.prefix(8))
-        guard !Task.isCancelled, similarArtists.isEmpty, !references.isEmpty else { return }
+        guard !Task.isCancelled, !references.isEmpty else { return }
         similarFromGenres = true
         similarArtists = references
         await fillMissingArtistCovers(references, server: server, forGenreMatches: true)
+    }
+
+    private func persistArtistSnapshot(for artistID: String, serverKey: String, secondaryLoaded: Bool) {
+        guard case .artist(let reference) = route else { return }
+        let snapshot = Library.ArtistPageSnapshot(
+            artist: detailArtist ?? reference,
+            albums: albums,
+            topSongs: topArtistSongs,
+            featuredAlbums: featuredArtistAlbums,
+            mostPlayedSongs: mostPlayedArtistSongs,
+            similarArtists: similarArtists,
+            similarFromGenres: similarFromGenres,
+            releaseCatalog: releaseCatalog,
+            secondaryLoaded: secondaryLoaded,
+            loadedAt: library.appClock.now
+        )
+        library.storeArtistPageSnapshot(snapshot, for: artistID, serverKey: serverKey)
     }
 
     private func fillMissingArtistCovers(_ artists: [Artist], server: Server, forGenreMatches: Bool) async {
@@ -771,12 +880,10 @@ import UniformTypeIdentifiers
                     }
                     ProgressView().controlSize(.small).accessibilityLabel("Checking new releases")
                 } else {
-                    Button {
+                    SymbolButton(symbol: "arrow.clockwise", label: "Refresh New Releases",
+                                 font: .body, width: 26, height: 24) {
                         Task { await library.loadHomeReleases(refresh: true) }
-                    } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(SubtleButton())
-                    .accessibilityLabel("Refresh New Releases")
-                    .help("Refresh New Releases")
+                    }
                 }
             }
             releaseGrid(preview ? Array(library.homeReleases.prefix(12)) : library.homeReleases)
@@ -791,23 +898,18 @@ import UniformTypeIdentifiers
 
     private var artistNewReleases: some View {
         let saved: [HomeRelease]
-        if case .artist(let artist) = route {
-            saved = HomeRelease.saved(for: detailArtist ?? artist, in: library.homeReleases)
-        } else {
-            saved = []
-        }
         let owned: [Album]
         if case .artist(let artist) = route {
-            owned = albums.filter { $0.section(for: detailArtist ?? artist) == .album }
+            let resolved = detailArtist ?? artist
+            saved = HomeRelease.saved(for: resolved, in: library.homeReleases)
+            owned = albums.filter { $0.section(for: resolved, directory: library.artistDirectory) == .album }
         } else {
-            owned = []
+            saved = []; owned = []
         }
-        let visible: [HomeRelease]
-        if case .releases(let items) = releaseCatalog {
-            visible = HomeRelease.refreshed(items, saved: saved, albums: owned)
-        } else {
-            visible = HomeRelease.refreshed(saved.compactMap(\.catalog), saved: saved, albums: owned)
-        }
+        let catalog: [ArtistRelease]
+        if case .releases(let items) = releaseCatalog { catalog = items }
+        else { catalog = saved.compactMap(\.catalog) }
+        let visible = HomeRelease.refreshed(catalog, saved: saved, albums: owned)
         return Group {
             if !visible.isEmpty {
                 VStack(alignment: .leading, spacing: 12) {
@@ -827,34 +929,17 @@ import UniformTypeIdentifiers
         coverGrid(items) { item in
             VStack(alignment: .leading, spacing: 6) {
                 if let album = item.album {
-                    Button { library.navigate(.album(album)) } label: { releaseTile(item) }
-                        .buttonStyle(TextLinkButton())
+                    MediaCard(title: item.title, cover: album.coverArt, server: library.server, release: item,
+                              onOpen: { library.navigate(.album(album)) })
                         .modifier(PrefetchAlbumOnHover(server: library.server, albumID: album.id))
-                        .help(item.title)
                     albumCreditLinks(album).font(.caption)
                 } else if let release = item.catalog {
-                    Link(destination: release.url) {
-                        releaseTile(item)
-                            .overlay(alignment: .topTrailing) {
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .padding(5)
-                                    .background(.black.opacity(0.65), in: Circle())
-                                    .padding(7)
-                                    .accessibilityHidden(true)
-                            }
+                    MediaCard(title: item.title, cover: nil, server: library.server, release: item, externalURL: release.url)
+                    let releaseCredits = (release.credits ?? []).map {
+                        CreditedArtist(name: $0.name ?? $0.artist.name, catalogID: $0.artist.id)
                     }
-                        // Underlines its title on hover, like the tiles for albums already in the library.
-                        .buttonStyle(TextLinkButton())
-                        .help("View \(item.title) on MusicBrainz (opens in browser)")
-                    HStack(spacing: 5) {
-                        ForEach(release.credits ?? [], id: \.artist.id) { credit in
-                            ArtistCredit(library: library, name: credit.name ?? credit.artist.name,
-                                         catalogID: credit.artist.id)
-                        }
-                    }
-                    .font(.caption)
+                    ArtistCreditList(library: library, credits: releaseCredits)
+                        .font(.caption)
                 }
                 if let date = item.date.label { Text(date).font(.caption).foregroundStyle(mutedText).lineLimit(1) }
             }
@@ -862,39 +947,10 @@ import UniformTypeIdentifiers
         }
     }
 
-    private func releaseTile(_ release: HomeRelease) -> some View {
-        albumTile(title: release.title, cover: release.album?.coverArt, release: release)
-    }
-
-    private func loadArtistTopSongs() async {
-        guard case .artist(let artist) = route, let server = library.server else { return }
-        let ranked = try? await server.request("getTopSongs",
-                                              ["artist": artist.name, "id": artist.id, "count": "5"], timeout: 6).topSongs?.song
-        guard !Task.isCancelled else { return }
-        var seen = Set<String>()
-        topArtistSongs = Array((ranked ?? []).filter { $0.isVideo != true && seen.insert($0.id).inserted }.prefix(5))
-    }
-
-    private func loadArtistHighlights() async {
-        guard case .artist(let artist) = route, let server = library.server else { return }
-        checkingArtistReleases = true
-        defer { checkingArtistReleases = false }
-        let artistInfo = try? await server.request("getArtistInfo2",
-                                                   ["id": artist.id, "count": "12", "includeNotPresent": "false"],
-                                                   timeout: 5).artistInfo2
-        guard !Task.isCancelled else { return }
-        var seen: Set<String> = [artist.id]
-        let related = (artistInfo?.similarArtist ?? []).filter { !$0.id.isEmpty && $0.id != "-1" && seen.insert($0.id).inserted }
-        if !related.isEmpty {
-            similarArtists = related
-            similarFromGenres = false
-        }
-        async let artwork: Void = fillMissingArtistCovers(related, server: server, forGenreMatches: false)
-        let knownID = detailArtist?.musicBrainzId ?? artist.musicBrainzId
-        let id = knownID.flatMap(UUID.init(uuidString:)) == nil ? artistInfo?.musicBrainzId : knownID
-        let result = try? await ReleaseCatalog.shared.recentReleases(artist: artist.name, id: id)
-        if !Task.isCancelled { releaseCatalog = result }
-        await artwork
+    private var resolvedBackdropArtwork: NSImage? {
+        if let detailArtwork { return detailArtwork }
+        guard let server = library.server, let cover = backdropCoverID else { return nil }
+        return server.cachedArtwork(cover, size: 1000) ?? server.cachedArtwork(cover, size: 360)
     }
 
     private var detailBackdrop: some View {
@@ -904,9 +960,9 @@ import UniformTypeIdentifiers
             ZStack(alignment: .topTrailing) {
                 LinearGradient(colors: [canvas, chrome],
                                startPoint: .leading, endPoint: .trailing)
-                if let detailArtwork {
+                if let artwork = resolvedBackdropArtwork {
                     let side = max(height, width * 0.83)
-                    Image(nsImage: detailArtwork)
+                    Image(nsImage: artwork)
                         .resizable()
                         .interpolation(.high)
                         .scaledToFill()
@@ -940,93 +996,78 @@ import UniformTypeIdentifiers
     }
 
     private func albumCredits(_ album: Album) -> some View {
-        let explicit = !detailArtists.isEmpty ? detailArtists : album.artists ?? []
-        let credits = explicit.isEmpty ? [detailArtist, album.artistId.flatMap { id in
-            album.artist.map { Artist(id: id, name: $0, coverArt: nil, albumCount: nil, musicBrainzId: nil) }
-        }].compactMap { $0 }.prefix(1) : explicit.prefix(explicit.count)
-        return HStack(spacing: 8) {
+        let artists = !detailArtists.isEmpty ? detailArtists : album.artists
+        let display = detailArtist?.name ?? album.artist
+        let id = detailArtist?.id ?? album.artistId
+        let credits = ArtistCredits.resolve(artists: artists, display: display, artistId: id,
+                                            directory: library.artistDirectory)
+        return Group {
             if credits.isEmpty {
-                if album.artist == nil { Text("Unknown artist").foregroundStyle(mutedText) }
-                albumCreditLinks(album)
+                Text("Unknown artist").foregroundStyle(mutedText)
             } else {
-                ForEach(credits) { artist in
-                    ArtistCredit(library: library, name: artist.name, id: artist.id,
-                                 catalogID: artist.musicBrainzId.flatMap(UUID.init(uuidString:)))
-                }
+                ArtistCreditList(library: library, credits: credits)
             }
         }
         .font(.title3)
     }
 
     private func albumCreditLinks(_ album: Album) -> some View {
-        HStack(spacing: 5) {
-            if let artists = album.artists, !artists.isEmpty {
-                ForEach(artists) { artist in
-                    ArtistCredit(library: library, name: artist.name, id: artist.id,
-                                 catalogID: artist.musicBrainzId.flatMap(UUID.init(uuidString:)))
-                }
-            } else if let artist = album.artist {
-                ArtistCredit(library: library, name: artist, id: album.artistId)
-            }
-        }
+        ArtistCreditList(library: library, credits: album.creditedArtists(using: library.artistDirectory))
     }
 
-    private func albumTitle(_ album: Album) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text(album.name)
-                .foregroundStyle(textColor)
+    private func detailHeader<Body: View>(title: String, spacing: CGFloat = 9, shadow: Bool = false,
+                                          @ViewBuilder content: () -> Body) -> some View {
+        VStack(alignment: .leading, spacing: spacing) {
+            Text(title)
                 .font(.system(size: 42, weight: .bold, design: .rounded))
                 .accessibilityAddTraits(.isHeader)
                 .lineLimit(3)
-            albumCredits(album)
-            let facts = [album.year.map { String($0) },
-                         songs.isEmpty ? nil : "\(songs.count) \(songs.count == 1 ? "song" : "songs")"].compactMap { $0 }
-            if !facts.isEmpty {
-                Text(facts.joined(separator: " · "))
-                    .font(.callout).foregroundStyle(mutedText)
-            }
-            HStack(spacing: 10) {
-                Button { library.play(songs) } label: { Label("Play Album", systemImage: "play.fill") }
-                    .buttonStyle(SubtleButton(prominent: true, framed: true))
-                    .disabled(!library.canRequestPlayback)
-                Button { library.shuffle(songs) } label: { Label("Shuffle", systemImage: "shuffle") }
-                    .buttonStyle(SubtleButton(framed: true))
-                    .disabled(!library.canRequestPlayback)
-                Menu {
-                    Button("Queue Songs") { library.enqueue(songs) }
-                    Button("Start Album Radio") {
-                        if let seed = songs.randomElement() { library.startRadio(seed) }
-                    }
-                    .disabled(!library.canRequestPlayback)
-                } label: {
-                    Image(systemName: "ellipsis.circle").frame(width: 36, height: 26).contentShape(Rectangle())
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .modifier(ButtonFeedback())
-                .accessibilityLabel("Album Actions")
-                .help("Album Actions")
-            }
-            .controlSize(.large)
-            .disabled(songs.isEmpty)
-            .padding(.top, 6)
+            content()
         }
         .foregroundStyle(textColor)
+        .shadow(color: shadow ? .black.opacity(0.62) : .clear, radius: shadow ? 5 : 0, y: shadow ? 1 : 0)
         .frame(maxWidth: 550, minHeight: 262, alignment: .bottomLeading)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func pageTitle(_ title: String) -> some View {
-        Text(title).font(.system(size: 34, weight: .bold, design: .rounded)).accessibilityAddTraits(.isHeader)
+    private func collectionActions<MenuContent: View>(
+        playLabel: String, shuffleLabel: String, menuLabel: String,
+        playDisabled: Bool, menuDisabled: Bool = false, disabled: Bool = false, large: Bool = true,
+        onPlay: @escaping () -> Void, onShuffle: @escaping () -> Void,
+        @ViewBuilder menu: @escaping () -> MenuContent
+    ) -> some View {
+        HStack(spacing: 10) {
+            Button(action: onPlay) { Label(playLabel, systemImage: "play.fill") }
+                .buttonStyle(SubtleButton(prominent: true, framed: true))
+                .disabled(playDisabled)
+            Button(action: onShuffle) { Label(shuffleLabel, systemImage: "shuffle") }
+                .buttonStyle(SubtleButton(framed: true))
+                .disabled(playDisabled)
+            IconMenu(label: menuLabel, content: menu)
+                .disabled(menuDisabled)
+        }
+        .controlSize(large ? .large : .regular)
+        .disabled(disabled)
     }
 
-    private func groupHeading(_ title: String, destination: Library.Page) -> some View {
-        HStack {
-            Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            Spacer()
-            seeAll(.page(destination))
+    private func albumTitle(_ album: Album) -> some View {
+        detailHeader(title: album.name) {
+            albumCredits(album)
+            let facts = [album.year.map { String($0) },
+                         songs.isEmpty ? nil : "\(songs.count) \(songs.count == 1 ? "song" : "songs")"].compactMap { $0 }
+            if !facts.isEmpty {
+                Text(facts.joined(separator: " · ")).font(.callout).foregroundStyle(mutedText)
+            }
+            collectionActions(playLabel: "Play Album", shuffleLabel: "Shuffle", menuLabel: "Album Actions",
+                              playDisabled: !library.canRequestPlayback, disabled: songs.isEmpty,
+                              onPlay: { library.play(songs) }, onShuffle: { library.shuffle(songs) }) {
+                Button("Queue Songs") { library.enqueue(songs) }
+                Button("Start Album Radio") {
+                    if let seed = songs.randomElement() { library.startRadio(seed) }
+                }
+                .disabled(!library.canRequestPlayback)
+            }
+            .padding(.top, 6)
         }
     }
 
@@ -1034,17 +1075,6 @@ import UniformTypeIdentifiers
         Button("See All") { library.navigate(destination) }
             .buttonStyle(SubtleButton())
             .accessibilityLabel("See all \(destination.title)")
-    }
-
-    private func empty(_ title: String, text: String?, icon: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Image(systemName: icon).font(.title2).foregroundStyle(selection).accessibilityHidden(true)
-            Text(title).font(.headline)
-            if let text { Text(text).foregroundStyle(mutedText) }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(surface, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var disconnectedLibrary: some View {
@@ -1078,16 +1108,7 @@ import UniformTypeIdentifiers
                                                      open: @escaping (Item) -> Void) -> some View {
         LazyVStack(alignment: .leading, spacing: 5) {
             ForEach(items) { item in
-                Button { open(item) } label: {
-                    HStack {
-                        Text(item[keyPath: title])
-                        Spacer()
-                        Image(systemName: "chevron.right").foregroundStyle(mutedText)
-                    }
-                    .padding(9)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(SubtleButton(row: true))
+                ChevronRow(title: item[keyPath: title]) { open(item) }
             }
         }
     }
@@ -1100,20 +1121,11 @@ import UniformTypeIdentifiers
         }
     }
 
-    private func albumTile(title: String, cover: String?, release: HomeRelease? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            RecordArt(id: cover, server: library.server, release: release, zoomsOnHover: true)
-                .aspectRatio(1, contentMode: .fit)
-            Text(title).font(.callout.weight(.semibold)).foregroundStyle(textColor).lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-    }
-
     private func albumGrid(_ items: [Album]) -> some View {
         coverGrid(items) { album in
             VStack(alignment: .leading, spacing: 6) {
-                AlbumCard(album: album, server: library.server, canPlay: library.canRequestPlayback,
+                MediaCard(title: album.name, cover: album.coverArt, server: library.server,
+                          canPlay: library.canRequestPlayback,
                           onOpen: { library.navigate(.album(album)) },
                           onPlay: { Task { await playAlbum(album, shuffle: false) } })
                     .modifier(PrefetchAlbumOnHover(server: library.server, albumID: album.id))
@@ -1124,67 +1136,67 @@ import UniformTypeIdentifiers
         }
     }
 
-    private func playAlbum(_ album: Album, shuffle: Bool, queueOnly: Bool = false) async {
-        guard let server = library.server else { return }
-        guard let songs = try? await AlbumDetailCache.shared.detail(on: server, id: album.id)?.song?.filter({ $0.isVideo != true }),
-              !songs.isEmpty else { return }
+    private func dispatchCollection(_ rawSongs: [Track]?, shuffle: Bool, queueOnly: Bool) {
+        guard let songs = rawSongs?.filter({ $0.isVideo != true }), !songs.isEmpty else { return }
         if queueOnly { library.enqueue(songs) }
         else if shuffle { library.shuffle(songs) }
         else { library.play(songs) }
+    }
+
+    private func playAlbum(_ album: Album, shuffle: Bool, queueOnly: Bool = false) async {
+        guard let server = library.server else { return }
+        let songs = try? await AlbumDetailCache.shared.detail(on: server, id: album.id)?.song
+        dispatchCollection(songs, shuffle: shuffle, queueOnly: queueOnly)
     }
 
     private func playPlaylist(_ playlist: MusicPlaylist, shuffle: Bool, queueOnly: Bool = false) async {
         guard let server = library.server else { return }
-        guard let songs = try? await server.request("getPlaylist", ["id": playlist.id]).playlist?.entry?.filter({ $0.isVideo != true }),
-              !songs.isEmpty else { return }
-        if queueOnly { library.enqueue(songs) }
-        else if shuffle { library.shuffle(songs) }
-        else { library.play(songs) }
+        let songs = try? await server.request("getPlaylist", ["id": playlist.id]).playlist?.entry
+        dispatchCollection(songs, shuffle: shuffle, queueOnly: queueOnly)
+    }
+
+    @ViewBuilder private func collectionMenuItems(_ kind: String, perform: @escaping (Bool, Bool) -> Void) -> some View {
+        Button("Play \(kind)") { perform(false, false) }.disabled(!library.canRequestPlayback)
+        Button("Shuffle \(kind)") { perform(true, false) }.disabled(!library.canRequestPlayback)
+        Button("Add to Queue") { perform(false, true) }
     }
 
     @ViewBuilder private func albumContextMenu(_ album: Album) -> some View {
-        Button("Play Album") { Task { await playAlbum(album, shuffle: false) } }
-            .disabled(!library.canRequestPlayback)
-        Button("Shuffle Album") { Task { await playAlbum(album, shuffle: true) } }
-            .disabled(!library.canRequestPlayback)
-        Button("Add to Queue") { Task { await playAlbum(album, shuffle: false, queueOnly: true) } }
-        if let artist = album.artist {
+        collectionMenuItems("Album") { shuffle, queueOnly in
+            Task { await playAlbum(album, shuffle: shuffle, queueOnly: queueOnly) }
+        }
+        let credits = album.creditedArtists(using: library.artistDirectory)
+        if credits.count == 1, let only = credits.first {
             Divider()
             Button("Go to Artist") {
-                library.navigate(.artist(Artist(id: album.artistId ?? artist, name: artist, coverArt: nil, albumCount: nil, musicBrainzId: nil)))
+                Task { await library.openArtist(only.name, id: only.artistID, catalogID: only.catalogID) }
+            }
+        } else if credits.count > 1 {
+            Divider()
+            Menu("Go to Artist") {
+                ForEach(credits) { credit in
+                    Button(credit.name) {
+                        Task { await library.openArtist(credit.name, id: credit.artistID, catalogID: credit.catalogID) }
+                    }
+                }
             }
         }
     }
 
     @ViewBuilder private func playlistContextMenu(_ playlist: MusicPlaylist) -> some View {
-        Button("Play Playlist") { Task { await playPlaylist(playlist, shuffle: false) } }
-            .disabled(!library.canRequestPlayback)
-        Button("Shuffle Playlist") { Task { await playPlaylist(playlist, shuffle: true) } }
-            .disabled(!library.canRequestPlayback)
-        Button("Add to Queue") { Task { await playPlaylist(playlist, shuffle: false, queueOnly: true) } }
+        collectionMenuItems("Playlist") { shuffle, queueOnly in
+            Task { await playPlaylist(playlist, shuffle: shuffle, queueOnly: queueOnly) }
+        }
     }
 
     private var artistList: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 15, alignment: .topLeading)], alignment: .leading, spacing: 12) {
             ForEach(artists) { artist in
-                Button { library.navigate(.artist(artist)) } label: {
-                    HStack(spacing: 10) {
-                        RecordArt(id: artist.coverArt, server: library.server, zoomsOnHover: true).frame(width: 45, height: 45)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(artist.name).font(.callout.weight(.semibold)).lineLimit(1)
-                            if let count = artist.albumCount {
-                                Text("\(count) \(count == 1 ? "album" : "albums")")
-                                    .font(.caption).foregroundStyle(mutedText)
-                            }
-                        }
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(mutedText)
-                    }
-                    .padding(8)
-                    .contentShape(Rectangle())
-                    .background(surface, in: RoundedRectangle(cornerRadius: 8))
+                ArtworkRow(title: artist.name,
+                           subtitle: artist.albumCount.map { "\($0) \($0 == 1 ? "album" : "albums")" },
+                           cover: artist.coverArt, server: library.server, artSize: 45, pixels: 360, card: true) {
+                    library.navigate(.artist(artist))
                 }
-                .buttonStyle(SubtleButton(row: true))
             }
         }
     }
@@ -1243,8 +1255,9 @@ import UniformTypeIdentifiers
                         if showsArtwork, let name = track.album {
                             Text(name).font(.caption).foregroundStyle(mutedText).lineLimit(1)
                         } else if showsArtist ?? !numbered {
-                            if let artist = track.artist {
-                                ArtistCredit(library: library, name: artist, id: track.artistId).font(.caption)
+                            let trackCredits = track.creditedArtists(using: library.artistDirectory)
+                            if !trackCredits.isEmpty {
+                                ArtistCreditList(library: library, credits: trackCredits).font(.caption)
                             } else if let album = track.album {
                                 Text(album).font(.caption).foregroundStyle(mutedText).lineLimit(1)
                             }
@@ -1298,17 +1311,25 @@ import UniformTypeIdentifiers
                             }
                             Button("Clear Rating") { Task { await library.setRating(track, to: 0) } }
                         }
-                        if track.albumId != nil || track.artistId != nil {
+                        let trackCredits = track.creditedArtists(using: library.artistDirectory)
+                        if track.albumId != nil || !trackCredits.isEmpty {
                             Divider()
                             if let stubAlbum = Album(stubFrom: track) {
                                 Button("Go to Album") {
                                     library.navigate(.album(stubAlbum))
                                 }
                             }
-                            if let artistID = track.artistId, let artistName = track.artist {
+                            if trackCredits.count == 1, let only = trackCredits.first {
                                 Button("Go to Artist") {
-                                    library.navigate(.artist(Artist(id: artistID, name: artistName, coverArt: nil,
-                                                                    albumCount: nil, musicBrainzId: nil)))
+                                    Task { await library.openArtist(only.name, id: only.artistID, catalogID: only.catalogID) }
+                                }
+                            } else if trackCredits.count > 1 {
+                                Menu("Go to Artist") {
+                                    ForEach(trackCredits) { credit in
+                                        Button(credit.name) {
+                                            Task { await library.openArtist(credit.name, id: credit.artistID, catalogID: credit.catalogID) }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1320,10 +1341,15 @@ import UniformTypeIdentifiers
     }
 
     @ViewBuilder private var loadMore: some View {
-        if more {
-            Button("Load More") { Task { await loadPage(more: true) } }
-                .buttonStyle(SubtleButton(framed: true))
-                .disabled(busy)
+        if currentMore {
+            HStack(spacing: 10) {
+                Button("Load More") { Task { await loadPage(more: true) } }
+                    .buttonStyle(SubtleButton(framed: true))
+                    .disabled(busy || loadingMore)
+                if loadingMore {
+                    ProgressView().controlSize(.small).accessibilityLabel("Loading more")
+                }
+            }
         }
     }
 
@@ -1413,6 +1439,7 @@ import UniformTypeIdentifiers
         immediateSearch = false
         failure = nil
         guard !query.isEmpty, let server = library.server else {
+            searchInFlight = false
             artists = []
             albums = []
             songs = []
@@ -1421,11 +1448,15 @@ import UniformTypeIdentifiers
         }
         do {
             if !submitNow { try await library.appClock.sleep(for: .milliseconds(250)) }
+            try Task.checkCancellation()
+            searchInFlight = true
+            defer { searchInFlight = false }
             let reply = try await server.request("search3", [
                 "query": query, "artistCount": "12", "albumCount": "12", "songCount": "60"
             ])
             try Task.checkCancellation()
-            artists = reply.searchResult3?.artist ?? []
+            let rawArtists = reply.searchResult3?.artist ?? []
+            artists = library.artistDirectory.resolvedSearchArtists(rawArtists, matching: query)
             albums = reply.searchResult3?.album ?? []
             songs = reply.searchResult3?.song ?? []
             resultsQuery = query
@@ -1434,12 +1465,36 @@ import UniformTypeIdentifiers
         }
     }
 
-    private func refresh() async {
+    private func refresh() {
         switch route {
         case .page(.search): submitSearch()
-        case .page(.home): await refreshRecentlyAdded()
-        default: await loadPage(more: false)
+        default:
+            if case .artist = route {
+                artistCatalogLoaded = false
+                artistSecondaryLoaded = false
+            }
+            refreshNonce += 1
         }
+    }
+
+    private func loadHomeCoordinated() async {
+        guard library.server != nil else { return }
+        busy = true
+        defer { busy = false }
+        let historySignature = Array(library.history.prefix(48).map(\.id))
+        let playlistRev = library.playlistRevision
+        let snapshot = await library.loadHomeInitial()
+        guard !Task.isCancelled else { return }
+        recentAlbums = snapshot.recentAlbums
+        if !snapshot.newestAlbums.isEmpty || albums.isEmpty {
+            albums = snapshot.newestAlbums
+        }
+        playlists = snapshot.playlists
+        homePlaylistError = snapshot.playlistsFailed
+        homeLoadedHistorySignature = historySignature
+        homeLoadedPlaylistRevision = playlistRev
+        failure = albums.isEmpty ? snapshot.newestError : nil
+        hasLoadedPage = true
     }
 
     private func refreshRecentlyAdded() async {
@@ -1453,73 +1508,119 @@ import UniformTypeIdentifiers
             let reply = try await server.request("getAlbumList2", ["type": "newest", "size": "9"], timeout: 5)
             try Task.checkCancellation()
             let latest = reply.albumList2?.album ?? []
-            if latest != albums { albums = latest }
+            if latest != albums {
+                albums = latest
+                library.updateCachedHome(newestAlbums: latest)
+            }
             if failure != nil { failure = nil }
         } catch {
             if !Task.isCancelled, albums.isEmpty { failure = error.localizedDescription }
         }
     }
 
-    private func readCatalog<Item: Identifiable & Sendable>(
-        onPage: ([Item]) -> Void,
-        _ page: (Int, Int) async throws -> [Item]
-    ) async throws {
-        var items: [Item] = []
-        var seen = Set<Item.ID>()
-        var position = 0
-        while true {
-            try Task.checkCancellation()
-            let rows = try await page(position, 500)
-            try Task.checkCancellation()
-            let fresh = rows.filter { seen.insert($0.id).inserted }
-            guard !fresh.isEmpty else { return }
-            items.append(contentsOf: fresh)
-            onPage(items)
-            position += rows.count
-        }
+    private func appendPage<Item: Identifiable>(
+        _ rows: [Item],
+        to target: inout [Item],
+        offset: inout Int,
+        more: inout Bool
+    ) {
+        let known = Set(target.map(\.id))
+        target.append(contentsOf: rows.filter { !known.contains($0.id) })
+        offset += rows.count
+        more = rows.count == batch
     }
 
-    private func loadPage(more append: Bool) async {
-        guard !busy else { return }
-        failure = nil
-        if !append {
-            offset = 0
-            more = false
+    private func loadPage(more append: Bool, forceRefresh: Bool = false) async {
+        if append && (busy || loadingMore) { return }
+        guard let server = library.server else { return }
+
+        if !append && !forceRefresh {
             switch route {
+            case .artist:
+                if artistCatalogLoaded { return }
+            case .album:
+                if hasLoadedPage { return }
+            case .page(.decades):
+                if !decades.isEmpty { return }
             case .genre:
-                albums = []
-                songs = []
-            case .decade:
-                albums = []
-            default: break
+                if genreShowsSongs ? hasLoadedGenreSongs : hasLoadedGenreAlbums { return }
+            default:
+                break
             }
         }
-        guard let server = library.server else { return }
-        busy = true
+
+        failure = nil
+        if !append {
+            switch route {
+            case .genre:
+                if forceRefresh {
+                    if genreShowsSongs {
+                        genreSongOffset = 0
+                        genreMoreSongs = false
+                        songs = []
+                    } else {
+                        offset = 0
+                        more = false
+                        albums = []
+                    }
+                }
+            case .decade:
+                offset = 0
+                more = false
+                albums = []
+            default:
+                offset = 0
+                more = false
+            }
+        }
+
+        if append { loadingMore = true } else { busy = true }
         defer {
-            busy = false
+            if append { loadingMore = false } else { busy = false }
             if !Task.isCancelled { hasLoadedPage = true }
         }
         do {
             switch route {
             case .page(.albums):
-                try await readCatalog(onPage: { albums = $0 }) { position, count in
-                    let reply = try await server.request("getAlbumList2", [
-                        "type": "alphabeticalByName", "size": String(count), "offset": String(position)
-                    ])
-                    return reply.albumList2?.album ?? []
-                }
+                let loaded = try await CatalogPageLoader.load(
+                    clock: library.appClock,
+                    onPage: { batch in
+                        albums = batch
+                        catalogVersion += 1
+                    },
+                    fetchPage: { position, count in
+                        let reply = try await server.request("getAlbumList2", [
+                            "type": "alphabeticalByName", "size": String(count), "offset": String(position)
+                        ])
+                        return reply.albumList2?.album ?? []
+                    }
+                )
+                try Task.checkCancellation()
+                library.cacheAlbums(loaded)
             case .page(.artists):
-                let reply = try await server.request("getArtists")
-                artists = reply.artists?.index?.flatMap(\.artist) ?? []
-            case .page(.songs):
-                try await readCatalog(onPage: { songs = $0 }) { position, count in
-                    let reply = try await server.request("search3", [
-                        "query": "", "artistCount": "0", "albumCount": "0",
-                        "songCount": String(count), "songOffset": String(position)
-                    ])
-                    return reply.searchResult3?.song ?? []
+                let directory = try await library.loadArtistDirectory(refresh: true)
+                try Task.checkCancellation()
+                if directory.artists != artists || catalogVersion == 0 {
+                    artists = directory.artists
+                    catalogVersion += 1
                 }
+            case .page(.songs):
+                let loaded = try await CatalogPageLoader.load(
+                    clock: library.appClock,
+                    onPage: { batch in
+                        songs = batch
+                        catalogVersion += 1
+                    },
+                    fetchPage: { position, count in
+                        let reply = try await server.request("search3", [
+                            "query": "", "artistCount": "0", "albumCount": "0",
+                            "songCount": String(count), "songOffset": String(position)
+                        ])
+                        return reply.searchResult3?.song ?? []
+                    }
+                )
+                try Task.checkCancellation()
+                library.cacheSongs(loaded)
             case .page(.search): break
             case .album(let album):
                 let detail = try await AlbumDetailCache.shared.detail(on: server, id: album.id)
@@ -1533,17 +1634,26 @@ import UniformTypeIdentifiers
                     detailArtist = Artist(id: id, name: name, coverArt: nil, albumCount: nil, musicBrainzId: nil)
                 }
             case .artist(let artist):
-                let reply = try await server.request("getArtist", ["id": artist.id])
-                albums = reply.artist?.album ?? []
-                artistCatalogLoaded = true
-                if let detail = reply.artist {
-                    detailArtist = Artist(id: artist.id, name: detail.name ?? artist.name,
-                                          coverArt: detail.coverArt ?? artist.coverArt,
-                                          albumCount: detail.albumCount ?? artist.albumCount,
-                                          musicBrainzId: detail.musicBrainzId ?? artist.musicBrainzId)
+                let serverKey = server.historyKey
+                let initial = try await library.loadArtistInitial(for: artist)
+                try Task.checkCancellation()
+                detailArtist = initial.artist
+                albums = initial.albums
+                topArtistSongs = initial.topSongs
+                if forceRefresh {
+                    featuredArtistAlbums = []
+                    mostPlayedArtistSongs = []
+                    similarArtists = []
+                    releaseCatalog = nil
+                    artistSecondaryLoaded = false
                 }
+                artistCatalogLoaded = true
+                persistArtistSnapshot(for: artist.id, serverKey: serverKey, secondaryLoaded: artistSecondaryLoaded)
             case .page(.playlists):
-                playlists = try await server.request("getPlaylists").playlists?.playlist ?? []
+                let loaded = try await server.request("getPlaylists").playlists?.playlist ?? []
+                try Task.checkCancellation()
+                playlists = loaded
+                library.cachePlaylists(loaded)
             case .playlist(let playlist):
                 songs = try await server.request("getPlaylist", ["id": playlist.id]).playlist?.entry ?? []
             case .page(.decades):
@@ -1567,43 +1677,50 @@ import UniformTypeIdentifiers
                 if checked.isEmpty { throw MusicError(message: "Couldn’t load the decades from the server.") }
                 // A decade whose check failed stays listed rather than disappearing.
                 decades = all.filter { checked[$0] != false }
+                library.cacheDecades(decades)
             case .decade(let year):
                 let reply = try await server.request("getAlbumList2", [
                     "type": "byYear", "fromYear": String(year + 9), "toYear": String(year),
                     "size": String(batch), "offset": String(offset)
                 ])
-                let rows = reply.albumList2?.album ?? []
-                let known = Set(albums.map(\.id))
-                albums.append(contentsOf: rows.filter { !known.contains($0.id) })
-                offset += rows.count
-                more = rows.count == batch
+                try Task.checkCancellation()
+                appendPage(reply.albumList2?.album ?? [], to: &albums, offset: &offset, more: &more)
             case .page(.folders):
-                directories = try await server.request("getIndexes").indexes?.index?.flatMap(\.artist) ?? []
+                let loaded = try await server.request("getIndexes").indexes?.index?.flatMap(\.artist) ?? []
+                try Task.checkCancellation()
+                directories = loaded
+                library.cacheDirectories(loaded)
             case .directory(let id, _):
                 let entries = try await server.request("getMusicDirectory", ["id": id]).directory?.child ?? []
+                try Task.checkCancellation()
                 folderEntries = entries.filter { $0.isDir == true }
                 songs = entries.filter { $0.isDir != true && $0.isVideo != true }
             case .page(.genres):
-                genres = try await server.request("getGenres").genres?.genre ?? []
+                let loaded = try await server.request("getGenres").genres?.genre ?? []
+                try Task.checkCancellation()
+                genres = loaded
+                library.cacheGenres(loaded)
             case .genre(let genre):
-                let page = ["genre": genre.value, "offset": String(offset)]
                 if genreShowsSongs {
-                    let reply = try await server.request("getSongsByGenre", page.merging(["count": String(batch)]) { _, new in new })
-                    let rows = reply.songsByGenre?.song ?? []
-                    let known = Set(songs.map(\.id))
-                    songs.append(contentsOf: rows.filter { !known.contains($0.id) })
-                    offset += rows.count
-                    more = rows.count == batch
+                    let reply = try await server.request("getSongsByGenre", [
+                        "genre": genre.value, "offset": String(genreSongOffset), "count": String(batch)
+                    ])
+                    try Task.checkCancellation()
+                    appendPage(reply.songsByGenre?.song ?? [], to: &songs, offset: &genreSongOffset, more: &genreMoreSongs)
+                    hasLoadedGenreSongs = true
                 } else {
-                    let reply = try await server.request("getAlbumList2", page.merging(["type": "byGenre", "size": String(batch)]) { _, new in new })
-                    let rows = reply.albumList2?.album ?? []
-                    let known = Set(albums.map(\.id))
-                    albums.append(contentsOf: rows.filter { !known.contains($0.id) })
-                    offset += rows.count
-                    more = rows.count == batch
+                    let reply = try await server.request("getAlbumList2", [
+                        "genre": genre.value, "type": "byGenre", "offset": String(offset), "size": String(batch)
+                    ])
+                    try Task.checkCancellation()
+                    appendPage(reply.albumList2?.album ?? [], to: &albums, offset: &offset, more: &more)
+                    hasLoadedGenreAlbums = true
                 }
             case .page(.favorites):
-                songs = try await server.request("getStarred2").starred2?.song ?? []
+                let loaded = try await server.request("getStarred2").starred2?.song ?? []
+                try Task.checkCancellation()
+                songs = loaded
+                library.cacheFavorites(loaded)
             case .page(.home), .page(.files), .page(.settings), .page(.history), .page(.browse), .newReleases: break
             }
         } catch {
