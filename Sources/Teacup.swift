@@ -2,7 +2,6 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-#if !TEACUP_TEST
 @MainActor final class TextInputResponderObserver {
     private let onChange: (Bool) -> Void
     private var notificationTokens: [NSObjectProtocol] = []
@@ -26,8 +25,13 @@ import UniformTypeIdentifiers
         refresh()
     }
 
-    private func refresh() {
-        let keyWindow = NSApp.keyWindow
+    func refresh() {
+        guard let app = NSApp else {
+            keyWindowObserver = nil
+            onChange(false)
+            return
+        }
+        let keyWindow = app.keyWindow
         keyWindowObserver = keyWindow?.observe(\.firstResponder, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in self?.updateState() }
         }
@@ -35,10 +39,12 @@ import UniformTypeIdentifiers
     }
 
     private func updateState() {
-        let editing = NSApp.keyWindow?.firstResponder is NSTextView
+        let editing = (NSApp?.keyWindow?.firstResponder is NSTextView)
         onChange(editing)
     }
 }
+
+#if !TEACUP_TEST
 
 @main struct TeacupApp: App {
     @StateObject private var library: Library

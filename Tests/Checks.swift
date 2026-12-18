@@ -2903,6 +2903,12 @@ func release(_ origin: URL, route: String) async throws {
         try require(library.playbackShortcutsSuspended, "Playback shortcuts must suspend while a text field is focused.")
         library.textInputActive = false
         try require(!library.playbackShortcutsSuspended, "Playback shortcuts must resume once sheets and text input end.")
+
+        // Instantiating TextInputResponderObserver before NSApp exists (as in App.init()) must not trap.
+        var observedEditing = true
+        let observer = TextInputResponderObserver { observedEditing = $0 }
+        observer.refresh()
+        try require(!observedEditing, "TextInputResponderObserver must safely report false before NSApp is initialized.")
         print("Connection sheet keyboard flow and playback shortcut suspension passed.")
     }
 }
