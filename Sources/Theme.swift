@@ -4,6 +4,17 @@ import CoreAudio
 import ImageIO
 import SwiftUI
 
+private struct AppClockKey: EnvironmentKey {
+    static let defaultValue: any AppClock = ContinuousClock()
+}
+
+extension EnvironmentValues {
+    var appClock: any AppClock {
+        get { self[AppClockKey.self] }
+        set { self[AppClockKey.self] = newValue }
+    }
+}
+
 // Teacup dark palette.
 let canvas = Color(red: 0x29 / 255.0, green: 0x25 / 255.0, blue: 0x24 / 255.0)
 let surface = Color(red: 0x40 / 255.0, green: 0x3B / 255.0, blue: 0x36 / 255.0)

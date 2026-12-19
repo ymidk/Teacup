@@ -10,6 +10,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Check architectural guardrails
+        run: ./scripts/lint.sh
       - name: Build dev app
         run: ./build.sh dev
       - name: Run checks
