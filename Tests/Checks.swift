@@ -272,6 +272,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("connectionKeyboardCheck") { try connectionKeyboardCheck() },
             CheckCase("observableIsolationCheck") { try observableIsolationCheck() },
             CheckCase(parallel: "pageStateChecks") { try pageStateChecks() },
+            CheckCase(parallel: "homePageConcurrentRefreshCheck") { try await homePageConcurrentRefreshCheck() },
             CheckCase(parallel: "artistDirectoryUnitAndPropertyChecks") { try artistDirectoryUnitAndPropertyChecks() },
             CheckCase(parallel: "sliderFocusVisualCheck") { try sliderFocusVisualCheck() },
             CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
@@ -3043,6 +3044,129 @@ func release(_ origin: URL, route: String) async throws {
         try require(failedSearch.failureMessage == "timeout" && !failedSearch.hasEmptyResults(for: "tea") && failedSearch.results.songs.count == 1,
                     "Failed search phase mismatch.")
         print("Typed page load, pagination, and search state checks passed.")
+    }
+
+    @MainActor
+    static func homePageConcurrentRefreshCheck() async throws {
+        guard let a1 = Album(stubFrom: Track(id: "t1", title: "One", album: "First", albumId: "a1")),
+              let a2 = Album(stubFrom: Track(id: "t2", title: "Two", album: "Second", albumId: "a2")),
+              let a3 = Album(stubFrom: Track(id: "t3", title: "Three", album: "Third", albumId: "a3")),
+              let n1 = Album(stubFrom: Track(id: "tn1", title: "N1", album: "Newest 1", albumId: "n1")),
+              let n2 = Album(stubFrom: Track(id: "tn2", title: "N2", album: "Newest 2", albumId: "n2"))
+        else { throw CheckFailure("Expected stub albums for HomePage concurrent refresh check.") }
+        let p1 = MusicPlaylist(id: "pl1", name: "Morning", owner: nil)
+        let p2 = MusicPlaylist(id: "pl2", name: "Evening", owner: nil)
+        let p3 = MusicPlaylist(id: "pl3", name: "Night", owner: nil)
+
+        @MainActor final class StateBox {
+            var phase: LoadPhase<HomePageData>
+            var resumePending: CheckedContinuation<Void, Never>?
+            var pendingStarted: CheckedContinuation<Void, Never>?
+
+            init(_ phase: LoadPhase<HomePageData>) { self.phase = phase }
+
+            func suspendUntilReleased() async {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    pendingStarted?.resume()
+                    pendingStarted = nil
+                    resumePending = cont
+                }
+            }
+
+            func waitUntilSuspended() async {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    if resumePending != nil {
+                        cont.resume()
+                    } else {
+                        pendingStarted = cont
+                    }
+                }
+            }
+
+            func release() {
+                resumePending?.resume()
+                resumePending = nil
+            }
+        }
+
+        let box = StateBox(.loaded(HomePageData(
+            recentAlbums: [a1],
+            newestAlbums: [n1],
+            playlists: [p1],
+            playlistFailed: false,
+            loadedHistorySignature: ["t1"],
+            loadedPlaylistRevision: 1
+        )))
+
+        // 1. Overlapping history refresh and playlist save must preserve both updates.
+        let historyTask = Task { @MainActor in
+            await box.suspendUntilReleased()
+            box.phase.applyRecentAlbums([a2], signature: ["t2"])
+        }
+        await box.waitUntilSuspended()
+        let playlistTask = Task { @MainActor in
+            box.phase.applyPlaylists([p1, p2], revision: 2)
+        }
+        await playlistTask.value
+        box.release()
+        await historyTask.value
+
+        guard let afterHistoryAndPlaylist = box.phase.value else {
+            throw CheckFailure("Expected loaded HomePageData after overlapping updates.")
+        }
+        try require(afterHistoryAndPlaylist.recentAlbums == [a2] && afterHistoryAndPlaylist.loadedHistorySignature == ["t2"],
+                    "History update must be applied.")
+        try require(afterHistoryAndPlaylist.playlists == [p1, p2] && afterHistoryAndPlaylist.loadedPlaylistRevision == 2,
+                    "Overlapping history refresh must not overwrite concurrent playlist update.")
+
+        // 2. Overlapping 60-second Recently Added refresh and history refresh must preserve both.
+        let newestTask = Task { @MainActor in
+            await box.suspendUntilReleased()
+            _ = box.phase.applyNewestAlbumsRefresh([n2])
+        }
+        await box.waitUntilSuspended()
+        box.phase.applyRecentAlbums([a3], signature: ["t3"])
+        box.release()
+        await newestTask.value
+
+        guard let afterNewestAndHistory = box.phase.value else {
+            throw CheckFailure("Expected loaded HomePageData after timer refresh.")
+        }
+        try require(afterNewestAndHistory.newestAlbums == [n2], "Timer refresh must update newestAlbums.")
+        try require(afterNewestAndHistory.recentAlbums == [a3] && afterNewestAndHistory.loadedHistorySignature == ["t3"],
+                    "Timer refresh must not overwrite concurrent history update.")
+        try require(afterNewestAndHistory.playlists == [p1, p2] && afterNewestAndHistory.loadedPlaylistRevision == 2,
+                    "Timer refresh must preserve existing playlists.")
+
+        // 3. In-flight Retry (.loading) must not be clobbered by a completing timer refresh or failure.
+        let beforeRetry = box.phase.value
+        box.phase = .loading(cached: beforeRetry)
+        let appliedWhileLoading = box.phase.applyNewestAlbumsRefresh([n1])
+        try require(!appliedWhileLoading && box.phase.isBusy,
+                    "Timer refresh must not overwrite an active .loading retry.")
+        box.phase.applyNewestAlbumsFailure("timeout")
+        try require(box.phase.isBusy, "Timer failure must not overwrite an active .loading retry.")
+
+        // 4. Concurrent playlist update finishing during loadInitial must survive applyInitialLoad.
+        box.phase.applyPlaylists([p1, p2, p3], revision: 3)
+        try require(box.phase.isBusy, "Background playlist update must preserve .loading phase.")
+        box.phase.applyInitialLoad(
+            recentAlbums: [a3],
+            newestAlbums: [n2],
+            newestError: nil,
+            playlists: [p1, p2],
+            playlistsFailed: false,
+            startedHistorySignature: ["t3"],
+            currentHistorySignature: ["t3"],
+            startedPlaylistRevision: 2,
+            existingBeforeLoad: beforeRetry
+        )
+        guard let afterInitial = box.phase.value else {
+            throw CheckFailure("Expected loaded HomePageData after applyInitialLoad.")
+        }
+        try require(box.phase.hasLoaded && afterInitial.playlists == [p1, p2, p3] && afterInitial.loadedPlaylistRevision == 3,
+                    "Initial load must preserve newer playlist update that completed while loading.")
+        print("Home page concurrent refresh checks passed.")
     }
 }
 

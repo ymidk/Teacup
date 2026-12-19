@@ -10,16 +10,7 @@ import SwiftUI
     let buildPlaylist: () -> Void
     let onAddToPlaylist: (Track) -> Void
 
-    struct HomeData {
-        var recentAlbums: [Album]
-        var newestAlbums: [Album]
-        var playlists: [MusicPlaylist]
-        var playlistFailed: Bool
-        var loadedHistorySignature: [String]
-        var loadedPlaylistRevision: Int
-    }
-
-    @State private var phase: LoadPhase<HomeData>
+    @State private var phase: LoadPhase<HomePageData>
     @State private var playlistRetry = 0
     @State private var refreshNonce = 0
 
@@ -40,7 +31,7 @@ import SwiftUI
         self.buildPlaylist = buildPlaylist
         self.onAddToPlaylist = onAddToPlaylist
         if library.server != nil, let cached = library.cachedHome {
-            let data = HomeData(
+            let data = HomePageData(
                 recentAlbums: cached.recentAlbums,
                 newestAlbums: cached.newestAlbums,
                 playlists: cached.playlists,
@@ -119,36 +110,30 @@ import SwiftUI
             await loadInitial()
         }
         .task(id: phase.value != nil ? Array(library.history.prefix(48).map(\.id)) : []) {
-            guard var data = phase.value, let server = library.server else { return }
+            guard let current = phase.value, let server = library.server else { return }
             let signature = Array(library.history.prefix(48).map(\.id))
-            guard signature != data.loadedHistorySignature else { return }
+            guard signature != current.loadedHistorySignature else { return }
             let loaded = await server.recentlyPlayedAlbums(from: library.history)
             guard !Task.isCancelled else { return }
-            data.recentAlbums = loaded
-            data.loadedHistorySignature = signature
-            phase = phase.failureMessage.map { .failed($0, cached: data) } ?? .loaded(data)
+            phase.applyRecentAlbums(loaded, signature: signature)
             library.updateCachedHome(recentAlbums: loaded, historySignature: signature)
         }
         .task(id: phase.value != nil ? [library.playlistRevision, playlistRetry] : []) {
-            guard var data = phase.value, let server = library.server else { return }
-            if library.playlistRevision == data.loadedPlaylistRevision && playlistRetry == 0 && !data.playlistFailed {
+            guard let current = phase.value, let server = library.server else { return }
+            let revision = library.playlistRevision
+            if revision == current.loadedPlaylistRevision && playlistRetry == 0 && !current.playlistFailed {
                 return
             }
-            data.playlistFailed = false
-            phase = phase.failureMessage.map { .failed($0, cached: data) } ?? .loaded(data)
+            phase.applyPlaylistFailure(false)
             do {
                 let available = try await server.request("getPlaylists").playlists?.playlist ?? []
                 guard !Task.isCancelled else { return }
-                data.playlists = available
-                data.loadedPlaylistRevision = library.playlistRevision
-                data.playlistFailed = false
-                phase = phase.failureMessage.map { .failed($0, cached: data) } ?? .loaded(data)
+                phase.applyPlaylists(available, revision: revision)
                 library.cachePlaylists(available)
-                library.updateCachedHome(playlists: available, playlistsFailed: false, playlistRevision: library.playlistRevision)
+                library.updateCachedHome(playlists: available, playlistsFailed: false, playlistRevision: revision)
             } catch {
                 guard !Task.isCancelled else { return }
-                data.playlistFailed = true
-                phase = phase.failureMessage.map { .failed($0, cached: data) } ?? .loaded(data)
+                phase.applyPlaylistFailure(true)
                 library.updateCachedHome(playlistsFailed: true)
             }
         }
@@ -171,38 +156,32 @@ import SwiftUI
         let playlistRev = library.playlistRevision
         let snapshot = await library.loadHomeInitial()
         guard !Task.isCancelled else { return }
-        let newest = !snapshot.newestAlbums.isEmpty || (existing?.newestAlbums.isEmpty ?? true)
-            ? snapshot.newestAlbums
-            : (existing?.newestAlbums ?? [])
-        let data = HomeData(
+        let currentHistorySignature = Array(library.history.prefix(48).map(\.id))
+        phase.applyInitialLoad(
             recentAlbums: snapshot.recentAlbums,
-            newestAlbums: newest,
+            newestAlbums: snapshot.newestAlbums,
+            newestError: snapshot.newestError,
             playlists: snapshot.playlists,
-            playlistFailed: snapshot.playlistsFailed,
-            loadedHistorySignature: historySignature,
-            loadedPlaylistRevision: playlistRev
+            playlistsFailed: snapshot.playlistsFailed,
+            startedHistorySignature: historySignature,
+            currentHistorySignature: currentHistorySignature,
+            startedPlaylistRevision: playlistRev,
+            existingBeforeLoad: existing
         )
-        if newest.isEmpty, let error = snapshot.newestError {
-            phase = .failed(error, cached: data)
-        } else {
-            phase = .loaded(data)
-        }
     }
 
     private func refreshRecentlyAdded() async {
-        guard let server = library.server, !phase.isBusy, var data = phase.value else { return }
+        guard let server = library.server, !phase.isBusy, phase.value != nil else { return }
         do {
             let reply = try await server.request("getAlbumList2", ["type": "newest", "size": "9"], timeout: 5)
             try Task.checkCancellation()
             let latest = reply.albumList2?.album ?? []
-            if latest != data.newestAlbums {
-                data.newestAlbums = latest
+            if phase.applyNewestAlbumsRefresh(latest) {
                 library.updateCachedHome(newestAlbums: latest)
             }
-            phase = .loaded(data)
         } catch {
-            if !Task.isCancelled, data.newestAlbums.isEmpty {
-                phase = .failed(error.localizedDescription, cached: data)
+            if !Task.isCancelled {
+                phase.applyNewestAlbumsFailure(error.localizedDescription)
             }
         }
     }
