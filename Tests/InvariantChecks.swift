@@ -1634,7 +1634,7 @@ enum InvariantChecks {
                         && library.expectedTransportState?.playing == false,
                         "Optimistic DLNA Pause must set outputBusy, outputCommandQuiet, deferring, and expectedTransportState.")
             try assertLibraryInvariants(library, context: "mid-Pause command")
-            let pauseReverted = try await drive(clock) { !library.outputBusy }
+            let pauseReverted = try await waitUntil(timeout: .seconds(5)) { !library.outputBusy }
             fakeServer.lock.withLock { fakeServer.state.failPause = false }
             try require(pauseReverted && library.playing && library.expectedTransportState == nil,
                         "Failed DLNA Pause must revert playing=true and clear expectedTransportState.")
@@ -1647,7 +1647,7 @@ enum InvariantChecks {
             try require(library.outputBusy && library.expectedSeekPosition?.target == 18,
                         "Optimistic DLNA Seek must set expectedSeekPosition.")
             try assertLibraryInvariants(library, context: "mid-Seek command")
-            let seekReverted = try await drive(clock) { !library.outputBusy }
+            let seekReverted = try await waitUntil(timeout: .seconds(5)) { !library.outputBusy }
             fakeServer.lock.withLock { fakeServer.state.failSeek = false }
             try require(seekReverted && library.position == posBeforeSeek && library.expectedSeekPosition == nil,
                         "Failed DLNA Seek must revert position and clear expectedSeekPosition.")
