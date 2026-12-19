@@ -34,6 +34,7 @@ headless_files=(
   Sources/DLNAPlaybackSession.swift
   Sources/LibraryStores.swift
   Sources/Lyrics.swift
+  Sources/PageState.swift
   Sources/Playback.swift
   Sources/PlaybackDiagnostics.swift
   Sources/PlaybackQueue.swift

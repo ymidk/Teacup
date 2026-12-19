@@ -271,6 +271,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("synchronousCachesCheck") { try await synchronousCachesCheck(origin) },
             CheckCase("connectionKeyboardCheck") { try connectionKeyboardCheck() },
             CheckCase("observableIsolationCheck") { try observableIsolationCheck() },
+            CheckCase(parallel: "pageStateChecks") { try pageStateChecks() },
             CheckCase(parallel: "artistDirectoryUnitAndPropertyChecks") { try artistDirectoryUnitAndPropertyChecks() },
             CheckCase(parallel: "sliderFocusVisualCheck") { try sliderFocusVisualCheck() },
             CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
@@ -2995,6 +2996,53 @@ func release(_ origin: URL, route: String) async throws {
         try require(!incomplete.isScanning && incomplete.isIncomplete && incomplete.progress == nil,
                     "Idle incomplete phase must not report scanning or progress.")
         print("Fine-grained @Observable store isolation and phase enums passed.")
+    }
+
+    static func pageStateChecks() throws {
+        // 1. LoadPhase mutual exclusion across initial load, cached refresh, loaded, and failure states.
+        let initial: LoadPhase<[Int]> = .loading(cached: nil)
+        try require(initial.isInitialLoading && initial.isBusy && !initial.hasLoaded && initial.value == nil && initial.failureMessage == nil,
+                    "Initial loading phase mismatch.")
+        let refreshing: LoadPhase<[Int]> = .loading(cached: [1, 2])
+        try require(!refreshing.isInitialLoading && refreshing.isBusy && !refreshing.hasLoaded && refreshing.value == [1, 2],
+                    "Cached refresh loading phase mismatch.")
+        let loaded: LoadPhase<[Int]> = .loaded([1, 2, 3])
+        try require(!loaded.isInitialLoading && !loaded.isBusy && loaded.hasLoaded && loaded.value == [1, 2, 3] && loaded.failureMessage == nil,
+                    "Loaded phase mismatch.")
+        let failed: LoadPhase<[Int]> = .failed("offline", cached: [1, 2])
+        try require(!failed.isInitialLoading && !failed.isBusy && !failed.hasLoaded && failed.value == [1, 2] && failed.failureMessage == "offline",
+                    "Failed phase must preserve cached data alongside error message.")
+
+        // 2. PaginatedPage deduplicates items and advances offset/hasMore accurately.
+        let t1 = Track(id: "p1", title: "One")
+        let t2 = Track(id: "p2", title: "Two")
+        let t3 = Track(id: "p3", title: "Three")
+        var page = PaginatedPage<Track>()
+        page.append([t1, t2], batchSize: 2)
+        try require(page.items.map(\.id) == ["p1", "p2"] && page.offset == 2 && page.hasMore,
+                    "Full batch must advance offset and keep hasMore true.")
+        page.append([t2, t3], batchSize: 2)
+        try require(page.items.map(\.id) == ["p1", "p2", "p3"] && page.offset == 4 && page.hasMore,
+                    "PaginatedPage must deduplicate overlapping rows.")
+        page.append([], batchSize: 2)
+        try require(!page.hasMore, "Short batch must clear hasMore.")
+        page.reset()
+        try require(page.items.isEmpty && page.offset == 0 && !page.hasMore && !page.isLoadingMore,
+                    "Reset must clear all pagination fields.")
+
+        // 3. SearchPhase prevents stale empty states while searching or after query changes.
+        try require(!SearchPhase.idle.hasEmptyResults(for: "tea") && !SearchPhase.idle.isSearching,
+                    "Idle search phase mismatch.")
+        let searching = SearchPhase.searching(query: "tea", previous: SearchResults(songs: [t1]))
+        try require(searching.isSearching && searching.results.songs.count == 1 && !searching.hasEmptyResults(for: "tea"),
+                    "Searching phase must keep previous results and never show empty state.")
+        let emptyLoaded = SearchPhase.loaded(query: "tea", results: SearchResults())
+        try require(emptyLoaded.hasEmptyResults(for: "tea") && !emptyLoaded.hasEmptyResults(for: "coffee"),
+                    "Empty state must match only the settled query.")
+        let failedSearch = SearchPhase.failed(query: "tea", message: "timeout", previous: SearchResults(songs: [t1]))
+        try require(failedSearch.failureMessage == "timeout" && !failedSearch.hasEmptyResults(for: "tea") && failedSearch.results.songs.count == 1,
+                    "Failed search phase mismatch.")
+        print("Typed page load, pagination, and search state checks passed.")
     }
 }
 
