@@ -3,7 +3,7 @@ import SwiftUI
 
 @MainActor struct LibraryPage: View {
     @Environment(\.appearsActive) private var windowActive
-    @ObservedObject var library: Library
+    @Bindable var library: Library
     let route: Library.Route
     let active: Bool
     let motionVisible: Bool

@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 @MainActor struct Shelf: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.appearsActive) private var windowActive
-    @ObservedObject var library: Library
+    let library: Library
     @State private var importing = false
     @State private var connectionMode: ServerConnectionMode?
     @State private var choosingOutput = false

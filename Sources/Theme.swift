@@ -590,7 +590,7 @@ enum PlayingIndicatorLevels {
 }
 
 @MainActor struct PlaybackPositionReader<Content: View>: View {
-    @ObservedObject var clock: PlaybackPosition
+    let clock: PlaybackPosition
     @ViewBuilder let content: (Double) -> Content
 
     var body: some View { content(clock.seconds) }

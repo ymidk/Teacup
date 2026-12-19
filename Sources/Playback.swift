@@ -153,17 +153,6 @@ struct PlaybackEnvironment {
 }
 
 struct PlaybackState: Sendable {
-    struct UIState: Equatable {
-        let queueIDs: [UUID]
-        let currentID: UUID?
-        let playing, preparingCast, outputBusy, outputCommandQuiet: Bool
-        let length: Double
-        let repeatMode: PlaybackQueue.RepeatMode
-        let shuffleEnabled, autoplayEnabled, canAdvance: Bool
-        let autoplayIDs: [UUID]
-        let outputID: String
-    }
-
     var queue = PlaybackQueue()
     var output: OutputDescriptor = .mac
     var phase: PlaybackPhase = .idle
@@ -243,12 +232,6 @@ struct PlaybackState: Sendable {
     }
     func canAdvance(restoringOutput: Bool = false) -> Bool {
         canRequestPlayback(restoringOutput: restoringOutput) && nextEntry(automatic: false, skipping: pendingSkipCount) != nil
-    }
-    func uiState(restoringOutput: Bool) -> UIState {
-        UIState(queueIDs: queue.entries.map(\.id), currentID: queue.currentID, playing: isPlaying,
-                preparingCast: isPreparingCast, outputBusy: isOutputBusy, outputCommandQuiet: isOutputCommandQuiet,
-                length: length, repeatMode: repeatMode, shuffleEnabled: shuffleEnabled, autoplayEnabled: autoplayEnabled,
-                canAdvance: canAdvance(restoringOutput: restoringOutput), autoplayIDs: autoplayTracks.map(\.entry.id), outputID: output.id)
     }
     static func sanitize(_ value: Double?) -> Double { value.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil } ?? 0 }
     func controlWarningMessage() -> String { "Playback controls couldn’t reach \(output.name). Teacup is still serving the track." }

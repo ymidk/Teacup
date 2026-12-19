@@ -1,13 +1,13 @@
 import AppKit
-import Combine
 import MediaPlayer
+import Observation
 
 /// Shows the current track in macOS Now Playing and routes media keys, Control Center and headphone
 /// buttons to the player, for playback on the Mac and on a receiver alike.
 @MainActor final class SystemNowPlaying {
     private let library: Library
-    private var changes: AnyCancellable?
     private var clock: Timer?
+    private var active = true
     private var shown: (track: String, playing: Bool, length: Double, position: Double, at: ContinuousClock.Instant)?
     private var artwork: (track: String, image: MPMediaItemArtwork)?
     private var artworkTask: Task<Void, Never>?
@@ -27,9 +27,20 @@ import MediaPlayer
             return .success
         }
         // The playback clock moves without publishing, so a slow timer catches seeks.
-        changes = library.objectWillChange.receive(on: RunLoop.main).sink { [weak self] in self?.refresh() }
         clock = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
+        }
+        observePlayback()
+    }
+
+    private func observePlayback() {
+        guard active else { return }
+        withObservationTracking {
+            _ = (library.current?.id, library.playing, library.length, library.server?.historyKey)
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.observePlayback()
+            }
         }
         refresh()
     }

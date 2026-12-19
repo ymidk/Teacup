@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import MediaPlayer
 import MediaToolbox
+import Observation
 import os
 
 struct CheckFailure: LocalizedError {
@@ -269,6 +270,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("catalogPageLoaderCoalescingCheck") { try await catalogPageLoaderCoalescingCheck() },
             CheckCase("synchronousCachesCheck") { try await synchronousCachesCheck(origin) },
             CheckCase("connectionKeyboardCheck") { try connectionKeyboardCheck() },
+            CheckCase("observableIsolationCheck") { try observableIsolationCheck() },
             CheckCase(parallel: "artistDirectoryUnitAndPropertyChecks") { try artistDirectoryUnitAndPropertyChecks() },
             CheckCase(parallel: "sliderFocusVisualCheck") { try sliderFocusVisualCheck() },
             CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
@@ -2942,6 +2944,57 @@ func release(_ origin: URL, route: String) async throws {
         observer.refresh()
         try require(!observedEditing, "TextInputResponderObserver must safely report false before NSApp is initialized.")
         print("Connection sheet keyboard flow and playback shortcut suspension passed.")
+    }
+
+    @MainActor static func observableIsolationCheck() throws {
+        let library = Library()
+
+        // 1. Mutating navigation, preferences, or playhead position must not invalidate a playback observer.
+        let playbackInvalidated = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = library.playing
+        } onChange: {
+            playbackInvalidated.withLock { $0 = true }
+        }
+        library.searchText = "ambient"
+        library.volume = 0.4
+        library.notice = "status"
+        library.playbackPosition.seconds = 42.5
+        library.cycleRepeat()
+        try require(!playbackInvalidated.withLock { $0 },
+                    "Unrelated search, volume, notice, position, and repeat mutations must not invalidate a `playing` observer.")
+
+        // 2. Mutating a tracked property invalidates only observers of that property.
+        let repeatInvalidated = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = library.repeatMode
+        } onChange: {
+            repeatInvalidated.withLock { $0 = true }
+        }
+        library.searchText = "jazz"
+        try require(!repeatInvalidated.withLock { $0 },
+                    "Mutating searchText must not invalidate a `repeatMode` observer.")
+        library.cycleRepeat()
+        try require(repeatInvalidated.withLock { $0 },
+                    "Mutating repeatMode must invalidate a `repeatMode` observer.")
+
+        // 3. ServerConnectionPhase and HomeReleaseScanPhase enforce mutual exclusion.
+        try require(!ServerConnectionPhase.idle.isRestoring && !ServerConnectionPhase.idle.isReadingSavedPassword,
+                    "Idle connection phase must not report restoring.")
+        try require(ServerConnectionPhase.readingSavedPassword.isRestoring
+                    && ServerConnectionPhase.readingSavedPassword.isReadingSavedPassword
+                    && ServerConnectionPhase.readingSavedPassword.statusText == "Reading saved password…",
+                    "Reading saved password phase mismatch.")
+        try require(ServerConnectionPhase.connecting.isRestoring && !ServerConnectionPhase.connecting.isReadingSavedPassword
+                    && ServerConnectionPhase.connecting.statusText == "Connecting…",
+                    "Connecting phase mismatch.")
+        let scanning = HomeReleaseScanPhase.scanning(checked: 12, total: 40)
+        try require(scanning.isScanning && !scanning.isIncomplete && scanning.progress?.checked == 12 && scanning.progress?.total == 40,
+                    "Scanning home release phase must report progress and not incomplete.")
+        let incomplete = HomeReleaseScanPhase.idle(incomplete: true)
+        try require(!incomplete.isScanning && incomplete.isIncomplete && incomplete.progress == nil,
+                    "Idle incomplete phase must not report scanning or progress.")
+        print("Fine-grained @Observable store isolation and phase enums passed.")
     }
 }
 

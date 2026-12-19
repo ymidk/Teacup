@@ -32,6 +32,7 @@ headless_files=(
   Sources/AppClock.swift
   Sources/DLNA.swift
   Sources/DLNAPlaybackSession.swift
+  Sources/LibraryStores.swift
   Sources/Lyrics.swift
   Sources/Playback.swift
   Sources/PlaybackDiagnostics.swift
@@ -97,6 +98,12 @@ if errors:
 PY
 then
   fail "Unexpected TEACUP_TEST conditional in Sources/; prefer dependency injection."
+fi
+
+# 7. Use macOS 14 @Observable stores rather than coarse ObservableObject / @Published / objectWillChange
+if matches="$(grep -rn '\bObservableObject\b\|@Published\b\|\bobjectWillChange\b' Sources/ || true)" && [[ -n "$matches" ]]; then
+  printf '%s\n' "$matches" >&2
+  fail "Use @Observable stores instead of ObservableObject, @Published, or objectWillChange."
 fi
 
 if [[ "$failed" -ne 0 ]]; then
