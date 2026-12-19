@@ -1182,14 +1182,14 @@ enum InvariantChecks {
         }
         if let armed = session.armed {
             try require(session.relay != nil, "\(context): armed upcoming exists while active relay is nil.")
-            try require(armed.relay != nil && !armed.relay!.isStopped, "\(context): armed relay is nil or stopped.")
-            try require(armed.stream != nil, "\(context): armed upcoming must have a bound stream URL.")
+            try require(!armed.relay.isStopped, "\(context): armed relay is stopped.")
             try require(session.relay !== armed.relay, "\(context): active relay must never equal armed relay.")
         }
         if let upcoming = session.upcoming, let upRelay = upcoming.relay {
             try require(!upRelay.isStopped, "\(context): upcoming relay must not be stopped.")
             try require(session.relay !== upRelay, "\(context): active relay must never equal upcoming relay.")
-            if let armed = session.armed, armed !== upcoming {
+            if let armed = session.armed {
+                try require(armed.upcoming !== upcoming, "\(context): armed upcoming must hand relay ownership to ArmedNext.")
                 try require(armed.relay !== upRelay, "\(context): distinct armed and upcoming must not share a relay.")
             }
         }
@@ -1229,9 +1229,10 @@ enum InvariantChecks {
             let t2Ready = try await waitUntil(timeout: .seconds(5)) { session.hasQueueUpdate }
             try require(t2Ready, "t2 upcoming did not prepare.")
             await session.updateQueue(on: device)
-            guard let armedT2 = session.armed, let relayT2 = armedT2.relay else {
+            guard let armedT2 = session.armed else {
                 throw CheckFailure("t2 was not armed.")
             }
+            let relayT2 = armedT2.relay
             try assertSessionInvariants(session, context: "after arming t2")
 
             // Replace upcoming with t3 without running updateQueue: armed is still t2, upcoming is t3.
@@ -1242,14 +1243,14 @@ enum InvariantChecks {
             guard let upcomingT3 = session.upcoming else { throw CheckFailure("t3 upcoming missing.") }
             // Adopting unarmed t3 must be rejected and must NOT leak armed t2's relay.
             try require(!session.adopt(upcomingT3), "adopt() must reject an upcoming item that is not armed.")
-            try require(!relayT2.isStopped && session.armed === armedT2,
+            try require(!relayT2.isStopped && session.armed?.upcoming === armedT2.upcoming,
                         "Rejected adopt() must leave armed t2 intact.")
             try assertSessionInvariants(session, context: "after rejected adopt(t3)")
 
             // Now arm t3 -> armedT2's relay must be stopped; then stopTransport() must not leave upcoming holding a stopped relay.
             await session.updateQueue(on: device)
             try require(relayT2.isStopped, "Replacing armed t2 with t3 must stop t2's relay.")
-            try require(session.armed === upcomingT3 && session.upcoming === upcomingT3, "t3 should now be armed.")
+            try require(session.armed?.upcoming === upcomingT3 && session.upcoming === upcomingT3, "t3 should now be armed.")
             try assertSessionInvariants(session, context: "after arming t3")
 
             session.stopTransport()
@@ -1344,7 +1345,7 @@ enum InvariantChecks {
             let failedRelay = session.upcoming?.relay
             await session.updateQueue(on: device)
             server.lock.withLock { server.state.failSetNext = false }
-            try require(failedRelay?.isStopped == true && session.upcoming?.relay == nil && session.upcoming?.stream == nil,
+            try require(failedRelay?.isStopped == true && session.upcoming?.relay == nil,
                         "Failed SetNextAVTransportURI must stop and clear the failed upcoming relay.")
             try require(session.armed != nil && armedRelay?.isStopped == false,
                         "When clearNext also fails, prior armed relay must stay live so the receiver's NextURI remains served.")
@@ -1393,14 +1394,16 @@ enum InvariantChecks {
                 case 1:
                     let entry = pool[rng.nextInt(in: 0...2)]
                     session.prepareUpcoming(entry, resource: resource, device: device)
-                    _ = try await waitUntil(timeout: .seconds(5)) { session.upcoming?.relay != nil }
+                    _ = try await waitUntil(timeout: .seconds(5)) {
+                        session.upcoming?.relay != nil || session.armed?.upcoming === session.upcoming
+                    }
                 case 2:
                     await session.updateQueue(on: device)
                 case 3:
                     session.clearUpcoming()
                 case 4:
                     if let candidate = session.upcoming {
-                        let expectedOK = (session.armed === candidate && candidate.relay != nil)
+                        let expectedOK = (session.armed?.upcoming === candidate)
                         let ok = session.adopt(candidate)
                         try require(ok == expectedOK, "\(ctx): adopt() returned \(ok), expected \(expectedOK).")
                     }
@@ -1526,9 +1529,10 @@ enum InvariantChecks {
             try require(armedReady,
                         "Track B did not prepare (relay=\(library.dlna.relay != nil), upcoming=\(library.dlna.upcoming != nil), upRelay=\(library.dlna.upcoming?.relay != nil), armed=\(library.dlna.armed != nil)).")
             await library.dlna.updateQueue(on: device)
-            guard let armed = library.dlna.armed, let nextStream = armed.stream else {
+            guard let armed = library.dlna.armed else {
                 throw CheckFailure("Track B did not arm on fake renderer (relay=\(library.dlna.relay != nil), upcoming=\(library.dlna.upcoming != nil), upRelay=\(library.dlna.upcoming?.relay != nil)).")
             }
+            let nextStream = armed.stream
 
             // Accumulate 99.5s on trackA's listenTracker via real outputSampled events, then jump back to 0.5s
             // (still unsubmitted: 99.5 < 100).

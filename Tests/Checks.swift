@@ -927,13 +927,14 @@ func release(_ origin: URL, route: String) async throws {
         let ready = try await waitUntil(timeout: .seconds(5)) { session.hasQueueUpdate }
         try require(ready, "The next relay did not become ready.")
         await session.updateQueue(on: device)
-        guard let armed = session.armed, let stream = armed.stream else { throw CheckFailure("The receiver did not arm the next relay.") }
+        guard let armed = session.armed else { throw CheckFailure("The receiver did not arm the next relay.") }
+        let stream = armed.stream
         try require(stream != started.stream, "Queued audio must have its own URL.")
         _ = try await URLSession.shared.data(from: origin.appendingPathComponent(route).appendingPathComponent("advance"))
         if playing {
             try await tick(origin, route: route, milliseconds: 1_000)
             let sample = try await device.playbackSample(clock: clock)
-            try require(sample.confirmsNativeHandoff(to: stream) && session.adopt(armed),
+            try require(sample.confirmsNativeHandoff(to: stream) && session.adopt(armed.upcoming),
                         "The session must adopt the receiver’s advancing native transition.")
         } else {
             let premature = try await device.playbackSample(clock: clock)

@@ -431,7 +431,7 @@ import SwiftUI
                 self.dispatch(.commandSucceeded(token: token, commandToken: cmdToken))
             }
         case .adoptRelayHandoff(let entryID):
-            if let armed = dlna.armed, armed.entry.id == entryID, dlna.adopt(armed) {
+            if let armed = dlna.armed, armed.entry.id == entryID, dlna.adopt(armed.upcoming) {
                 lastObservedTransferFault = .distantPast
             }
         case .setRelayPaused(let paused): dlna.relay?.setPaused(paused)
@@ -455,7 +455,7 @@ import SwiftUI
         case .recordListening(let track): recordListening(track)
         case .scrobbleListen(let track): reportPlay(track, submission: true)
         case .recordSampleDiagnostic(let sample, let expected, let onArmed):
-            PlaybackDiagnostics.shared.record(.receiverSample, stream: onArmed ? dlna.armed?.relay?.traceID : dlna.relay?.traceID,
+            PlaybackDiagnostics.shared.record(.receiverSample, stream: onArmed ? dlna.armed?.relay.traceID : dlna.relay?.traceID,
                                               sample: sample, expected: expected)
         case .recordPollFailedDiagnostic: PlaybackDiagnostics.shared.record(.receiverPollFailed, stream: dlna.relay?.traceID)
         case .captureDropout(let trigger): captureDropout(trigger)

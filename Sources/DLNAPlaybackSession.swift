@@ -64,7 +64,6 @@ import OSLog
             case preparing(Task<DLNARelay?, Never>)
             case ready(DLNARelay)
             case arming(DLNARelay)
-            case armed(DLNARelay, stream: URL)
             case stopped
         }
 
@@ -75,13 +74,9 @@ import OSLog
 
         var relay: DLNARelay? {
             switch stage {
-            case .ready(let r), .arming(let r), .armed(let r, _): r
+            case .ready(let r), .arming(let r): r
             case .preparing, .stopped: nil
             }
-        }
-
-        var stream: URL? {
-            if case .armed(_, let url) = stage { url } else { nil }
         }
 
         fileprivate var isReadyToArm: Bool {
@@ -111,7 +106,7 @@ import OSLog
             case .preparing(let task):
                 stage = .stopped
                 task.cancel()
-            case .ready(let relay), .arming(let relay), .armed(let relay, _):
+            case .ready(let relay), .arming(let relay):
                 stage = .stopped
                 relay.stop()
             case .stopped:
@@ -119,32 +114,27 @@ import OSLog
             }
         }
 
-        fileprivate func detachRelay() -> (relay: DLNARelay, hadStream: Bool)? {
+        fileprivate func detachReadyRelay() -> DLNARelay? {
             switch stage {
             case .ready(let relay):
                 stage = .stopped
-                return (relay, false)
-            case .armed(let relay, _):
-                stage = .stopped
-                return (relay, true)
+                return relay
             case .preparing, .arming, .stopped:
                 return nil
             }
         }
-
-        fileprivate func markAdopted() {
-            stage = .stopped
-        }
     }
 
-    private struct ArmedNext {
+    struct ArmedNext {
         let upcoming: Upcoming
         let relay: DLNARelay
         let stream: URL
+
+        var entry: PlaybackQueue.Entry { upcoming.entry }
     }
 
     /// Type-enforced transport lifecycle: `armed` and `interruptedPosition` can only exist while an active `relay` exists,
-    /// and every `ArmedNext` carries both a live `DLNARelay` and a bound stream `URL`.
+    /// and `ArmedNext` is the sole owner of the armed `DLNARelay` and bound stream `URL`.
     private enum TransportState {
         case idle
         case active(relay: DLNARelay, armed: ArmedNext?, interruptedPosition: Double?)
@@ -162,8 +152,8 @@ import OSLog
         if case .active(let relay, _, _) = transport { relay } else { nil }
     }
 
-    var armed: Upcoming? {
-        if case .active(_, let armedNext?, _) = transport { armedNext.upcoming } else { nil }
+    var armed: ArmedNext? {
+        if case .active(_, let armedNext, _) = transport { armedNext } else { nil }
     }
 
     var interruptedPosition: Double? {
@@ -364,16 +354,14 @@ import OSLog
             activeRelay.stop()
             if let armedNext {
                 if upcoming === armedNext.upcoming { upcoming = nil }
-                armedNext.upcoming.cancelOrStop()
                 armedNext.relay.stop()
             }
         }
     }
 
     func clearUpcoming() {
-        guard let currentUpcoming = upcoming else { return }
+        upcoming?.cancelOrStop()
         upcoming = nil
-        if armed !== currentUpcoming { currentUpcoming.cancelOrStop() }
     }
 
     func prepareUpcoming(_ entry: PlaybackQueue.Entry, resource: DLNAResource, device: DLNARenderer) {
@@ -383,17 +371,22 @@ import OSLog
     }
 
     private func takeUpcoming(for entry: PlaybackQueue.Entry, on device: DLNARenderer) -> (relay: DLNARelay, hadStream: Bool)? {
-        guard let item = upcoming, item.entry.id == entry.id, item.device == device,
-              let detached = item.detachRelay() else {
+        guard let item = upcoming, item.entry.id == entry.id, item.device == device else {
+            clearUpcoming()
+            return nil
+        }
+        if case .active(let activeRelay, let armedNext?, let interrupted) = transport,
+           armedNext.upcoming === item {
+            upcoming = nil
+            transport = .active(relay: activeRelay, armed: nil, interruptedPosition: interrupted)
+            return (armedNext.relay, true)
+        }
+        guard let detached = item.detachReadyRelay() else {
             clearUpcoming()
             return nil
         }
         upcoming = nil
-        if case .active(let activeRelay, let armedNext?, let interrupted) = transport,
-           armedNext.upcoming === item {
-            transport = .active(relay: activeRelay, armed: nil, interruptedPosition: interrupted)
-        }
-        return detached
+        return (detached, false)
     }
 
     var hasQueueUpdate: Bool {
@@ -426,10 +419,9 @@ import OSLog
                     return
                 }
                 if let previousArmed {
-                    previousArmed.upcoming.cancelOrStop()
                     previousArmed.relay.stop()
                 }
-                next.stage = .armed(prepared, stream: stream)
+                next.stage = .stopped
                 let newArmed = ArmedNext(upcoming: next, relay: prepared, stream: stream)
                 transport = .active(relay: activeRelay, armed: newArmed, interruptedPosition: interrupted)
                 return
@@ -445,7 +437,6 @@ import OSLog
                 try Task.checkCancellation()
                 guard case .active(let activeRelay, let currentArmed?, let interrupted) = transport,
                       currentArmed.upcoming === armedNext.upcoming else { return }
-                currentArmed.upcoming.cancelOrStop()
                 currentArmed.relay.stop()
                 transport = .active(relay: activeRelay, armed: nil, interruptedPosition: interrupted)
             } catch {}
@@ -456,7 +447,6 @@ import OSLog
         guard case .active(let currentRelay, let armedNext?, _) = transport,
               armedNext.upcoming === item, upcoming === item else { return false }
         upcoming = nil
-        item.markAdopted()
         currentRelay.stop()
         armedNext.relay.setAwaitingHandoff(false)
         transport = .active(relay: armedNext.relay, armed: nil, interruptedPosition: nil)
