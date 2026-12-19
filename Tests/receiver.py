@@ -362,6 +362,9 @@ class Fixture(BaseHTTPRequestHandler):
             response = {"status": "ok", "version": "1.16.1", "type": "fixture"}
             endpoint = self.path.split("?", 1)[0]
             qs = parse_qs(parsed.query)
+            if endpoint == "/rest/stream.view" and qs.get("id", [""])[0] == "broken-fixture":
+                self.send_error(404)
+                return
             if endpoint == "/rest/scrobble.view":
                 type(self).scrobbles.append(self.path.split("?", 1)[1])
             repeat = {"id": "heard-sibling", "title": "Another Song", "albumId": "heard-album"}
