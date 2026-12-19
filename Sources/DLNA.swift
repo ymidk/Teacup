@@ -88,6 +88,51 @@ private final class DLNAReplyXML: NSObject, XMLParserDelegate {
     }
 }
 
+enum DLNAAction: String, Sendable {
+    case play = "Play"
+    case pause = "Pause"
+    case stop = "Stop"
+    case seek = "Seek"
+    case getTransportInfo = "GetTransportInfo"
+    case getPositionInfo = "GetPositionInfo"
+    case setAVTransportURI = "SetAVTransportURI"
+    case setNextAVTransportURI = "SetNextAVTransportURI"
+    case getVolume = "GetVolume"
+    case setVolume = "SetVolume"
+}
+
+enum DLNATransportState: Equatable, Hashable, Sendable {
+    case playing
+    case paused
+    case stopped
+    case transitioning
+    case noMedia
+    case other(String)
+
+    init?(rawValue: String) {
+        guard !rawValue.isEmpty else { return nil }
+        switch rawValue {
+        case "PLAYING": self = .playing
+        case "PAUSED_PLAYBACK": self = .paused
+        case "STOPPED": self = .stopped
+        case "TRANSITIONING": self = .transitioning
+        case "NO_MEDIA_PRESENT": self = .noMedia
+        default: self = .other(rawValue)
+        }
+    }
+
+    var rawValue: String {
+        switch self {
+        case .playing: "PLAYING"
+        case .paused: "PAUSED_PLAYBACK"
+        case .stopped: "STOPPED"
+        case .transitioning: "TRANSITIONING"
+        case .noMedia: "NO_MEDIA_PRESENT"
+        case .other(let value): value
+        }
+    }
+}
+
 struct DLNAError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -102,6 +147,7 @@ struct DLNAPlaybackSample: Sendable {
     }
 
     let state: String?
+    var transportState: DLNATransportState? { state.flatMap(DLNATransportState.init(rawValue:)) }
     let trackURI: String?
     var position: Double?
     let duration: Double?
@@ -111,7 +157,7 @@ struct DLNAPlaybackSample: Sendable {
     var priorPosition: PriorPosition? = nil
 
     func withPrior(_ previous: DLNAPlaybackSample?, for stream: URL) -> DLNAPlaybackSample {
-        guard let previous, previous.state == "PLAYING", previous.belongs(to: stream),
+        guard let previous, previous.transportState == .playing, previous.belongs(to: stream),
               let previousPosition = previous.position, let currentPosition = position,
               previousPosition < currentPosition else { return self }
         var copy = self
@@ -133,8 +179,8 @@ struct DLNAPlaybackSample: Sendable {
     }
 
     func allowsStartRetry(for stream: URL) -> Bool {
-        hasEmptyTransport || state == "STOPPED" || state == "NO_MEDIA_PRESENT" ||
-            (belongs(to: stream) && state != "PLAYING" && state != "PAUSED_PLAYBACK")
+        hasEmptyTransport || transportState == .stopped || transportState == .noMedia ||
+            (belongs(to: stream) && transportState != .playing && transportState != .paused)
     }
 
     enum StartRecovery {
@@ -142,12 +188,12 @@ struct DLNAPlaybackSample: Sendable {
     }
 
     func startRecovery(for stream: URL) -> StartRecovery? {
-        guard state == "STOPPED" || state == "NO_MEDIA_PRESENT" else { return nil }
+        guard transportState == .stopped || transportState == .noMedia else { return nil }
         return belongs(to: stream) ? .play : .loadAndPlay
     }
 
     func confirmsStart(of stream: URL, at requestedTime: Double, elapsed: Duration) -> Bool {
-        guard state == "PLAYING", belongs(to: stream), let position else { return false }
+        guard transportState == .playing, belongs(to: stream), let position else { return false }
         let elapsedSeconds = Double(elapsed.components.seconds)
         let knownDuration = duration.flatMap { $0 > 0 ? $0 : nil }
         let needsPositionAdvance = (knownDuration ?? 3) > requestedTime + 2
@@ -156,15 +202,15 @@ struct DLNAPlaybackSample: Sendable {
     }
 
     var pausedBeforeProgress: Bool {
-        state == "PAUSED_PLAYBACK" && (position ?? 0) == 0
+        transportState == .paused && (position ?? 0) == 0
     }
 
     func confirmsNativeHandoff(to next: URL) -> Bool {
-        belongs(to: next) && (state == "PAUSED_PLAYBACK" || (state == "PLAYING" && (position ?? 0) > 0))
+        belongs(to: next) && (transportState == .paused || (transportState == .playing && (position ?? 0) > 0))
     }
 
     func confirmsStoppedHandoff(to next: URL?, nearEnd: Bool) -> Bool {
-        guard state == "STOPPED", nearEnd, let next else { return false }
+        guard transportState == .stopped, nearEnd, let next else { return false }
         return belongs(to: next)
     }
 
@@ -343,7 +389,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
     }
 
     func isSelectable() async -> Bool {
-        if let reply = try? await call("GetTransportInfo", timeout: 0.8),
+        if let reply = try? await call(.getTransportInfo, timeout: 0.8),
            let state = reply["CurrentTransportState"], !state.isEmpty {
             return true
         }
@@ -352,7 +398,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         return await DenonMainZone.isInStandby(at: address)
     }
 
-    func call(_ action: String, _ fields: [(String, String)] = [], timeout: TimeInterval = 5) async throws -> [String: String] {
+    func call(_ action: DLNAAction, _ fields: [(String, String)] = [], timeout: TimeInterval = 5) async throws -> [String: String] {
         try await request(action, fields, endpoint: control, service: service, timeout: timeout)
     }
 
@@ -371,7 +417,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
 
     func volume() async throws -> Int {
         guard let audioControl else { throw DLNAError(message: "\(name) does not report a volume control.") }
-        let reply = try await request("GetVolume", [("Channel", "Master")],
+        let reply = try await request(.getVolume, [("Channel", "Master")],
                                       endpoint: audioControl.endpoint, service: audioControl.service)
         guard let raw = reply["CurrentVolume"], let value = Int(raw) else {
             throw DLNAError(message: "\(name) did not report its current volume.")
@@ -381,30 +427,31 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
 
     func setVolume(_ value: Int) async throws {
         guard let audioControl else { throw DLNAError(message: "\(name) does not report a volume control.") }
-        _ = try await request("SetVolume", [("Channel", "Master"), ("DesiredVolume", String(value))],
+        _ = try await request(.setVolume, [("Channel", "Master"), ("DesiredVolume", String(value))],
                               endpoint: audioControl.endpoint, service: audioControl.service)
     }
 
-    private func request(_ action: String, _ fields: [(String, String)],
+    private func request(_ action: DLNAAction, _ fields: [(String, String)],
                          endpoint: URL, service: String, timeout: TimeInterval = 5,
                          recordReply: ((DLNAReplyTrace) -> Void)? = nil) async throws -> [String: String] {
+        let actionName = action.rawValue
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.timeoutInterval = timeout
         request.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
-        request.setValue("\"\(service)#\(action)\"", forHTTPHeaderField: "SOAPACTION")
+        request.setValue("\"\(service)#\(actionName)\"", forHTTPHeaderField: "SOAPACTION")
         let tags = ([("InstanceID", "0")] + fields).map { "<\($0.0)>\(xml($0.1))</\($0.0)>" }.joined()
         request.httpBody = Data("""
         <?xml version="1.0" encoding="utf-8"?>
         <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-        <s:Body><u:\(action) xmlns:u="\(xml(service))">\(tags)</u:\(action)></s:Body></s:Envelope>
+        <s:Body><u:\(actionName) xmlns:u="\(xml(service))">\(tags)</u:\(actionName)></s:Body></s:Envelope>
         """.utf8)
         let (body, response) = try await Self.http.data(for: request)
         let parser = UPnPValues()
         let parsed = body.count <= 256_000 && parser.parse(body)
         let statusCode = (response as? HTTPURLResponse)?.statusCode
         if let recordReply {
-            recordReply(DLNAReplyTrace(action: action, body: Data(body.prefix(16_384)), byteCount: body.count,
+            recordReply(DLNAReplyTrace(action: actionName, body: Data(body.prefix(16_384)), byteCount: body.count,
                                        status: statusCode, mime: response.mimeType, parsed: parsed, values: parser.values))
         }
         guard parsed, let status = statusCode else {
@@ -412,7 +459,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         }
         if !(200..<300).contains(status) || parser.values["errorCode"] != nil {
             let code = parser.values["errorCode"] ?? String(status)
-            throw DLNAError(message: "\(name) couldn’t complete \(action) (DLNA error \(code)).")
+            throw DLNAError(message: "\(name) couldn’t complete \(actionName) (DLNA error \(code)).")
         }
         return parser.values
     }
@@ -423,11 +470,11 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
 
     private func playbackSample(timeout: TimeInterval = 5, recordReply: (@Sendable (DLNAReplyTrace) -> Void)?,
                                 clock: any AppClock = ContinuousClock()) async throws -> DLNAPlaybackSample {
-        async let transport = request("GetTransportInfo", [], endpoint: control, service: service,
+        async let transport = request(.getTransportInfo, [], endpoint: control, service: service,
                                       timeout: timeout, recordReply: recordReply)
         async let positionReply: (values: [String: String], sampledAt: ContinuousClock.Instant, halfRTT: Double) = {
             let started = clock.now
-            let values = try await request("GetPositionInfo", [], endpoint: control, service: service,
+            let values = try await request(.getPositionInfo, [], endpoint: control, service: service,
                                            timeout: timeout, recordReply: recordReply)
             let finished = clock.now
             let halfRTT = max(0, durationSeconds(started.duration(to: finished))) / 2
@@ -471,7 +518,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             if let sample {
                 let previous = lastSample
                 lastSample = sample
-                if retryEarly, sample.state == "PLAYING" || sample.state == "TRANSITIONING", sample.belongs(to: stream) {
+                if retryEarly, sample.transportState == .playing || sample.transportState == .transitioning, sample.belongs(to: stream) {
                     // Denon can deliver audio before its position starts advancing, and can spend
                     // several seconds buffering a stream that replaces one already playing.
                     deadline = start.advanced(by: .seconds(10))
@@ -504,8 +551,8 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             if retryEarly, let sample {
                 let grace = relay?.audioTransferStarted == true ? Duration.milliseconds(2200) : .seconds(1)
                 if start.duration(to: clock.now) >= grace,
-                   sample.hasEmptyTransport || sample.state == "NO_MEDIA_PRESENT" ||
-                   (sample.state == "STOPPED" && !sample.belongs(to: stream)) { break }
+                   sample.hasEmptyTransport || sample.transportState == .noMedia ||
+                   (sample.transportState == .stopped && !sample.belongs(to: stream)) { break }
             }
         }
         let trace = observations.joined(separator: " | ")
@@ -523,12 +570,12 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
                       preSeekTo: Double = 0) async throws -> Bool {
         let description = metadata(url, mime: mime, title: title, artist: artist)
         playbackLog.notice("Stream \(relay.traceID, privacy: .public) sending SetAVTransportURI.")
-        _ = try await call("SetAVTransportURI", [("CurrentURI", url.absoluteString), ("CurrentURIMetaData", description)], timeout: 2.5)
+        _ = try await call(.setAVTransportURI, [("CurrentURI", url.absoluteString), ("CurrentURIMetaData", description)], timeout: 2.5)
         try Task.checkCancellation()
         var preSeekAccepted = false
         if preSeekTo >= 1 && relay.startOffset == 0 {
             do {
-                _ = try await call("Seek", [("Unit", "REL_TIME"), ("Target", dlnaClock(preSeekTo))], timeout: 2.0)
+                _ = try await call(.seek, [("Unit", "REL_TIME"), ("Target", dlnaClock(preSeekTo))], timeout: 2.0)
                 preSeekAccepted = true
                 playbackLog.notice("Stream \(relay.traceID, privacy: .public) accepted pre-Play Seek to \(dlnaClock(preSeekTo), privacy: .public).")
             } catch {
@@ -536,7 +583,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             }
         }
         playbackLog.notice("Stream \(relay.traceID, privacy: .public) URI acknowledged; sending Play.")
-        _ = try await call("Play", [("Speed", "1")], timeout: 2.5)
+        _ = try await call(.play, [("Speed", "1")], timeout: 2.5)
         playbackLog.notice("Stream \(relay.traceID, privacy: .public) Play acknowledged.")
         return preSeekAccepted
     }
@@ -565,17 +612,17 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         didSubmit: () -> Void
     ) async throws -> DLNAPlaybackSample {
         let metadata = metadata(stream, mime: mime, title: title, artist: artist)
-        func command(_ name: String, _ fields: [(String, String)]) async throws -> Bool {
+        func command(_ action: DLNAAction, _ fields: [(String, String)]) async throws -> Bool {
             try Task.checkCancellation()
             do {
-                _ = try await call(name, fields, timeout: commandTimeout)
+                _ = try await call(action, fields, timeout: commandTimeout)
                 return true
             } catch let error as URLError where [.timedOut, .networkConnectionLost, .cannotConnectToHost,
                                                  .cannotFindHost, .notConnectedToInternet].contains(error.code) {
-                playbackLog.notice("Denon \(name, privacy: .public) not ready yet (\(error.code.rawValue)); will check transport.")
+                playbackLog.notice("Denon \(action.rawValue, privacy: .public) not ready yet (\(error.code.rawValue)); will check transport.")
                 return false
             } catch is DLNAError {
-                playbackLog.notice("Denon \(name, privacy: .public) rejected during wake; will retry once ready.")
+                playbackLog.notice("Denon \(action.rawValue, privacy: .public) rejected during wake; will retry once ready.")
                 return false
             }
         }
@@ -607,12 +654,12 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
 
         func submit(_ recovery: DLNAPlaybackSample.StartRecovery = .loadAndPlay, stopFirst: Bool = false) async throws -> Bool {
             if stopFirst {
-                _ = try? await command("Stop", [])
+                _ = try? await command(.stop, [])
             }
             if recovery == .loadAndPlay {
-                guard try await command("SetAVTransportURI", fields) else { return false }
+                guard try await command(.setAVTransportURI, fields) else { return false }
             }
-            return try await command("Play", [("Speed", "1")])
+            return try await command(.play, [("Speed", "1")])
         }
 
         let firstSubmitted = clock.now
@@ -632,7 +679,7 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             if let sample {
                 let previous = lastSample
                 lastSample = sample
-                if sample.belongs(to: stream), sample.state == "PLAYING" || sample.state == "TRANSITIONING" {
+                if sample.belongs(to: stream), sample.transportState == .playing || sample.transportState == .transitioning {
                     lastSubmitSucceeded = true
                 }
                 let coldElapsed = firstSubmitted.duration(to: clock.now)
@@ -757,12 +804,12 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         guard time >= 1 else { return (started, true) }
         try Task.checkCancellation()
         do {
-            _ = try await call("Seek", [("Unit", "REL_TIME"), ("Target", dlnaClock(time))])
+            _ = try await call(.seek, [("Unit", "REL_TIME"), ("Target", dlnaClock(time))])
             return (try await waitForPlayback(stream, from: time, clock: clock), true)
         } catch {
             try Task.checkCancellation()
             let sample = try await playbackSample(clock: clock)
-            guard sample.belongs(to: stream), sample.state == "PLAYING", let position = sample.position else {
+            guard sample.belongs(to: stream), sample.transportState == .playing, let position = sample.position else {
                 throw DLNAStartTimeout(receiver: name, sample: sample, stream: stream)
             }
             return (sample, abs(position - time) <= 2)
@@ -771,11 +818,11 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
 
     func setNext(_ url: URL, mime: String, title: String, artist: String?) async throws {
         let description = metadata(url, mime: mime, title: title, artist: artist)
-        _ = try await call("SetNextAVTransportURI", [("NextURI", url.absoluteString), ("NextURIMetaData", description)])
+        _ = try await call(.setNextAVTransportURI, [("NextURI", url.absoluteString), ("NextURIMetaData", description)])
     }
 
     func clearNext() async throws {
-        _ = try await call("SetNextAVTransportURI", [("NextURI", ""), ("NextURIMetaData", "")])
+        _ = try await call(.setNextAVTransportURI, [("NextURI", ""), ("NextURIMetaData", "")])
     }
 
     private func metadata(_ url: URL, mime: String, title: String, artist: String?) -> String {
@@ -1270,9 +1317,7 @@ actor RemoteAudioRanges {
         blocks = [0: first]
     }
 
-    #if TEACUP_TEST
     var cachedBlockOffsets: Set<UInt64> { Set(blocks.keys) }
-    #endif
 
     private nonisolated static func decimal(_ text: Substring) -> UInt64? {
         guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
@@ -1416,11 +1461,9 @@ final class DLNARelay: Sendable {
     var hasDroppedAudioTransfer: Bool {
         state.withLock { $0.sentAudio && $0.startupTransferDropped && $0.audioConnections == 0 }
     }
-    #if TEACUP_TEST
     var isStopped: Bool { state.withLock { $0.stopped } }
     var activeConnectionCount: Int { state.withLock { $0.connections.count } }
     var trackedTaskCount: Int { state.withLock { $0.connectionTasks.count } }
-    #endif
 
     static func prepare(resource: DLNAResource, peer: String, fullyBuffered: Bool = false,
                         resumeAt: Double = 0,

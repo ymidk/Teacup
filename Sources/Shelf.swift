@@ -736,7 +736,7 @@ import UniformTypeIdentifiers
     }
 
     private func openPlayer(openingLyrics: Bool = false) {
-        if openingLyrics { library.settings.expandedPlayerPanel = "lyrics" }
+        if openingLyrics { library.settings.expandedPlayerPanel = .lyrics }
         showingNowPlaying = true
     }
 

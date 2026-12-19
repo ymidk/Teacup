@@ -1507,14 +1507,19 @@ enum InvariantChecks {
             library.selectOutput(device)
             try require(library.current?.id == trackA.id, "Checkpoint should restore trackA as current.")
 
-            let started = try await driveTask(clock) {
-                try await withCheckedThrowingContinuation { continuation in
-                    library.dlna.start(library.queue[0], resource: fileResource, on: device, at: 0) {
-                        continuation.resume(with: $0)
-                    }
-                }
+            fakeServer.lock.withLock { fakeServer.state.durationSeconds = 200 }
+            defer { fakeServer.lock.withLock { fakeServer.state.durationSeconds = 30 } }
+
+            library.toggle()
+            let relayPrepared = try await waitUntil(timeout: .seconds(5)) { library.dlna.relay != nil || library.notice != nil }
+            try require(relayPrepared && library.dlna.relay != nil,
+                        "Track A relay did not prepare (notice=\(library.notice ?? "nil")).")
+            let startedTrackA = try await drive(clock, maxVirtual: .seconds(12)) {
+                library.playing && library.dlna.relay != nil && library.current?.id == trackA.id
             }
-            library.activateStartedDLNAForTesting(started, length: 200)
+            try require(startedTrackA, "Track A did not start playing on fake DLNA renderer (playing=\(library.playing), relay=\(library.dlna.relay != nil), notice=\(library.notice ?? "nil")).")
+            let currentURI = fakeServer.lock.withLock { fakeServer.state.trackURI }
+            guard let activeToken = library.playback.activeToken else { throw CheckFailure("Missing active token.") }
             library.dlna.clearUpcoming()
             library.dlna.prepareUpcoming(library.queue[1], resource: fileResource, device: device)
             let armedReady = try await waitUntil(timeout: .seconds(5)) { library.dlna.hasQueueUpdate }
@@ -1525,22 +1530,27 @@ enum InvariantChecks {
                 throw CheckFailure("Track B did not arm on fake renderer (relay=\(library.dlna.relay != nil), upcoming=\(library.dlna.upcoming != nil), upRelay=\(library.dlna.upcoming?.relay != nil)).")
             }
 
-            // Accumulate 99.5s on trackA's listenTracker, then seek back to 0.5s (still unsubmitted: 99.5 < 100).
-            var p = 0.0
-            _ = library.advanceListenTrackerForTesting(to: 0, length: 200, playing: true)
+            // Accumulate 99.5s on trackA's listenTracker via real outputSampled events, then jump back to 0.5s
+            // (still unsubmitted: 99.5 < 100).
+            var p = library.position
             for _ in 0..<19 {
                 p += 5.0
-                _ = library.advanceListenTrackerForTesting(to: p, length: 200, playing: true)
+                let tick = DLNAPlaybackSample(state: "PLAYING", trackURI: currentURI, position: p, duration: 200, sampledAt: clock.now)
+                library.dispatch(.outputSampled(token: activeToken, sample: tick, armedEntry: armed.entry,
+                                                armedStream: nextStream, hasQueueUpdate: false))
             }
-            _ = library.advanceListenTrackerForTesting(to: p + 4.5, length: 200, playing: true) // 99.5s
-            _ = library.advanceListenTrackerForTesting(to: 0.5, length: 200, playing: true) // lastPosition = 0.5
+            let almostHalf = DLNAPlaybackSample(state: "PLAYING", trackURI: currentURI, position: p + 4.5, duration: 200, sampledAt: clock.now)
+            library.dispatch(.outputSampled(token: activeToken, sample: almostHalf, armedEntry: armed.entry,
+                                            armedStream: nextStream, hasQueueUpdate: false))
+            let rewound = DLNAPlaybackSample(state: "PLAYING", trackURI: currentURI, position: 0.5, duration: 200, sampledAt: clock.now)
+            library.dispatch(.outputSampled(token: activeToken, sample: rewound, armedEntry: armed.entry,
+                                            armedStream: nextStream, hasQueueUpdate: false))
             try require(!library.listenTracker.isSubmitted && abs(library.listenTracker.listened - 99.5) < 1e-6,
-                        "Precondition: trackA listenTracker must be at 99.5s and unsubmitted.")
+                        "Precondition: trackA listenTracker must be at 99.5s and unsubmitted (got \(library.listenTracker.listened)).")
 
             // Receiver hands off natively to trackB at 1.0s.
             let sample = DLNAPlaybackSample(state: "PLAYING", trackURI: nextStream.absoluteString,
-                                            position: 1.0, duration: 180)
-            guard let activeToken = library.playback.activeToken else { throw CheckFailure("Missing active token.") }
+                                            position: 1.0, duration: 180, sampledAt: clock.now)
             library.dispatch(.outputSampled(token: activeToken, sample: sample, armedEntry: armed.entry,
                                             armedStream: nextStream, hasQueueUpdate: false))
             try require(library.current?.id == trackB.id, "Track B should be adopted.")

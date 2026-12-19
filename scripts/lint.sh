@@ -55,6 +55,16 @@ for script in build.sh scripts/test.sh; do
   fi
 done
 
+# 6. No test-only state backdoors in Sources/ (#if TEACUP_TEST is limited to entry-point and default audio mute)
+if matches="$(grep -rn 'ForTesting\b' Sources/ || true)" && [[ -n "$matches" ]]; then
+  printf '%s\n' "$matches" >&2
+  fail "Found *ForTesting helper in Sources/; test through public interfaces or inject dependencies."
+fi
+if matches="$(grep -rn '#if[[:space:]]\+\(!\)\?TEACUP_TEST' Sources/ --exclude='Teacup.swift' --exclude='Library.swift' || true)" && [[ -n "$matches" ]]; then
+  printf '%s\n' "$matches" >&2
+  fail "Unexpected #if TEACUP_TEST conditional in Sources/; prefer dependency injection."
+fi
+
 if [[ "$failed" -ne 0 ]]; then
   exit 1
 fi

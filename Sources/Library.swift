@@ -399,7 +399,7 @@ import SwiftUI
             Task { [weak self] in
                 guard let self else { return }
                 await self.dlna.whenIdle()
-                if stopPrevious, let previous { _ = try? await previous.call("Stop") }
+                if stopPrevious, let previous { _ = try? await previous.call(.stop) }
                 self.dispatch(.outputStopCompleted(token: token))
             }
         case .sendOutputCommand(let token, let cmdToken, let action): sendDLNACommand(token: token, commandToken: cmdToken, action: action)
@@ -1540,30 +1540,9 @@ import SwiftUI
         }
     }
 
-    #if TEACUP_TEST
-    var ownedMacPlayersForTesting: [AVPlayer] {
+    var activeMacPlayers: [AVPlayer] {
         [player] + (macUpcoming?.overlap.map { [$0] } ?? [])
     }
-    func beginDeferredSyncForTesting() -> PlaybackToken {
-        let token = playback.allocateToken(); dispatch(.beginSyncNext(commandToken: token)); return token
-    }
-    func finishDeferredSyncForTesting(_ token: PlaybackToken) { dispatch(.finishSyncNext(commandToken: token)) }
-    func activateStartedDLNAForTesting(_ started: DLNAPlaybackSession.Started, length: Double) {
-        guard let entry = playback.queue.current else { return }
-        let token = playback.allocateToken()
-        playback.phase = .starting(.init(token: token, entry: entry, resumeAt: 0, length: length, waking: false))
-        dlna.wakeLock.update(casting: playback.holdsWakeLock)
-        dispatch(.startConfirmed(token: token, stream: started.stream, sample: started.sample,
-                                 resumed: started.resumed, streamOffset: started.streamOffset))
-        if case .active(var s) = playback.phase { s.length = length; playback.phase = .active(s) }
-    }
-    @discardableResult
-    func advanceListenTrackerForTesting(to position: Double, length: Double, playing: Bool) -> Bool {
-        guard case .active(var s) = playback.phase else { return false }
-        let submitted = s.listenTracker.advance(to: position, length: length, playing: playing)
-        playback.phase = .active(s); return submitted
-    }
-    #endif
 }
 
 func clock(_ time: Double?) -> String {
