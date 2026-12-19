@@ -391,7 +391,7 @@ private struct PlaybackReducer {
             state.phase = .ready(.init(entry: s.entry, position: s.resumeAt, length: s.length, waitingForAutoplay: false))
             effects.append(.cancelStart)
         case .clearRemotePlayback:
-            guard state.queue.entries.contains(where: { $0.track.localURL == nil }) else { return }
+            guard state.queue.entries.contains(where: { $0.track.isRemote }) else { return }
             let hadRelay = state.capabilities.relay
             teardownTimersAndSleep(); clearAutoplay()
             effects += [.clearNext, .stopOutput, .syncIndicator(position: 0, at: now, advancing: false, easing: false)]
@@ -851,7 +851,7 @@ private struct PlaybackReducer {
                 effects += [.cancelTimer(.poll(token)), .adoptRelayHandoff(entryID: armedEntry.id)]
                 let newToken = state.allocateToken()
                 let newLen = sample.duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? PlaybackState.sanitize(armedEntry.track.duration)
-                let newPos = PlaybackState.sanitize(sample.position), newPlaying = sample.state == "PLAYING"
+                let newPos = PlaybackState.sanitize(sample.position), newPlaying = sample.transportState == .playing
                 let newPoll = PlaybackPhase.ActiveSession.PollingState(
                     stream: nextStream, lastPositionSample: sample.sampledAt, lastRawPosition: sample.position,
                     clockPhase: ReceiverClockPhase(), wasAdvancing: false
@@ -867,7 +867,7 @@ private struct PlaybackReducer {
                     effects.append(.scheduleTimer(.poll(newToken), after: nextPollDelay(session: next, hasArmed: false)))
                 }
                 return
-            } else if sample.state == "PLAYING" {
+            } else if sample.transportState == .playing {
                 let began = s.transport.handoffSince ?? now
                 s.transport = .handingOff(since: began)
                 if began.duration(to: now) >= .seconds(5) { s.polling = poll; state.phase = .active(s); finishTrack() }
@@ -882,14 +882,14 @@ private struct PlaybackReducer {
         let staleTransport = s.lastTransportIntentAt.map { sample.sampledAt < $0 } ?? false
 
         // 2. Receiver stopped / no media present
-        if !staleTransport && (sample.state == "STOPPED" || sample.state == "NO_MEDIA_PRESENT") {
+        if !staleTransport && (sample.transportState == .stopped || sample.transportState == .noMedia) {
             let nearEnd = s.length > 0 && sampledPos >= max(0.5, s.length - 3)
             let stoppedOnNext = state.capabilities.nativeHandoff
                 && sample.confirmsStoppedHandoff(to: armedStream, nearEnd: nearEnd || s.transport.isHandingOff)
             let onCurrent = sample.belongs(to: poll.stream)
             let onArmed = armedStream.map { sample.belongs(to: $0) } ?? false
-            let unrelatedStopped = !onCurrent && !onArmed && sample.state == "STOPPED"
-            if onCurrent || sample.state == "NO_MEDIA_PRESENT" || stoppedOnNext || unrelatedStopped {
+            let unrelatedStopped = !onCurrent && !onArmed && sample.transportState == .stopped
+            if onCurrent || sample.transportState == .noMedia || stoppedOnNext || unrelatedStopped {
                 poll.stoppedSamples += 1
                 let readyToAct = unrelatedStopped
                     ? poll.stoppedSamples >= 2
@@ -921,15 +921,15 @@ private struct PlaybackReducer {
             poll.stoppedSamples = 0
             var settlingTransport = staleTransport, transportJustResumed = false
             if !staleTransport, let expected = s.transportIntent {
-                let confirmed = expected.playing ? sample.state == "PLAYING" : sample.state == "PAUSED_PLAYBACK"
+                let confirmed = expected.playing ? sample.transportState == .playing : sample.transportState == .paused
                 if confirmed || now >= expected.until {
                     if confirmed && expected.playing { transportJustResumed = true }
                     s.transportIntent = nil
-                } else if sample.state == "PLAYING" || sample.state == "PAUSED_PLAYBACK" || sample.state == "TRANSITIONING" {
+                } else if sample.transportState == .playing || sample.transportState == .paused || sample.transportState == .transitioning {
                     settlingTransport = true
                 }
             }
-            if !settlingTransport { effects.append(.setRelayPaused(sample.state == "PAUSED_PLAYBACK")) }
+            if !settlingTransport { effects.append(.setRelayPaused(sample.transportState == .paused)) }
 
             let wasInterrupted: Bool = if case .interrupted = s.transport { true } else { false }
             let wasPaused = s.transport == .paused
@@ -944,7 +944,7 @@ private struct PlaybackReducer {
                 } else {
                     poll.loggedPositionReset = false
                     let seconds = rawSeconds + poll.streamOffset
-                    if sample.state == "PLAYING", seconds > sampledPos {
+                    if sample.transportState == .playing, seconds > sampledPos {
                         madeProgress = true
                         effects.append(.noteRelayProgress)
                     }
@@ -969,7 +969,7 @@ private struct PlaybackReducer {
             }
             var transitionedToPaused = false
             if !settlingTransport {
-                if sample.state == "PLAYING" {
+                if sample.transportState == .playing {
                     if wasInterrupted {
                         if madeProgress {
                             s.transport = .playing
@@ -995,7 +995,7 @@ private struct PlaybackReducer {
                             keepPolling(s, poll: poll, hasArmed: armedStream != nil); return
                         }
                     }
-                } else if sample.state == "TRANSITIONING", s.transport == .playing {
+                } else if sample.transportState == .transitioning, s.transport == .playing {
                     if settlingSeek || s.transportIntent != nil || s.seekIntent != nil {
                         poll.stalledSamples = 0
                     } else {
@@ -1006,7 +1006,7 @@ private struct PlaybackReducer {
                             keepPolling(s, poll: poll, hasArmed: armedStream != nil); return
                         }
                     }
-                } else if sample.state == "PAUSED_PLAYBACK", s.transport.isPlaying {
+                } else if sample.transportState == .paused, s.transport.isPlaying {
                     poll.stalledSamples = 0
                     poll.clockPhase.reset(); poll.wasAdvancing = false; s.transport = .paused
                     transitionedToPaused = true
@@ -1014,7 +1014,7 @@ private struct PlaybackReducer {
                 }
             }
             if let seconds = observedSeconds, !settlingTransport {
-                if sample.state == "PLAYING", s.transport.isPlaying {
+                if sample.transportState == .playing, s.transport.isPlaying {
                     if seekJustSettled || transportJustResumed { poll.clockPhase.reset() }
                     let obs = poll.clockPhase.observe(position: seconds, at: sample.sampledAt, uncertainty: sample.sampleUncertainty, quantized: sample.positionQuantized)
                     effects.append(.syncIndicator(
@@ -1028,7 +1028,7 @@ private struct PlaybackReducer {
                     effects.append(.syncIndicator(position: seconds, at: sample.sampledAt, advancing: false, easing: false))
                 }
             }
-            if !settlingTransport && sample.state == "PLAYING" && s.transport.isPlaying {
+            if !settlingTransport && sample.transportState == .playing && s.transport.isPlaying {
                 poll.cruising = !poll.loggedPositionReset && !s.transport.isHandingOff && poll.wasAdvancing
                     && poll.stalledSamples == 0
                     && sample.position.map { $0 >= 5 && s.length - ($0 + poll.streamOffset) > 15 } ?? false
@@ -1045,7 +1045,7 @@ private struct PlaybackReducer {
                 effects.append(.syncNextOnOutput(token: token, commandToken: cmd))
             }
         } else if !staleTransport, s.transport == .playing, s.transportIntent == nil, s.seekIntent == nil,
-                  sample.state == "PLAYING" || sample.state == "TRANSITIONING" {
+                  sample.transportState == .playing || sample.transportState == .transitioning {
             poll.stalledSamples += 1
             if poll.stalledSamples >= PlaybackPhase.ActiveSession.PollingState.stallSampleLimit {
                 interruptSession(&s, poll: &poll, at: sampledPos, captureDropout: .receiverStall)
@@ -1094,7 +1094,7 @@ private struct PlaybackReducer {
         if state.canStartPlayback(restoringOutput: env.restoringOutput), state.nextEntry(automatic: true) != nil {
             advanceQueue(automatic: true, skipping: 0); return
         }
-        let waitAutoplay = entry.track.localURL == nil && env.hasServer
+        let waitAutoplay = entry.track.isRemote && env.hasServer
         state.phase = .ready(.init(entry: entry, position: 0, length: state.length, waitingForAutoplay: waitAutoplay))
         effects += [.stopOutput, .syncIndicator(position: 0, at: now, advancing: false, easing: false), .saveCheckpoint(force: true)]
         if waitAutoplay { effects.append(.prepareAutoplay) }
@@ -1184,7 +1184,7 @@ private struct PlaybackReducer {
 
     private mutating func checkPlayable(_ track: Track) -> Bool {
         if env.canPlay(track) { return true }
-        if track.localURL != nil { effects.append(.setNotice("This audio file is no longer available.")) }
+        if track.isLocal { effects.append(.setNotice("This audio file is no longer available.")) }
         return false
     }
 }

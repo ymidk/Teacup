@@ -44,10 +44,12 @@ import OSLog
 @MainActor final class DLNAPlaybackSession {
     let clock: any AppClock
     let wakeLock: CastWakeLock
+    var relayStallLimit: Duration
 
-    init(clock: any AppClock = ContinuousClock()) {
+    init(clock: any AppClock = ContinuousClock(), relayStallLimit: Duration = .seconds(10)) {
         self.clock = clock
         self.wakeLock = CastWakeLock(clock: clock)
+        self.relayStallLimit = relayStallLimit
     }
 
     struct Started {
@@ -58,27 +60,84 @@ import OSLog
     }
 
     @MainActor final class Upcoming {
+        enum Stage {
+            case preparing(Task<DLNARelay?, Never>)
+            case ready(DLNARelay)
+            case arming(DLNARelay)
+            case stopped
+        }
+
         let entry: PlaybackQueue.Entry
         let device: DLNARenderer
         let resource: DLNAResource
-        fileprivate var task: Task<DLNARelay?, Never>?
-        fileprivate(set) var relay: DLNARelay?
-        fileprivate(set) var stream: URL?
-        fileprivate var attempted = false
+        fileprivate var stage: Stage = .stopped
+
+        var relay: DLNARelay? {
+            switch stage {
+            case .ready(let r), .arming(let r): r
+            case .preparing, .stopped: nil
+            }
+        }
+
+        fileprivate var isReadyToArm: Bool {
+            if case .ready = stage { true } else { false }
+        }
 
         init(entry: PlaybackQueue.Entry, device: DLNARenderer, resource: DLNAResource, clock: any AppClock = ContinuousClock()) {
             self.entry = entry
             self.device = device
             self.resource = resource
-            task = Task { [weak self] in
+            let prepareTask = Task<DLNARelay?, Never> { [weak self] in
                 guard let relay = try? await DLNARelay.prepare(resource: resource, peer: device.address, fullyBuffered: true, clock: clock) else {
                     return nil
                 }
-                guard !Task.isCancelled, let self else { relay.stop(); return nil }
-                self.relay = relay
+                guard !Task.isCancelled, let self, case .preparing = self.stage else {
+                    relay.stop()
+                    return nil
+                }
+                self.stage = .ready(relay)
                 return relay
             }
+            self.stage = .preparing(prepareTask)
         }
+
+        fileprivate func cancelOrStop() {
+            switch stage {
+            case .preparing(let task):
+                stage = .stopped
+                task.cancel()
+            case .ready(let relay), .arming(let relay):
+                stage = .stopped
+                relay.stop()
+            case .stopped:
+                break
+            }
+        }
+
+        fileprivate func detachReadyRelay() -> DLNARelay? {
+            switch stage {
+            case .ready(let relay):
+                stage = .stopped
+                return relay
+            case .preparing, .arming, .stopped:
+                return nil
+            }
+        }
+    }
+
+    struct ArmedNext {
+        let upcoming: Upcoming
+        let relay: DLNARelay
+        let stream: URL
+
+        var entry: PlaybackQueue.Entry { upcoming.entry }
+    }
+
+    /// Type-enforced transport lifecycle: `armed` and `interruptedPosition` can only exist while an active `relay` exists,
+    /// and `ArmedNext` is the sole owner of the armed `DLNARelay` and bound stream `URL`.
+    private enum TransportState {
+        case idle
+        case active(relay: DLNARelay, armed: ArmedNext?, interruptedPosition: Double?)
     }
 
     private var startTask: Task<Void, Never>?
@@ -86,12 +145,36 @@ import OSLog
     private var wakeTask: Task<ContinuousClock.Instant?, Never>?
     private var startToken = 0, cleanupToken = 0, wakeToken = 0
     private var wakeStarted, lastConfirmedAwake: ContinuousClock.Instant?
-    private(set) var relay: DLNARelay?
-    private(set) var upcoming, armed: Upcoming?
-    var interruptedPosition: Double?
-    #if TEACUP_TEST
-    var relayStallLimit: Duration = .seconds(10)
-    #endif
+    private var transport: TransportState = .idle
+    private(set) var upcoming: Upcoming?
+
+    var relay: DLNARelay? {
+        if case .active(let relay, _, _) = transport { relay } else { nil }
+    }
+
+    var armed: ArmedNext? {
+        if case .active(_, let armedNext, _) = transport { armedNext } else { nil }
+    }
+
+    var interruptedPosition: Double? {
+        get {
+            if case .active(_, _, let pos) = transport { pos } else { nil }
+        }
+        set {
+            guard case .active(let activeRelay, let armedNext, _) = transport else { return }
+            transport = .active(relay: activeRelay, armed: armedNext, interruptedPosition: newValue)
+        }
+    }
+
+    private func replaceActiveRelay(_ newRelay: DLNARelay) {
+        switch transport {
+        case .idle:
+            transport = .active(relay: newRelay, armed: nil, interruptedPosition: nil)
+        case .active(let previousRelay, let armedNext, let interrupted):
+            if previousRelay !== newRelay { previousRelay.stop() }
+            transport = .active(relay: newRelay, armed: armedNext, interruptedPosition: interrupted)
+        }
+    }
 
     func scheduleWake(_ device: DLNARenderer) {
         guard device.supportsDenonWake, wakeTask == nil else { return }
@@ -140,23 +223,22 @@ import OSLog
         startTask = Task {
             var submitted = false
             let prepareAudio = Task { () async throws -> (DLNARelay, URL) in
+                if Task.isCancelled {
+                    prepared?.relay.stop()
+                    throw CancellationError()
+                }
                 let audio: DLNARelay
-                if let prepared, let prefetched = await prepared.task?.value {
-                    if prepared.stream != nil || resumeAt >= 1 {
-                        defer { prefetched.stop() }
-                        audio = try await prefetched.freshListener(resumeAt: resumeAt)
+                if let prepared {
+                    if prepared.hadStream || resumeAt >= 1 {
+                        defer { prepared.relay.stop() }
+                        audio = try await prepared.relay.freshListener(resumeAt: resumeAt)
                     } else {
-                        audio = prefetched
+                        audio = prepared.relay
                     }
                 } else {
-                    #if TEACUP_TEST
                     audio = try await DLNARelay.prepare(resource: resource, peer: device.address,
                                                         resumeAt: resumeAt,
                                                         stallLimit: self.relayStallLimit, clock: self.clock)
-                    #else
-                    audio = try await DLNARelay.prepare(resource: resource, peer: device.address,
-                                                        resumeAt: resumeAt, clock: self.clock)
-                    #endif
                 }
                 if Task.isCancelled { audio.stop(); throw CancellationError() }
                 do {
@@ -191,7 +273,7 @@ import OSLog
                 }
                 let (audio, stream) = try await prepareAudio.value
                 if Task.isCancelled { audio.stop(); throw CancellationError() }
-                relay = audio
+                replaceActiveRelay(audio)
 
                 let result: Started
                 if let wakeStarted, wakeStarted.duration(to: clock.now) < .seconds(25) {
@@ -212,8 +294,7 @@ import OSLog
                         playbackLog.notice("Denon cold start with sliced FLAC timed out; retrying with full unsliced audio.")
                         let fallbackRelay = try await audio.freshListener(resumeAt: 0)
                         let fallbackStream = try await fallbackRelay.start()
-                        audio.stop()
-                        relay = fallbackRelay
+                        replaceActiveRelay(fallbackRelay)
                         let confirmed = try await device.startPlayback(
                             fallbackStream, mime: resource.mime, title: entry.track.title,
                             artist: entry.track.artist, resumeAt: resumeAt, relay: fallbackRelay, clock: clock
@@ -222,7 +303,7 @@ import OSLog
                             if confirmed.relay !== fallbackRelay { confirmed.relay.stop() }
                             throw CancellationError()
                         }
-                        if confirmed.relay !== fallbackRelay { fallbackRelay.stop(); relay = confirmed.relay }
+                        if confirmed.relay !== fallbackRelay { replaceActiveRelay(confirmed.relay) }
                         result = Started(sample: confirmed.sample, resumed: confirmed.resumed,
                                          stream: confirmed.stream, streamOffset: confirmed.streamOffset)
                     }
@@ -236,7 +317,7 @@ import OSLog
                         if confirmed.relay !== audio { confirmed.relay.stop() }
                         throw CancellationError()
                     }
-                    if confirmed.relay !== audio { audio.stop(); relay = confirmed.relay }
+                    if confirmed.relay !== audio { replaceActiveRelay(confirmed.relay) }
                     result = Started(sample: confirmed.sample, resumed: confirmed.resumed,
                                      stream: confirmed.stream, streamOffset: confirmed.streamOffset)
                 }
@@ -245,37 +326,41 @@ import OSLog
                 completion(.success(result))
             } catch {
                 if Task.isCancelled {
-                    if submitted { await Task.detached { _ = try? await device.call("Stop", timeout: 2.5) }.value }
+                    if submitted { await Task.detached { _ = try? await device.call(.stop, timeout: 2.5) }.value }
                     return
                 }
                 stopTransport()
                 if let failure = error as? DLNAStartTimeout, let stream = failure.stream,
-                   let sample = failure.sample, sample.belongs(to: stream), sample.state != "PAUSED_PLAYBACK" {
-                    _ = try? await device.call("Stop", timeout: 1)
+                   let sample = failure.sample, sample.belongs(to: stream), sample.transportState != .paused {
+                    _ = try? await device.call(.stop, timeout: 1)
                 }
                 if !Task.isCancelled { completion(.failure(error)) }
             }
         }
     }
 
-    func control(_ action: String, fields: [(String, String)], on device: DLNARenderer) async throws {
+    func control(_ action: DLNAAction, fields: [(String, String)], on device: DLNARenderer) async throws {
         await whenIdle()
         try Task.checkCancellation()
         _ = try await device.call(action, fields)
     }
 
     func stopTransport() {
-        interruptedPosition = nil
-        relay?.stop(); relay = nil
-        if let armed {
-            if upcoming === armed { upcoming?.task?.cancel(); upcoming = nil }
-            armed.relay?.stop(); self.armed = nil
+        switch transport {
+        case .idle:
+            return
+        case .active(let activeRelay, let armedNext, _):
+            transport = .idle
+            activeRelay.stop()
+            if let armedNext {
+                if upcoming === armedNext.upcoming { upcoming = nil }
+                armedNext.relay.stop()
+            }
         }
     }
 
     func clearUpcoming() {
-        upcoming?.task?.cancel()
-        if let currentUpcoming = upcoming, currentUpcoming !== armed { currentUpcoming.relay?.stop() }
+        upcoming?.cancelOrStop()
         upcoming = nil
     }
 
@@ -285,61 +370,86 @@ import OSLog
         upcoming = Upcoming(entry: entry, device: device, resource: resource, clock: clock)
     }
 
-    private func takeUpcoming(for entry: PlaybackQueue.Entry, on device: DLNARenderer) -> Upcoming? {
-        guard let item = upcoming, item.entry.id == entry.id, item.device == device,
-              item.relay != nil, !item.attempted || item.stream != nil else {
-            clearUpcoming(); return nil
+    private func takeUpcoming(for entry: PlaybackQueue.Entry, on device: DLNARenderer) -> (relay: DLNARelay, hadStream: Bool)? {
+        guard let item = upcoming, item.entry.id == entry.id, item.device == device else {
+            clearUpcoming()
+            return nil
+        }
+        if case .active(let activeRelay, let armedNext?, let interrupted) = transport,
+           armedNext.upcoming === item {
+            upcoming = nil
+            transport = .active(relay: activeRelay, armed: nil, interruptedPosition: interrupted)
+            return (armedNext.relay, true)
+        }
+        guard let detached = item.detachReadyRelay() else {
+            clearUpcoming()
+            return nil
         }
         upcoming = nil
-        if armed === item { armed = nil }
-        return item
+        return (detached, false)
     }
 
     var hasQueueUpdate: Bool {
-        armed !== upcoming && (armed != nil || (relay != nil && upcoming?.relay != nil && upcoming?.attempted == false))
+        switch transport {
+        case .idle:
+            false
+        case .active(_, let armedNext, _):
+            armedNext?.upcoming !== upcoming && (armedNext != nil || (upcoming?.isReadyToArm == true))
+        }
     }
 
     func updateQueue(on device: DLNARenderer) async {
         guard hasQueueUpdate else { return }
-        if relay != nil, let next = upcoming, !next.attempted, let prepared = next.relay {
-            next.attempted = true
+        if case .active = transport, let next = upcoming, case .ready(let prepared) = next.stage {
+            next.stage = .arming(prepared)
             prepared.setAwaitingHandoff(true)
             func discardNext() {
-                prepared.stop(); next.relay = nil; next.stream = nil
+                next.stage = .stopped
+                prepared.stop()
                 if upcoming === next { upcoming = nil }
             }
             do {
                 let stream = try await prepared.start()
-                next.stream = stream
                 try Task.checkCancellation()
-                guard upcoming === next, relay != nil else { discardNext(); return }
+                guard upcoming === next, case .active = transport else { discardNext(); return }
                 try await device.setNext(stream, mime: next.resource.mime, title: next.entry.track.title, artist: next.entry.track.artist)
                 try Task.checkCancellation()
-                guard upcoming === next, relay != nil else { discardNext(); return }
-                armed?.relay?.stop()
-                armed = next
+                guard upcoming === next, case .active(let activeRelay, let previousArmed, let interrupted) = transport else {
+                    discardNext()
+                    return
+                }
+                if let previousArmed {
+                    previousArmed.relay.stop()
+                }
+                next.stage = .stopped
+                let newArmed = ArmedNext(upcoming: next, relay: prepared, stream: stream)
+                transport = .active(relay: activeRelay, armed: newArmed, interruptedPosition: interrupted)
                 return
             } catch {
-                prepared.stop(); next.relay = nil; next.stream = nil
+                next.stage = .stopped
+                prepared.stop()
                 guard !Task.isCancelled else { return }
             }
         }
-        if let armed {
+        if case .active(_, let armedNext?, _) = transport {
             do {
                 try await device.clearNext()
                 try Task.checkCancellation()
-                guard self.armed === armed else { return }
-                armed.relay?.stop(); self.armed = nil
+                guard case .active(let activeRelay, let currentArmed?, let interrupted) = transport,
+                      currentArmed.upcoming === armedNext.upcoming else { return }
+                currentArmed.relay.stop()
+                transport = .active(relay: activeRelay, armed: nil, interruptedPosition: interrupted)
             } catch {}
         }
     }
 
     func adopt(_ item: Upcoming) -> Bool {
-        guard armed === item, upcoming === item, let prepared = item.relay else { return false }
-        upcoming = nil; armed = nil
-        relay?.stop()
-        prepared.setAwaitingHandoff(false)
-        relay = prepared
+        guard case .active(let currentRelay, let armedNext?, _) = transport,
+              armedNext.upcoming === item, upcoming === item else { return false }
+        upcoming = nil
+        currentRelay.stop()
+        armedNext.relay.setAwaitingHandoff(false)
+        transport = .active(relay: armedNext.relay, armed: nil, interruptedPosition: nil)
         lastConfirmedAwake = clock.now
         return true
     }

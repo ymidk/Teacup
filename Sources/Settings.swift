@@ -1,5 +1,9 @@
 import Foundation
 
+enum ExpandedPlayerPanel: String, CaseIterable, Sendable {
+    case controls, lyrics, queue, equalizer
+}
+
 /// Single typed owner for all UserDefaults-backed preferences, caches, and migration flags.
 struct Settings {
     enum Key {
@@ -91,9 +95,9 @@ struct Settings {
         nonmutating set { defaults.set(newValue, forKey: Key.knownOutputAddresses) }
     }
 
-    var expandedPlayerPanel: String {
-        get { defaults.string(forKey: Key.expandedPlayerPanel) ?? "lyrics" }
-        nonmutating set { defaults.set(newValue, forKey: Key.expandedPlayerPanel) }
+    var expandedPlayerPanel: ExpandedPlayerPanel {
+        get { defaults.string(forKey: Key.expandedPlayerPanel).flatMap(ExpandedPlayerPanel.init(rawValue:)) ?? .lyrics }
+        nonmutating set { defaults.set(newValue.rawValue, forKey: Key.expandedPlayerPanel) }
     }
 
     var localLibrary: [Track] {

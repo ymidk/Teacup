@@ -478,7 +478,7 @@ func release(_ origin: URL, route: String) async throws {
         try require(settings.selectedOutputID == nil, "selectedOutputID default must be nil.")
         try require(settings.selectedOutputAddress == nil, "selectedOutputAddress default must be nil.")
         try require(settings.knownOutputAddresses.isEmpty, "knownOutputAddresses default must be empty.")
-        try require(settings.expandedPlayerPanel == "lyrics", "expandedPlayerPanel default must be lyrics.")
+        try require(settings.expandedPlayerPanel == .lyrics, "expandedPlayerPanel default must be lyrics.")
         try require(settings.localLibrary.isEmpty, "localLibrary default must be empty.")
         try require(settings.playbackCheckpoint == nil, "playbackCheckpoint default must be nil.")
         try require(settings.history(forServerKey: "server-history-abc").isEmpty, "history default must be empty.")
@@ -502,7 +502,7 @@ func release(_ origin: URL, route: String) async throws {
         settings.selectedOutputID = "uuid-denon"
         settings.selectedOutputAddress = outputURL
         settings.knownOutputAddresses = ["uuid-denon": outputURL.absoluteString]
-        settings.expandedPlayerPanel = "queue"
+        settings.expandedPlayerPanel = .queue
         settings.localLibrary = [sampleTrack]
         settings.playbackCheckpoint = checkpoint
         settings.setHistory([sampleTrack], forServerKey: "server-history-abc")
@@ -521,7 +521,7 @@ func release(_ origin: URL, route: String) async throws {
         try require(reloaded.selectedOutputID == "uuid-denon", "selectedOutputID did not round-trip.")
         try require(reloaded.selectedOutputAddress == outputURL, "selectedOutputAddress did not round-trip.")
         try require(reloaded.knownOutputAddresses == ["uuid-denon": outputURL.absoluteString], "knownOutputAddresses did not round-trip.")
-        try require(reloaded.expandedPlayerPanel == "queue", "expandedPlayerPanel did not round-trip.")
+        try require(reloaded.expandedPlayerPanel == .queue, "expandedPlayerPanel did not round-trip.")
         try require(reloaded.localLibrary.map(\.id) == ["t1"], "localLibrary did not round-trip.")
         try require(reloaded.playbackCheckpoint?.position == 42.5 && reloaded.playbackCheckpoint?.repeatMode == .all
                     && reloaded.playbackCheckpoint?.shuffle == true
@@ -563,7 +563,7 @@ func release(_ origin: URL, route: String) async throws {
         try require(fromLegacy.selectedOutputAddress == outputURL, "Legacy selected-dlna-description key mismatch.")
         try require(fromLegacy.knownOutputAddresses["legacy-dlna-id"] == outputURL.absoluteString,
                     "Legacy known-dlna-output-addresses key mismatch.")
-        try require(fromLegacy.expandedPlayerPanel == "equalizer", "Legacy expanded-player-panel key mismatch.")
+        try require(fromLegacy.expandedPlayerPanel == .equalizer, "Legacy expanded-player-panel key mismatch.")
         try require(fromLegacy.localLibrary.map(\.id) == ["t1"], "Legacy local-library key mismatch.")
         try require(fromLegacy.playbackCheckpoint?.position == 42.5, "Legacy playback-checkpoint key mismatch.")
         try require(fromLegacy.history(forServerKey: "server-history-legacy").map(\.id) == ["t1"],
@@ -927,13 +927,14 @@ func release(_ origin: URL, route: String) async throws {
         let ready = try await waitUntil(timeout: .seconds(5)) { session.hasQueueUpdate }
         try require(ready, "The next relay did not become ready.")
         await session.updateQueue(on: device)
-        guard let armed = session.armed, let stream = armed.stream else { throw CheckFailure("The receiver did not arm the next relay.") }
+        guard let armed = session.armed else { throw CheckFailure("The receiver did not arm the next relay.") }
+        let stream = armed.stream
         try require(stream != started.stream, "Queued audio must have its own URL.")
         _ = try await URLSession.shared.data(from: origin.appendingPathComponent(route).appendingPathComponent("advance"))
         if playing {
             try await tick(origin, route: route, milliseconds: 1_000)
             let sample = try await device.playbackSample(clock: clock)
-            try require(sample.confirmsNativeHandoff(to: stream) && session.adopt(armed),
+            try require(sample.confirmsNativeHandoff(to: stream) && session.adopt(armed.upcoming),
                         "The session must adopt the receiver’s advancing native transition.")
         } else {
             let premature = try await device.playbackSample(clock: clock)
@@ -1489,7 +1490,7 @@ func release(_ origin: URL, route: String) async throws {
             library.playing && library.macAudioPlayer.timeControlStatus != .paused
         }
         try require(started, "Mac playback scenario must start playing.")
-        try require(library.ownedMacPlayersForTesting.count == 2,
+        try require(library.activeMacPlayers.count == 2,
                     "Crossfade playback must create both the main and overlap AVQueuePlayer.")
 
         // Exercise volume, ReplayGain, seek, and pause/resume to ensure nothing can unmute test players.
@@ -1501,7 +1502,7 @@ func release(_ origin: URL, route: String) async throws {
         library.toggle()
         library.toggle()
 
-        let players = library.ownedMacPlayersForTesting
+        let players = library.activeMacPlayers
         try require(!players.isEmpty && players.allSatisfy { $0.isMuted && $0.volume == 0 },
                     "Every AVPlayer owned by Library in TEACUP_TEST must stay muted with volume 0.")
 

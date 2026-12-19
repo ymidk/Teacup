@@ -27,7 +27,7 @@ extension Library {
               let renderer, dlna.relay != nil else { return }
         let paused = DispatchSemaphore(value: 0)
         Task.detached {
-            if (try? await renderer.call("Pause", timeout: 2)) != nil { paused.signal() }
+            if (try? await renderer.call(.pause, timeout: 2)) != nil { paused.signal() }
         }
         guard paused.wait(timeout: .now() + 2.5) == .success else {
             playbackLog.notice("Couldn’t pause the receiver before system sleep.")
@@ -46,7 +46,7 @@ extension Library {
         guard let device = renderer else { return }
         sleepResumeTask = Task { [weak self] in
             for _ in 0..<10 {
-                if (try? await device.call("GetTransportInfo", timeout: 2)) != nil { break }
+                if (try? await device.call(.getTransportInfo, timeout: 2)) != nil { break }
                 guard let self else { return }
                 try? await self.appClock.sleep(for: .seconds(2))
             }
@@ -257,15 +257,15 @@ extension Library {
 
     func sendDLNACommand(token: PlaybackToken, commandToken: PlaybackToken, action: OutputCommandAction) {
         guard let device = renderer else { return }
-        let (name, fields): (String, [(String, String)]) = switch action {
-        case .pause: ("Pause", [])
-        case .play: ("Play", [("Speed", "1")])
-        case .seek(let target): ("Seek", [("Unit", "REL_TIME"), ("Target", dlnaClock(target))])
+        let (action, fields): (DLNAAction, [(String, String)]) = switch action {
+        case .pause: (.pause, [])
+        case .play: (.play, [("Speed", "1")])
+        case .seek(let target): (.seek, [("Unit", "REL_TIME"), ("Target", dlnaClock(target))])
         }
         Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.dlna.control(name, fields: fields, on: device)
+                try await self.dlna.control(action, fields: fields, on: device)
                 self.dispatch(.commandSucceeded(token: token, commandToken: commandToken))
             } catch {
                 self.dispatch(.commandFailed(token: token, commandToken: commandToken, message: error.localizedDescription))

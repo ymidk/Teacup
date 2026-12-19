@@ -55,6 +55,50 @@ for script in build.sh scripts/test.sh; do
   fi
 done
 
+# 6. No test-only state backdoors in Sources/ (only the @main entry-point guard and Library.defaultAudioOutputEnabled may reference TEACUP_TEST)
+if matches="$(grep -rn 'ForTesting\b' Sources/ || true)" && [[ -n "$matches" ]]; then
+  printf '%s\n' "$matches" >&2
+  fail "Found *ForTesting helper in Sources/; test through public interfaces or inject dependencies."
+fi
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+cond_re = re.compile(r'^\s*#(if|elseif)\b.*\bTEACUP_TEST\b')
+allowed_library_block = [
+    "#if TEACUP_TEST",
+    "static let defaultAudioOutputEnabled = false",
+    "#else",
+    "static let defaultAudioOutputEnabled = true",
+    "#endif",
+]
+errors = []
+
+for path in sorted(pathlib.Path("Sources").rglob("*.swift")):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for idx, line in enumerate(lines):
+        if not cond_re.match(line):
+            continue
+        rel = path.as_posix()
+        stripped = line.strip()
+        if rel == "Sources/Teacup.swift" and stripped == "#if !TEACUP_TEST":
+            rest = [l.strip() for l in lines[idx + 1:] if l.strip()]
+            if rest and rest[0].startswith("@main struct TeacupApp"):
+                continue
+        if rel == "Sources/Library.swift":
+            block = [l.strip() for l in lines[idx : idx + 5]]
+            if block == allowed_library_block:
+                continue
+        errors.append(f"{rel}:{idx + 1}: {line}")
+
+if errors:
+    for err in errors:
+        print(err, file=sys.stderr)
+    sys.exit(1)
+PY
+then
+  fail "Unexpected TEACUP_TEST conditional in Sources/; prefer dependency injection."
+fi
+
 if [[ "$failed" -ne 0 ]]; then
   exit 1
 fi

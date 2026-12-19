@@ -46,9 +46,21 @@ struct Track: Codable, Identifiable, Sendable {
     var replayGain: ReplayGain? = nil
     var track: Int? = nil
 
+    enum Source: Equatable, Hashable, Sendable {
+        case remote(id: String)
+        case local(URL)
+    }
+
+    var source: Source {
+        if id.hasPrefix("file:"), let url = URL(string: id) { return .local(url) }
+        return .remote(id: id)
+    }
+
+    var isLocal: Bool { if case .local = source { true } else { false } }
+    var isRemote: Bool { !isLocal }
+
     var localURL: URL? {
-        guard id.hasPrefix("file:") else { return nil }
-        return URL(string: id)
+        if case .local(let url) = source { url } else { nil }
     }
 
     var creditedArtists: [CreditedArtist] {
