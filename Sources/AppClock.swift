@@ -1,5 +1,4 @@
 import Foundation
-import SwiftUI
 
 /// Injectable monotonic clock abstraction. Production uses `ContinuousClock`; tests inject `TestClock`.
 protocol AppClock: Sendable {
@@ -21,17 +20,6 @@ extension ContinuousClock: AppClock {
 
     func sleep(for duration: Duration) async throws {
         try await sleep(for: duration, tolerance: nil)
-    }
-}
-
-private struct AppClockKey: EnvironmentKey {
-    static let defaultValue: any AppClock = ContinuousClock()
-}
-
-extension EnvironmentValues {
-    var appClock: any AppClock {
-        get { self[AppClockKey.self] }
-        set { self[AppClockKey.self] = newValue }
     }
 }
 

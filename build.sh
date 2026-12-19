@@ -17,7 +17,7 @@ if [[ "$mode" == release ]]; then architectures=(arm64 x86_64); else architectur
 binaries=()
 for arch in "${architectures[@]}"; do
   binary="$build_dir/Teacup-$arch"
-  xcrun swiftc -swift-version 6 $optimization -parse-as-library -target "$arch-apple-macosx14.0" \
+  xcrun swiftc -swift-version 6 -warnings-as-errors $optimization -parse-as-library -target "$arch-apple-macosx14.0" \
     -module-cache-path "$build_dir/modules-$arch" -module-name Teacup Sources/*.swift -o "$binary"
   binaries+=("$binary")
 done

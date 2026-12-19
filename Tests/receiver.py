@@ -321,6 +321,18 @@ class Fixture(BaseHTTPRequestHandler):
     genre_requests = 0
     scrobbles = []
 
+    def do_HEAD(self):
+        parsed = urlsplit(self.path)
+        endpoint = parsed.path
+        qs = parse_qs(parsed.query)
+        if endpoint == "/rest/stream.view" and qs.get("id", [""])[0] == "broken-fixture":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+        self.send_error(404)
+
     def do_GET(self):
         parsed = urlsplit(self.path)
         parts = parsed.path.strip("/").split("/")
@@ -363,7 +375,10 @@ class Fixture(BaseHTTPRequestHandler):
             endpoint = self.path.split("?", 1)[0]
             qs = parse_qs(parsed.query)
             if endpoint == "/rest/stream.view" and qs.get("id", [""])[0] == "broken-fixture":
-                self.send_error(404)
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
                 return
             if endpoint == "/rest/scrobble.view":
                 type(self).scrobbles.append(self.path.split("?", 1)[1])

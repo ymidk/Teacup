@@ -1,0 +1,61 @@
+#!/bin/bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")/.."
+
+failed=0
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  failed=1
+}
+
+# 1. No @unchecked Sendable anywhere in Sources/
+if matches="$(grep -rn '@unchecked[[:space:]]\+Sendable' Sources/ || true)" && [[ -n "$matches" ]]; then
+  printf '%s\n' "$matches" >&2
+  fail "Found @unchecked Sendable in Sources/; use actor isolation or lock-protected state instead."
+fi
+
+# 2. All UserDefaults access must go through Sources/Settings.swift
+if matches="$(grep -rn '\bUserDefaults\b' Sources/ --exclude='Settings.swift' || true)" && [[ -n "$matches" ]]; then
+  printf '%s\n' "$matches" >&2
+  fail "Direct UserDefaults access outside Sources/Settings.swift."
+fi
+
+# 3. @AppStorage keys must use typed Settings.Key constants, never raw string literals
+if matches="$(grep -rn '@AppStorage([[:space:]]*"' Sources/ || true)" && [[ -n "$matches" ]]; then
+  printf '%s\n' "$matches" >&2
+  fail "Found raw string literal in @AppStorage; declare the key in Settings.Key."
+fi
+
+# 4. Headless core domain & transport files must not import UI, media-player, or Combine frameworks
+headless_files=(
+  Sources/AppClock.swift
+  Sources/DLNA.swift
+  Sources/DLNAPlaybackSession.swift
+  Sources/Lyrics.swift
+  Sources/Playback.swift
+  Sources/PlaybackDiagnostics.swift
+  Sources/PlaybackQueue.swift
+  Sources/Recommendations.swift
+  Sources/Releases.swift
+  Sources/Scrobbling.swift
+  Sources/Settings.swift
+)
+for file in "${headless_files[@]}"; do
+  if matches="$(grep -En '^[[:space:]]*(@preconcurrency[[:space:]]+)?import[[:space:]]+(SwiftUI|AppKit|AVFoundation|AVKit|MediaPlayer|Combine)\b' "$file" || true)" && [[ -n "$matches" ]]; then
+    printf '%s:%s\n' "$file" "$matches" >&2
+    fail "$file must remain free of UI/audio/Combine framework imports."
+  fi
+done
+
+# 5. Keep compiler warnings fatal in build and test scripts
+for script in build.sh scripts/test.sh; do
+  if ! grep -q -- '-warnings-as-errors' "$script"; then
+    fail "$script must pass -warnings-as-errors to swiftc."
+  fi
+done
+
+if [[ "$failed" -ne 0 ]]; then
+  exit 1
+fi
+printf 'Architectural guardrails passed.\n'

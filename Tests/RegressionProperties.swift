@@ -1485,7 +1485,6 @@ private struct ToggleFlickerCase: Sendable, CustomStringConvertible {
             return .soap("Stop", fields: [])
         case "GetTransportInfo":
             let reported = state.withLock { st -> String in
-                st.pollsSeen += 1
                 if st.staleRemaining > 0 {
                     st.staleRemaining -= 1
                     return st.staleState
@@ -1494,7 +1493,10 @@ private struct ToggleFlickerCase: Sendable, CustomStringConvertible {
             }
             return .soap("GetTransportInfo", fields: [("CurrentTransportState", reported)])
         case "GetPositionInfo":
-            let uri = state.withLock { $0.uri }
+            let uri = state.withLock { st -> String in
+                st.pollsSeen += 1
+                return st.uri
+            }
             return .soap("GetPositionInfo", fields: [("TrackURI", uri), ("RelTime", "00:00:01"), ("TrackDuration", "00:01:00")])
         default:
             return .soap(action, fields: [])
@@ -1573,24 +1575,30 @@ private struct ToggleFlickerCase: Sendable, CustomStringConvertible {
         try require(cmdFinished, "Toggle command did not finish.")
 
         if c.commandSucceeds {
+            @MainActor func lastSampledAt(_ lib: Library) -> ContinuousClock.Instant? {
+                if case .active(let session) = lib.playback.phase { session.polling?.lastPositionSample } else { nil }
+            }
             // 2. Trigger stale poll(s) inside the 3s settling window — playing MUST NOT flicker back!
             let basePolls = state.withLock { $0.pollsSeen }
+            let sampleBeforeStale = lastSampledAt(library)
             // Advance to next poll inside the 3s settling window (1s for Pause; 1.5s for Play).
             await clock.advance(by: targetPlaying ? .milliseconds(1500) : .seconds(1))
-            let gotStale = try await waitUntil(timeout: .seconds(1)) { state.withLock { $0.pollsSeen > basePolls } }
+            let gotStale = try await waitUntil(timeout: .seconds(2)) {
+                state.withLock { $0.pollsSeen > basePolls } && lastSampledAt(library) != sampleBeforeStale
+            }
             try require(gotStale, "Expected stale poll inside 3s settling window.")
-            for _ in 0..<4 { await Task.yield() }
             try require(library.playing == targetPlaying,
                         "Stale poll (\(staleTransport)) flickered playing back to \(library.playing)!")
 
             // Step virtual clock until confirming poll clears expectedTransportState.
             for _ in 0..<6 where library.expectedTransportState != nil {
                 let before = state.withLock { $0.pollsSeen }
+                let sampleBefore = lastSampledAt(library)
                 await clock.advance(by: targetPlaying ? .seconds(1) : .seconds(3))
-                _ = try await waitUntil(timeout: .seconds(1)) {
-                    library.expectedTransportState == nil || state.withLock { $0.pollsSeen > before }
+                _ = try await waitUntil(timeout: .seconds(2)) {
+                    library.expectedTransportState == nil
+                        || (state.withLock { $0.pollsSeen > before } && lastSampledAt(library) != sampleBefore)
                 }
-                for _ in 0..<4 { await Task.yield() }
             }
             try require(library.expectedTransportState == nil && library.playing == targetPlaying,
                         "Expected settled playing=\(targetPlaying), got \(library.playing) (expectedTransportState=\(String(describing: library.expectedTransportState)))")

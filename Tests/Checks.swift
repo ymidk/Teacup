@@ -1305,7 +1305,12 @@ func release(_ origin: URL, route: String) async throws {
     }
 
     @MainActor static func macPlaybackRetryCheck(_ origin: URL) async throws {
-        let library = Library()
+        let suiteName = "local.teacup.mac-retry.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw CheckFailure("No fixture preferences available.")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let library = Library(settings: Settings(defaults: defaults))
         library.selectOutput(nil)
         library.server = try Server(address: origin.absoluteString, username: "tester", password: "fixture-password",
                                     allowLocalHTTP: true)
@@ -1313,7 +1318,7 @@ func release(_ origin: URL, route: String) async throws {
         guard let failedItem = library.macAudioPlayer.currentItem else { throw CheckFailure("Missing Mac audio item.") }
         _ = try await waitUntil(timeout: .seconds(10)) { library.notice != nil }
         try require(failedItem.status == .failed && !library.playing && library.notice != nil,
-                    "An unreadable Mac stream must visibly stop with a playback warning.")
+                    "An unreadable Mac stream must visibly stop with a playback warning (status=\(failedItem.status.rawValue), error=\(String(describing: failedItem.error)), playing=\(library.playing), notice=\(String(describing: library.notice))).")
         library.toggle()
         try require(library.macAudioPlayer.currentItem != nil && library.macAudioPlayer.currentItem !== failedItem,
                     "Play after failure must create a fresh audio item.")
