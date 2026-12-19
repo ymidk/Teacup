@@ -370,8 +370,8 @@ struct AirPlayPicker: NSViewRepresentable {
     @AppStorage(Settings.Key.expandedPlayerQueue) private var showsQueueButton = true
     @AppStorage(Settings.Key.expandedPlayerOutput) private var showsOutput = true
     @AppStorage(Settings.Key.expandedPlayerArtwork) private var showsArtworkBackdrop = true
-    @AppStorage(Settings.Key.expandedPlayerPanel) private var panelRaw = Panel.lyrics.rawValue
-    private var panel: Panel { Panel(rawValue: panelRaw) ?? .lyrics }
+    @AppStorage(Settings.Key.expandedPlayerPanel) private var panelRaw = ExpandedPlayerPanel.lyrics.rawValue
+    private var panel: ExpandedPlayerPanel { ExpandedPlayerPanel(rawValue: panelRaw) ?? .lyrics }
     @State private var lyricsResult: LyricsCatalog.Result?
     @State private var loading = false
     @State private var lyricsError = false
@@ -380,7 +380,6 @@ struct AirPlayPicker: NSViewRepresentable {
     @State private var choosingPlaylist = false
     @State private var playlistFeedback: String?
 
-    private enum Panel: String { case controls, lyrics, queue, equalizer }
     private struct LyricsRequest: Equatable { let songID: String?; let retry: Int }
 
     var body: some View {
@@ -539,9 +538,9 @@ struct AirPlayPicker: NSViewRepresentable {
         SymbolButton(symbol: symbol, label: label, active: active, tooltip: .bottom, action: action)
     }
 
-    private func toggle(_ selection: Panel) {
+    private func toggle(_ selection: ExpandedPlayerPanel) {
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
-            panelRaw = (panel == selection ? Panel.controls : selection).rawValue
+            panelRaw = (panel == selection ? ExpandedPlayerPanel.controls : selection).rawValue
         }
     }
 

@@ -374,11 +374,28 @@ class Fixture(BaseHTTPRequestHandler):
             response = {"status": "ok", "version": "1.16.1", "type": "fixture"}
             endpoint = self.path.split("?", 1)[0]
             qs = parse_qs(parsed.query)
-            if endpoint == "/rest/stream.view" and qs.get("id", [""])[0] == "broken-fixture":
-                self.send_response(404)
-                self.send_header("Content-Length", "0")
-                self.send_header("Connection", "close")
-                self.end_headers()
+            if endpoint == "/rest/stream.view":
+                if qs.get("id", [""])[0] == "broken-fixture":
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                else:
+                    data = Path(".build/tests/fixture.flac").read_bytes()
+                    rng = self.headers.get("Range")
+                    if rng and rng.startswith("bytes="):
+                        start_s, end_s = rng[6:].split("-", 1)
+                        start = int(start_s) if start_s else 0
+                        end = min(int(end_s) if end_s else len(data) - 1, len(data) - 1)
+                        chunk = data[start : end + 1]
+                        self.send_response(206)
+                        self.send_header("Content-Type", "audio/flac")
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                        self.send_header("Content-Length", str(len(chunk)))
+                        self.end_headers()
+                        self.wfile.write(chunk)
+                    else:
+                        self.reply(data, "audio/flac")
                 return
             if endpoint == "/rest/scrobble.view":
                 type(self).scrobbles.append(self.path.split("?", 1)[1])

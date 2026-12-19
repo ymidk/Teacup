@@ -1086,7 +1086,8 @@ private enum DeferredReqStep: Sendable, CustomStringConvertible {
         library.toggle()
 
         // Simulate an in-flight receiver queue update / command deferring user requests.
-        let syncToken = library.beginDeferredSyncForTesting()
+        let syncToken = library.playback.allocateToken()
+        library.dispatch(.beginSyncNext(commandToken: syncToken))
         try require(library.canRequestPlayback, "canRequestPlayback must stay true while deferringPlaybackRequests is true")
 
         var expectedTargetTrackTitle: String?
@@ -1115,7 +1116,7 @@ private enum DeferredReqStep: Sendable, CustomStringConvertible {
             try require(library.pendingPlaybackRequest != nil, "Deferred request must be captured in pendingPlaybackRequest")
         }
 
-        library.finishDeferredSyncForTesting(syncToken)
+        library.dispatch(.finishSyncNext(commandToken: syncToken))
         try require(!library.deferringPlaybackRequests && !library.outputBusy && library.pendingPlaybackRequest == nil,
                     "finishDeferredReceiverCommand must clear deferral flags and consume pending request")
         if let expectedTargetTrackTitle {
