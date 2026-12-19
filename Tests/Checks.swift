@@ -271,6 +271,8 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("synchronousCachesCheck") { try await synchronousCachesCheck(origin) },
             CheckCase("connectionKeyboardCheck") { try connectionKeyboardCheck() },
             CheckCase("observableIsolationCheck") { try observableIsolationCheck() },
+            CheckCase(parallel: "pageStateChecks") { try pageStateChecks() },
+            CheckCase(parallel: "homePageConcurrentRefreshCheck") { try await homePageConcurrentRefreshCheck() },
             CheckCase(parallel: "artistDirectoryUnitAndPropertyChecks") { try artistDirectoryUnitAndPropertyChecks() },
             CheckCase(parallel: "sliderFocusVisualCheck") { try sliderFocusVisualCheck() },
             CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
@@ -2995,6 +2997,176 @@ func release(_ origin: URL, route: String) async throws {
         try require(!incomplete.isScanning && incomplete.isIncomplete && incomplete.progress == nil,
                     "Idle incomplete phase must not report scanning or progress.")
         print("Fine-grained @Observable store isolation and phase enums passed.")
+    }
+
+    static func pageStateChecks() throws {
+        // 1. LoadPhase mutual exclusion across initial load, cached refresh, loaded, and failure states.
+        let initial: LoadPhase<[Int]> = .loading(cached: nil)
+        try require(initial.isInitialLoading && initial.isBusy && !initial.hasLoaded && initial.value == nil && initial.failureMessage == nil,
+                    "Initial loading phase mismatch.")
+        let refreshing: LoadPhase<[Int]> = .loading(cached: [1, 2])
+        try require(!refreshing.isInitialLoading && refreshing.isBusy && !refreshing.hasLoaded && refreshing.value == [1, 2],
+                    "Cached refresh loading phase mismatch.")
+        let loaded: LoadPhase<[Int]> = .loaded([1, 2, 3])
+        try require(!loaded.isInitialLoading && !loaded.isBusy && loaded.hasLoaded && loaded.value == [1, 2, 3] && loaded.failureMessage == nil,
+                    "Loaded phase mismatch.")
+        let failed: LoadPhase<[Int]> = .failed("offline", cached: [1, 2])
+        try require(!failed.isInitialLoading && !failed.isBusy && !failed.hasLoaded && failed.value == [1, 2] && failed.failureMessage == "offline",
+                    "Failed phase must preserve cached data alongside error message.")
+
+        // 2. PaginatedPage deduplicates items and advances offset/hasMore accurately.
+        let t1 = Track(id: "p1", title: "One")
+        let t2 = Track(id: "p2", title: "Two")
+        let t3 = Track(id: "p3", title: "Three")
+        var page = PaginatedPage<Track>()
+        page.append([t1, t2], batchSize: 2)
+        try require(page.items.map(\.id) == ["p1", "p2"] && page.offset == 2 && page.hasMore,
+                    "Full batch must advance offset and keep hasMore true.")
+        page.append([t2, t3], batchSize: 2)
+        try require(page.items.map(\.id) == ["p1", "p2", "p3"] && page.offset == 4 && page.hasMore,
+                    "PaginatedPage must deduplicate overlapping rows.")
+        page.append([], batchSize: 2)
+        try require(!page.hasMore, "Short batch must clear hasMore.")
+        page.reset()
+        try require(page.items.isEmpty && page.offset == 0 && !page.hasMore && !page.isLoadingMore,
+                    "Reset must clear all pagination fields.")
+
+        // 3. SearchPhase prevents stale empty states while searching or after query changes.
+        try require(!SearchPhase.idle.hasEmptyResults(for: "tea") && !SearchPhase.idle.isSearching,
+                    "Idle search phase mismatch.")
+        let searching = SearchPhase.searching(query: "tea", previous: SearchResults(songs: [t1]))
+        try require(searching.isSearching && searching.results.songs.count == 1 && !searching.hasEmptyResults(for: "tea"),
+                    "Searching phase must keep previous results and never show empty state.")
+        let emptyLoaded = SearchPhase.loaded(query: "tea", results: SearchResults())
+        try require(emptyLoaded.hasEmptyResults(for: "tea") && !emptyLoaded.hasEmptyResults(for: "coffee"),
+                    "Empty state must match only the settled query.")
+        let failedSearch = SearchPhase.failed(query: "tea", message: "timeout", previous: SearchResults(songs: [t1]))
+        try require(failedSearch.failureMessage == "timeout" && !failedSearch.hasEmptyResults(for: "tea") && failedSearch.results.songs.count == 1,
+                    "Failed search phase mismatch.")
+        print("Typed page load, pagination, and search state checks passed.")
+    }
+
+    @MainActor
+    static func homePageConcurrentRefreshCheck() async throws {
+        guard let a1 = Album(stubFrom: Track(id: "t1", title: "One", album: "First", albumId: "a1")),
+              let a2 = Album(stubFrom: Track(id: "t2", title: "Two", album: "Second", albumId: "a2")),
+              let a3 = Album(stubFrom: Track(id: "t3", title: "Three", album: "Third", albumId: "a3")),
+              let n1 = Album(stubFrom: Track(id: "tn1", title: "N1", album: "Newest 1", albumId: "n1")),
+              let n2 = Album(stubFrom: Track(id: "tn2", title: "N2", album: "Newest 2", albumId: "n2"))
+        else { throw CheckFailure("Expected stub albums for HomePage concurrent refresh check.") }
+        let p1 = MusicPlaylist(id: "pl1", name: "Morning", owner: nil)
+        let p2 = MusicPlaylist(id: "pl2", name: "Evening", owner: nil)
+        let p3 = MusicPlaylist(id: "pl3", name: "Night", owner: nil)
+
+        @MainActor final class StateBox {
+            var phase: LoadPhase<HomePageData>
+            var resumePending: CheckedContinuation<Void, Never>?
+            var pendingStarted: CheckedContinuation<Void, Never>?
+
+            init(_ phase: LoadPhase<HomePageData>) { self.phase = phase }
+
+            func suspendUntilReleased() async {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    pendingStarted?.resume()
+                    pendingStarted = nil
+                    resumePending = cont
+                }
+            }
+
+            func waitUntilSuspended() async {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    if resumePending != nil {
+                        cont.resume()
+                    } else {
+                        pendingStarted = cont
+                    }
+                }
+            }
+
+            func release() {
+                resumePending?.resume()
+                resumePending = nil
+            }
+        }
+
+        let box = StateBox(.loaded(HomePageData(
+            recentAlbums: [a1],
+            newestAlbums: [n1],
+            playlists: [p1],
+            playlistFailed: false,
+            loadedHistorySignature: ["t1"],
+            loadedPlaylistRevision: 1
+        )))
+
+        // 1. Overlapping history refresh and playlist save must preserve both updates.
+        let historyTask = Task { @MainActor in
+            await box.suspendUntilReleased()
+            box.phase.applyRecentAlbums([a2], signature: ["t2"])
+        }
+        await box.waitUntilSuspended()
+        let playlistTask = Task { @MainActor in
+            box.phase.applyPlaylists([p1, p2], revision: 2)
+        }
+        await playlistTask.value
+        box.release()
+        await historyTask.value
+
+        guard let afterHistoryAndPlaylist = box.phase.value else {
+            throw CheckFailure("Expected loaded HomePageData after overlapping updates.")
+        }
+        try require(afterHistoryAndPlaylist.recentAlbums == [a2] && afterHistoryAndPlaylist.loadedHistorySignature == ["t2"],
+                    "History update must be applied.")
+        try require(afterHistoryAndPlaylist.playlists == [p1, p2] && afterHistoryAndPlaylist.loadedPlaylistRevision == 2,
+                    "Overlapping history refresh must not overwrite concurrent playlist update.")
+
+        // 2. Overlapping 60-second Recently Added refresh and history refresh must preserve both.
+        let newestTask = Task { @MainActor in
+            await box.suspendUntilReleased()
+            _ = box.phase.applyNewestAlbumsRefresh([n2])
+        }
+        await box.waitUntilSuspended()
+        box.phase.applyRecentAlbums([a3], signature: ["t3"])
+        box.release()
+        await newestTask.value
+
+        guard let afterNewestAndHistory = box.phase.value else {
+            throw CheckFailure("Expected loaded HomePageData after timer refresh.")
+        }
+        try require(afterNewestAndHistory.newestAlbums == [n2], "Timer refresh must update newestAlbums.")
+        try require(afterNewestAndHistory.recentAlbums == [a3] && afterNewestAndHistory.loadedHistorySignature == ["t3"],
+                    "Timer refresh must not overwrite concurrent history update.")
+        try require(afterNewestAndHistory.playlists == [p1, p2] && afterNewestAndHistory.loadedPlaylistRevision == 2,
+                    "Timer refresh must preserve existing playlists.")
+
+        // 3. In-flight Retry (.loading) must not be clobbered by a completing timer refresh or failure.
+        let beforeRetry = box.phase.value
+        box.phase = .loading(cached: beforeRetry)
+        let appliedWhileLoading = box.phase.applyNewestAlbumsRefresh([n1])
+        try require(!appliedWhileLoading && box.phase.isBusy,
+                    "Timer refresh must not overwrite an active .loading retry.")
+        box.phase.applyNewestAlbumsFailure("timeout")
+        try require(box.phase.isBusy, "Timer failure must not overwrite an active .loading retry.")
+
+        // 4. Concurrent playlist update finishing during loadInitial must survive applyInitialLoad.
+        box.phase.applyPlaylists([p1, p2, p3], revision: 3)
+        try require(box.phase.isBusy, "Background playlist update must preserve .loading phase.")
+        box.phase.applyInitialLoad(
+            recentAlbums: [a3],
+            newestAlbums: [n2],
+            newestError: nil,
+            playlists: [p1, p2],
+            playlistsFailed: false,
+            startedHistorySignature: ["t3"],
+            currentHistorySignature: ["t3"],
+            startedPlaylistRevision: 2,
+            existingBeforeLoad: beforeRetry
+        )
+        guard let afterInitial = box.phase.value else {
+            throw CheckFailure("Expected loaded HomePageData after applyInitialLoad.")
+        }
+        try require(box.phase.hasLoaded && afterInitial.playlists == [p1, p2, p3] && afterInitial.loadedPlaylistRevision == 3,
+                    "Initial load must preserve newer playlist update that completed while loading.")
+        print("Home page concurrent refresh checks passed.")
     }
 }
 
