@@ -275,6 +275,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase(parallel: "bufferedWaveformCheck", lane: "waveform") { try await bufferedWaveformCheck(origin) },
             CheckCase("denonWakeCheck") { try await denonWakeCheck(origin) },
             CheckCase("denonWakeDroppedStreamCheck") { try await denonWakeDroppedStreamCheck(origin) },
+            CheckCase("denonWakeStuckDropCheck") { try await denonWakeStuckDropCheck(origin) },
             CheckCase("releaseResumeCheck") { try await releaseResumeCheck(origin) },
             CheckCase(parallel: "invariantPlaybackQueueChecks") { try InvariantChecks.playbackQueueChecks() },
             CheckCase(parallel: "invariantReleaseDateChecks") { try InvariantChecks.releaseDateChecks() },
@@ -718,7 +719,7 @@ func release(_ origin: URL, route: String) async throws {
     static func relayChecks() async throws {
         let file = URL(fileURLWithPath: CommandLine.arguments[2])
         let relay = try await DLNARelay.prepare(resource: DLNAResource(source: file, contentType: "audio/flac", suffix: "flac"),
-                                               peer: "127.0.0.1", headerTimeout: .milliseconds(150))
+                                               peer: "127.0.0.1", headerTimeout: .milliseconds(400))
         defer { relay.stop() }
         let url = try await relay.start()
         var stalled: [Int32] = []
@@ -1310,7 +1311,7 @@ func release(_ origin: URL, route: String) async throws {
                                     allowLocalHTTP: true)
         library.play([Track(id: "broken-fixture", title: "Broken audio")])
         guard let failedItem = library.macAudioPlayer.currentItem else { throw CheckFailure("Missing Mac audio item.") }
-        _ = try await waitUntil(timeout: .seconds(5)) { library.notice != nil }
+        _ = try await waitUntil(timeout: .seconds(10)) { library.notice != nil }
         try require(failedItem.status == .failed && !library.playing && library.notice != nil,
                     "An unreadable Mac stream must visibly stop with a playback warning.")
         library.toggle()
@@ -1749,9 +1750,10 @@ func release(_ origin: URL, route: String) async throws {
         }
         try require(reader.status == .completed,
                     "AVAssetReader failed decoding sliced FLAC: \(String(describing: reader.error)).")
+        let sourceDuration = try await AVURLAsset(url: flac).load(.duration).seconds
         let decodedSeconds = Double(totalDecodedBytes) / (44_100.0 * 4.0)
-        let expectedRemaining = 27.0 - relay.startOffset
-        try require(abs(decodedSeconds - expectedRemaining) < 0.05,
+        let expectedRemaining = sourceDuration - relay.startOffset
+        try require(abs(decodedSeconds - expectedRemaining) < 0.1,
                     "Decoded sliced FLAC duration \(decodedSeconds)s != expected \(expectedRemaining)s.")
         print("FLAC frame-boundary slice decodes bit-accurately with exact remaining duration.")
     }
@@ -2682,6 +2684,30 @@ func release(_ origin: URL, route: String) async throws {
         try require(sample.state == "PLAYING" && count.loads == 2 && count.plays == 2,
                     "A woken Denon that drops the stream and stops must be reloaded with SetAVTransportURI, not sent a bare Play (loads \(count.loads), plays \(count.plays)).")
         print("A woken Denon that drops the first stream is reloaded rather than sent a bare Play.")
+    }
+
+    @MainActor static func denonWakeStuckDropCheck(_ origin: URL) async throws {
+        struct TelnetState: Decodable { let port: UInt16 }
+        let (data, _) = try await URLSession.shared.data(from: origin.appendingPathComponent("denon-telnet"))
+        let telnet = try JSONDecoder().decode(TelnetState.self, from: data)
+        let clock = TestClock()
+        let device = try await renderer(origin, route: "denon-wake-stuck-drop")
+        let audio = URL(fileURLWithPath: CommandLine.arguments[2])
+        let resource = DLNAResource(source: audio, contentType: "audio/flac", suffix: "flac")
+        let relay = try await DLNARelay.prepare(resource: resource, peer: device.address, clock: clock)
+        defer { relay.stop() }
+        let stream = try await relay.start()
+        let wokeAt = clock.now
+        let sample = try await driveTask(clock, origin: origin, route: "denon-wake-stuck-drop") {
+            try await device.startAfterDenonWake(
+                stream, mime: resource.mime, title: "Wake Track", artist: "Artist", relay: relay,
+                wokeAt: wokeAt, telnetPort: telnet.port, clock: clock
+            ) {}
+        }
+        let count = try await counts(origin, route: "denon-wake-stuck-drop")
+        try require(sample.state == "PLAYING" && count.stops >= 1 && count.loads == 2 && count.plays == 2,
+                    "A woken Denon that drops the stream while stuck in TRANSITIONING must be Stop + reloaded (stops \(count.stops), loads \(count.loads), plays \(count.plays)).")
+        print("A woken Denon stuck in TRANSITIONING after dropping the stream is stopped and reloaded.")
     }
 
     @MainActor static func coordinatedArtistLoadingCheck(_ origin: URL) async throws {

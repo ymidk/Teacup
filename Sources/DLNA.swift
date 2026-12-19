@@ -605,7 +605,10 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             playbackLog.notice("Denon main zone and network input ready \(elapsed, format: .fixed(precision: 1), privacy: .public)s after wake.")
         }
 
-        func submit(_ recovery: DLNAPlaybackSample.StartRecovery = .loadAndPlay) async throws -> Bool {
+        func submit(_ recovery: DLNAPlaybackSample.StartRecovery = .loadAndPlay, stopFirst: Bool = false) async throws -> Bool {
+            if stopFirst {
+                _ = try? await command("Stop", [])
+            }
             if recovery == .loadAndPlay {
                 guard try await command("SetAVTransportURI", fields) else { return false }
             }
@@ -619,8 +622,8 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
         var lastSubmit = clock.now
         var retries = 0
         var triedPlayOnly = false
-        let retryCutoff = max(firstSubmitted.advanced(by: .seconds(16)), wokeAt.advanced(by: .seconds(22)))
-        let deadline = max(firstSubmitted.advanced(by: .seconds(24)), wokeAt.advanced(by: .seconds(34)))
+        let retryCutoff = max(firstSubmitted.advanced(by: .seconds(18)), wokeAt.advanced(by: .seconds(26)))
+        let deadline = max(firstSubmitted.advanced(by: .seconds(26)), wokeAt.advanced(by: .seconds(36)))
         var lastSample: DLNAPlaybackSample?
         while clock.now < deadline {
             try Task.checkCancellation()
@@ -643,32 +646,50 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
                 }
             }
             let now = clock.now
-            let waitBeforeRetry = lastSubmitSucceeded && relay.audioTransferStarted
-                ? retryInterval + .seconds(2) : retryInterval
+            let droppedTransfer = relay.hasDroppedAudioTransfer
+            let stuckThreshold = max(retryInterval + .seconds(2), .seconds(9))
+            let waitBeforeRetry = droppedTransfer
+                ? retryInterval
+                : (lastSubmitSucceeded && relay.audioTransferStarted ? retryInterval + .seconds(2) : retryInterval)
             if retries < 6, now < retryCutoff, now >= lastSubmit.advanced(by: waitBeforeRetry) {
                 var recovery: DLNAPlaybackSample.StartRecovery?
-                if let sample {
+                var reason = ""
+                if droppedTransfer {
+                    // The woken Denon fetched audio and dropped the HTTP connection without starting playback
+                    // (even if UPnP still reports TRANSITIONING or PLAYING at 0:00). Reset and reload.
+                    recovery = .loadAndPlay
+                    reason = "dropped audio transfer (state=\(sample?.state ?? "nil"))"
+                } else if let sample {
                     recovery = sample.startRecovery(for: stream)
-                    // A just-woken Denon can fetch the start of the audio, drop the connection, and sit STOPPED
-                    // with our URI. A bare Play never makes it fetch again, so reload the stream instead.
                     if recovery == .play, relay.audioTransferStarted || triedPlayOnly {
                         recovery = .loadAndPlay
                     }
-                } else if !lastSubmitSucceeded {
+                    if recovery != nil {
+                        reason = "state=\(sample.state ?? "nil")"
+                    } else if now >= lastSubmit.advanced(by: stuckThreshold) {
+                        // Still stuck in TRANSITIONING or frozen at 0:00 long after Play; reset and reload.
+                        recovery = .loadAndPlay
+                        reason = "stuck state=\(sample.state ?? "nil") pos=\(sample.position.map { String(format: "%.1f", $0) } ?? "nil")"
+                    }
+                } else if !lastSubmitSucceeded || now >= lastSubmit.advanced(by: stuckThreshold) {
                     recovery = .loadAndPlay
-                } else {
-                    recovery = nil
+                    reason = lastSubmitSucceeded ? "no transport reply" : "submit failed"
                 }
                 if let recovery {
                     retries += 1
-                    playbackLog.notice("Denon cold start retry \(retries, privacy: .public) (\(recovery == .play ? "Play" : "SetAVTransportURI + Play", privacy: .public)).")
+                    let needsStop = recovery == .loadAndPlay && (droppedTransfer || relay.audioTransferStarted)
+                    playbackLog.notice("Denon cold start retry \(retries, privacy: .public) (\(recovery == .play ? "Play" : "SetAVTransportURI + Play", privacy: .public), \(reason, privacy: .public)).")
                     if recovery == .play { triedPlayOnly = true }
-                    lastSubmitSucceeded = try await submit(recovery)
+                    lastSubmitSucceeded = try await submit(recovery, stopFirst: needsStop)
                     lastSubmit = clock.now
                 }
             }
             try await clock.sleep(for: .milliseconds(200))
         }
+        let summary = lastSample.map {
+            "state=\($0.state ?? "nil") pos=\($0.position.map { String(format: "%.1f", $0) } ?? "nil") match=\($0.belongs(to: stream))"
+        } ?? "no transport reply"
+        playbackLog.error("Denon cold start timed out (\(summary, privacy: .public), audioStarted=\(relay.audioTransferStarted, privacy: .public), dropped=\(relay.hasDroppedAudioTransfer, privacy: .public), retries=\(retries, privacy: .public)).")
         throw DLNAStartTimeout(receiver: name, sample: lastSample, stream: stream)
     }
 
@@ -694,13 +715,19 @@ struct DLNARenderer: Identifiable, Equatable, Sendable {
             started = try await waitForPlayback(stream, from: 0, alternateStartTime: alternateStart,
                                                 relay: activeRelay, window: .seconds(4), retryEarly: true, clock: clock)
         } catch let failure as DLNAStartTimeout {
-            guard let sample = failure.sample, sample.allowsStartRetry(for: stream) else { throw failure }
+            guard activeRelay.startOffset > 0 || (failure.sample?.allowsStartRetry(for: stream) == true) else { throw failure }
             try Task.checkCancellation()
-            playbackLog.notice("Retrying receiver startup with a fresh URL for the prepared audio.")
-            activeRelay = try relay.freshListener()
+            if activeRelay.startOffset > 0 {
+                playbackLog.notice("Sliced FLAC start timed out; retrying with full unsliced audio and Seek.")
+                activeRelay = try await relay.freshListener(resumeAt: 0)
+            } else {
+                playbackLog.notice("Retrying receiver startup with a fresh URL for the prepared audio.")
+                activeRelay = try relay.freshListener()
+            }
             stream = try await activeRelay.start()
+            let retryPreSeek = activeRelay.startOffset > 0 ? 0 : resumeAt
             preSeekAccepted = try await play(stream, mime: mime, title: title, artist: artist,
-                                             relay: activeRelay, preSeekTo: preSeekTarget)
+                                             relay: activeRelay, preSeekTo: retryPreSeek)
             let retryAlt: Double? = activeRelay.startOffset > 0
                 ? activeRelay.startOffset
                 : (preSeekAccepted ? resumeAt : nil)
@@ -1344,6 +1371,7 @@ final class DLNARelay: Sendable {
         var holds = 0
         var audioConnections = 0
         var droppedWhilePaused = false
+        var startupTransferDropped = false
         // The watchdog timers stop while the Mac sleeps, so receiver progress is timed on the same clock.
         var lastReceiverProgress: SuspendingClock.Instant?
         var loggedPrefetchWait = false
@@ -1384,6 +1412,10 @@ final class DLNARelay: Sendable {
     private let stallLimit: Duration
     private let state = OSAllocatedUnfairLock(initialState: State())
     var audioTransferStarted: Bool { state.withLock { $0.sentAudio } }
+    /// True when the receiver fetched audio bytes and then dropped the HTTP connection without pausing or stopping cleanly.
+    var hasDroppedAudioTransfer: Bool {
+        state.withLock { $0.sentAudio && $0.startupTransferDropped && $0.audioConnections == 0 }
+    }
     #if TEACUP_TEST
     var isStopped: Bool { state.withLock { $0.stopped } }
     var activeConnectionCount: Int { state.withLock { $0.connections.count } }
@@ -1617,6 +1649,7 @@ final class DLNARelay: Sendable {
         state.withLock { state in
             state.audioConnections += 1
             state.droppedWhilePaused = false
+            state.startupTransferDropped = false
         }
         defer { state.withLock { $0.audioConnections -= 1 } }
         var offset = bytes.start
@@ -1646,7 +1679,10 @@ final class DLNARelay: Sendable {
                 try await sendRaw(data, to: connection)
             } catch {
                 writeStartedLock.withLock { $0 = nil }
-                state.withLock { if $0.paused && !$0.stopped { $0.droppedWhilePaused = true } }
+                state.withLock {
+                    if $0.paused && !$0.stopped { $0.droppedWhilePaused = true }
+                    if !$0.paused && !$0.stopped && !$0.awaitingHandoff { $0.startupTransferDropped = true }
+                }
                 logSlowTransfer(.receiverWriteInterrupted, "write interrupted", from: writeStarted, to: .now, at: offset,
                                 lastLog: &lastSlowWrite, heldSince: hold)
                 throw error

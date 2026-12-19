@@ -195,17 +195,36 @@ import OSLog
 
                 let result: Started
                 if let wakeStarted, wakeStarted.duration(to: clock.now) < .seconds(25) {
-                    let started = try await device.startAfterDenonWake(
-                        stream, mime: resource.mime, title: entry.track.title,
-                        artist: entry.track.artist, relay: audio, wokeAt: wakeStarted, clock: clock
-                    ) { submitted = true }
-                    if audio.startOffset > 0 {
-                        let effectiveOffset = (started.position ?? 0) < max(1, audio.startOffset - 2)
-                            ? audio.startOffset : 0
-                        result = Started(sample: started, resumed: true, stream: stream, streamOffset: effectiveOffset)
-                    } else {
-                        let (sample, resumed) = try await device.resumePlayback(stream, from: started, at: resumeAt, clock: clock)
-                        result = Started(sample: sample, resumed: resumed, stream: stream)
+                    do {
+                        let started = try await device.startAfterDenonWake(
+                            stream, mime: resource.mime, title: entry.track.title,
+                            artist: entry.track.artist, relay: audio, wokeAt: wakeStarted, clock: clock
+                        ) { submitted = true }
+                        if audio.startOffset > 0 {
+                            let effectiveOffset = (started.position ?? 0) < max(1, audio.startOffset - 2)
+                                ? audio.startOffset : 0
+                            result = Started(sample: started, resumed: true, stream: stream, streamOffset: effectiveOffset)
+                        } else {
+                            let (sample, resumed) = try await device.resumePlayback(stream, from: started, at: resumeAt, clock: clock)
+                            result = Started(sample: sample, resumed: resumed, stream: stream)
+                        }
+                    } catch is DLNAStartTimeout where audio.startOffset > 0 {
+                        playbackLog.notice("Denon cold start with sliced FLAC timed out; retrying with full unsliced audio.")
+                        let fallbackRelay = try await audio.freshListener(resumeAt: 0)
+                        let fallbackStream = try await fallbackRelay.start()
+                        audio.stop()
+                        relay = fallbackRelay
+                        let confirmed = try await device.startPlayback(
+                            fallbackStream, mime: resource.mime, title: entry.track.title,
+                            artist: entry.track.artist, resumeAt: resumeAt, relay: fallbackRelay, clock: clock
+                        )
+                        if Task.isCancelled {
+                            if confirmed.relay !== fallbackRelay { confirmed.relay.stop() }
+                            throw CancellationError()
+                        }
+                        if confirmed.relay !== fallbackRelay { fallbackRelay.stop(); relay = confirmed.relay }
+                        result = Started(sample: confirmed.sample, resumed: confirmed.resumed,
+                                         stream: confirmed.stream, streamOffset: confirmed.streamOffset)
                     }
                 } else {
                     submitted = true
