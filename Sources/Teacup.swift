@@ -47,14 +47,14 @@ import UniformTypeIdentifiers
 #if !TEACUP_TEST
 
 @main struct TeacupApp: App {
-    @StateObject private var library: Library
+    @State private var library: Library
     private let systemNowPlaying: SystemNowPlaying
     private let textInputObserver: TextInputResponderObserver
 
     init() {
         SavedServer.migrateDefaultsIfNeeded()
         let library = Library(settings: .standard, persistsCheckpoint: true)
-        _library = StateObject(wrappedValue: library)
+        _library = State(initialValue: library)
         systemNowPlaying = SystemNowPlaying(library: library)
         textInputObserver = TextInputResponderObserver { [weak library] active in
             if let library, library.textInputActive != active {

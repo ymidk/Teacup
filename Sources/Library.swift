@@ -1,27 +1,10 @@
 import AppKit
 @preconcurrency import AVFoundation
+import Observation
 import OSLog
 import SwiftUI
 
-@MainActor final class PlaybackPosition: ObservableObject {
-    @Published var seconds = 0.0
-    private var indicatorClock = PlayingIndicatorClock()
-    private var indicatorAdvancing = false
-    var liveIndicator: (@MainActor () -> (position: Double, advancing: Bool)?)?
-
-    func syncIndicator(to position: Double, at instant: ContinuousClock.Instant = .now,
-                       advancing: Bool, easing: Bool) {
-        indicatorAdvancing = advancing
-        indicatorClock.sync(to: position, at: instant, easing: easing, advancing: advancing)
-    }
-
-    func indicatorSample(at now: ContinuousClock.Instant = .now) -> (position: Double, advancing: Bool) {
-        if let live = liveIndicator?() { return live }
-        return (indicatorClock.position(at: now), indicatorAdvancing)
-    }
-}
-
-@MainActor final class Library: ObservableObject {
+@MainActor @Observable final class Library {
     enum MacTransition: String, CaseIterable, Identifiable {
         case standard = "Standard", gapless = "Gapless", crossfade = "Crossfade"
         var id: Self { self }
@@ -73,26 +56,36 @@ import SwiftUI
         }
     }
 
-    @Published private(set) var route = Route.page(.home)
-    @Published private(set) var recentRoutes: [Route] = [.page(.home)]
-    @Published private(set) var backStack: [Route] = []
-    @Published private(set) var forwardStack: [Route] = []
-    @Published private(set) var profile: Server?
-    @Published private(set) var otherServers: [Server] = []
-    @Published private(set) var restoring = false
-    @Published private(set) var readingSavedPassword = false
-    var connectionStatus: String { readingSavedPassword ? "Reading saved password…" : "Connecting…" }
-    @Published private(set) var revision = 0
-    @Published private(set) var playlistRevision = 0
-    @Published private(set) var history: [Track] = []
-    @Published private(set) var homeReleases: [HomeRelease] = []
-    @Published private(set) var checkingHomeReleases = false
-    @Published private(set) var homeReleasesIncomplete = false
-    @Published private(set) var homeReleaseProgress: (checked: Int, total: Int)?
-    private var homeReleaseScan: UUID?
-    @Published private(set) var artistDirectory = ArtistDirectory.empty
-    private var artistDirectoryServerKey: String?
-    private var artistDirectoryTask: (serverKey: String, task: Task<ArtistDirectory, Error>)?
+    // Focused @Observable domain stores so SwiftUI views subscribe only to the exact properties they read.
+    @ObservationIgnored let navigation = NavigationStore()
+    @ObservationIgnored let session = ServerSessionStore()
+    @ObservationIgnored let output = OutputStore()
+    @ObservationIgnored let preferences: PlaybackPreferencesStore
+    @ObservationIgnored let playbackUI = PlaybackSnapshotStore()
+    @ObservationIgnored let playbackPosition = PlaybackPosition()
+
+    var route: Route { get { navigation.route } set { navigation.route = newValue } }
+    var recentRoutes: [Route] { get { navigation.recentRoutes } set { navigation.recentRoutes = newValue } }
+    var backStack: [Route] { get { navigation.backStack } set { navigation.backStack = newValue } }
+    var forwardStack: [Route] { get { navigation.forwardStack } set { navigation.forwardStack = newValue } }
+    var profile: Server? { get { session.profile } set { session.profile = newValue } }
+    var otherServers: [Server] { get { session.otherServers } set { session.otherServers = newValue } }
+    var connectionPhase: ServerConnectionPhase { session.connectionPhase }
+    var restoring: Bool { session.connectionPhase.isRestoring }
+    var readingSavedPassword: Bool { session.connectionPhase.isReadingSavedPassword }
+    var connectionStatus: String { session.connectionPhase.statusText }
+    var revision: Int { get { session.revision } set { session.revision = newValue } }
+    var playlistRevision: Int { get { session.playlistRevision } set { session.playlistRevision = newValue } }
+    var history: [Track] { get { session.history } set { session.history = newValue } }
+    var homeReleases: [HomeRelease] { get { session.homeReleases } set { session.homeReleases = newValue } }
+    var homeReleaseScanPhase: HomeReleaseScanPhase { session.homeReleaseScanPhase }
+    var checkingHomeReleases: Bool { session.homeReleaseScanPhase.isScanning }
+    var homeReleasesIncomplete: Bool { session.homeReleaseScanPhase.isIncomplete }
+    var homeReleaseProgress: (checked: Int, total: Int)? { session.homeReleaseScanPhase.progress }
+    @ObservationIgnored private var homeReleaseScan: UUID?
+    var artistDirectory: ArtistDirectory { get { session.artistDirectory } set { session.artistDirectory = newValue } }
+    @ObservationIgnored private var artistDirectoryServerKey: String?
+    @ObservationIgnored private var artistDirectoryTask: (serverKey: String, task: Task<ArtistDirectory, Error>)?
     var hasLoadedArtistDirectory: Bool { server != nil && artistDirectoryServerKey == server?.historyKey }
 
     struct HomeSnapshot: Sendable {
@@ -126,15 +119,15 @@ import SwiftUI
 
     private static let artistCacheTTL: Duration = .seconds(90)
     private static let artistCacheCapacity = 24
-    private var artistPageCache: [String: ArtistPageSnapshot] = [:]
-    private(set) var cachedHome: HomeSnapshot?
-    private(set) var cachedAlbums: [Album]?
-    private(set) var cachedSongs: [Track]?
-    private(set) var cachedPlaylists: [MusicPlaylist]?
-    private(set) var cachedGenres: [LibraryGenre]?
-    private(set) var cachedDecades: [Int]?
-    private(set) var cachedDirectories: [Artist]?
-    private(set) var cachedFavorites: [Track]?
+    @ObservationIgnored private var artistPageCache: [String: ArtistPageSnapshot] = [:]
+    @ObservationIgnored private(set) var cachedHome: HomeSnapshot?
+    @ObservationIgnored private(set) var cachedAlbums: [Album]?
+    @ObservationIgnored private(set) var cachedSongs: [Track]?
+    @ObservationIgnored private(set) var cachedPlaylists: [MusicPlaylist]?
+    @ObservationIgnored private(set) var cachedGenres: [LibraryGenre]?
+    @ObservationIgnored private(set) var cachedDecades: [Int]?
+    @ObservationIgnored private(set) var cachedDirectories: [Artist]?
+    @ObservationIgnored private(set) var cachedFavorites: [Track]?
 
     private struct ReleaseSnapshot: Codable, Sendable {
         struct Progress: Codable, Sendable {
@@ -149,113 +142,134 @@ import SwiftUI
 
     typealias ReleaseLookup = @Sendable ([Artist], Server, [Album]) async throws -> [ArtistRelease]
 
-    @Published private(set) var favoriteOverrides: [String: Bool] = [:]
-    @Published private(set) var favoriteRevision = 0
-    @Published private(set) var ratingOverrides: [String: Int] = [:]
-    private var songMutations = Set<String>()
-    @Published var files: [Track] = []
-    @Published var searchText = ""
-    @Published private(set) var searchFocusRequest = 0
-    @Published var textInputActive = false
-    @Published var modalSheetActive = false
-    var playbackShortcutsSuspended: Bool { textInputActive || modalSheetActive }
-    @Published var notice: String?
-    @Published var dropoutCapture: Result<URL, Error>?
-    @Published var capturingDropout = false
-    var pendingDropoutReports: Set<PlaybackDiagnostics.Trigger> = []
+    var favoriteOverrides: [String: Bool] { get { session.favoriteOverrides } set { session.favoriteOverrides = newValue } }
+    var favoriteRevision: Int { get { session.favoriteRevision } set { session.favoriteRevision = newValue } }
+    var ratingOverrides: [String: Int] { get { session.ratingOverrides } set { session.ratingOverrides = newValue } }
+    @ObservationIgnored private var songMutations = Set<String>()
+    var files: [Track] { get { session.files } set { session.files = newValue } }
+    var searchText: String { get { navigation.searchText } set { navigation.searchText = newValue } }
+    var searchFocusRequest: Int { get { navigation.searchFocusRequest } set { navigation.searchFocusRequest = newValue } }
+    var textInputActive: Bool { get { navigation.textInputActive } set { navigation.textInputActive = newValue } }
+    var modalSheetActive: Bool { get { navigation.modalSheetActive } set { navigation.modalSheetActive = newValue } }
+    var playbackShortcutsSuspended: Bool { navigation.playbackShortcutsSuspended }
+    var notice: String? { get { navigation.notice } set { navigation.notice = newValue } }
+    var dropoutCapture: Result<URL, Error>? { get { output.dropoutCapture } set { output.dropoutCapture = newValue } }
+    var capturingDropout: Bool { get { output.capturingDropout } set { output.capturingDropout = newValue } }
+    @ObservationIgnored var pendingDropoutReports: Set<PlaybackDiagnostics.Trigger> = []
     var canMarkDropout: Bool { renderer != nil && current != nil && !capturingDropout }
-    @Published var server: Server?
-    @Published private(set) var serverName: String?
+    var server: Server? { get { session.server } set { session.server = newValue } }
+    var serverName: String? { get { session.serverName } set { session.serverName = newValue } }
 
-    // Single playback state-machine source of truth; UI properties below are derived directly from `playback`.
-    var playback = PlaybackState()
-    let playbackPosition = PlaybackPosition()
-    var timers: [PlaybackTimerID: Task<Void, Never>] = [:]
+    // Single playback state-machine source of truth; UI reads flow through `playbackUI` and `playbackPosition`.
+    @ObservationIgnored var playback = PlaybackState()
+    @ObservationIgnored var timers: [PlaybackTimerID: Task<Void, Never>] = [:]
 
-    var playbackQueue: PlaybackQueue { playback.queue }
-    var queue: [PlaybackQueue.Entry] { playback.queue.entries }
-    var current: Track? { playback.current }
-    var firstUpcoming: Int { playback.firstUpcoming }
-    var playing: Bool { playback.isPlaying }
-    var preparingCast: Bool { playback.isPreparingCast }
-    var outputBusy: Bool { playback.isOutputBusy }
-    var outputCommandQuiet: Bool { playback.isOutputCommandQuiet }
+    var playbackQueue: PlaybackQueue { playbackUI.queue }
+    var queue: [PlaybackQueue.Entry] { playbackUI.queue.entries }
+    var current: Track? { playbackUI.queue.current?.track }
+    var firstUpcoming: Int { playbackUI.queue.firstUpcoming }
+    var playing: Bool { playbackUI.isPlaying }
+    var isPausable: Bool { playbackUI.isPausable }
+    var preparingCast: Bool { playbackUI.isPreparingCast }
+    var outputBusy: Bool { playbackUI.isOutputBusy }
+    var outputCommandQuiet: Bool { playbackUI.isOutputCommandQuiet }
     var deferringPlaybackRequests: Bool { playback.isDeferringPlaybackRequests }
     var pendingPlaybackRequest: PlaybackRequest? { playback.pendingPlaybackRequest }
     var expectedTransportState: (playing: Bool, until: ContinuousClock.Instant)? { playback.expectedTransportState }
     var expectedSeekPosition: (target: Double, until: ContinuousClock.Instant)? { playback.expectedSeekPosition }
     var sleepPause: (entry: UUID, began: ContinuousClock.Instant)? { playback.sleepPause }
     var position: Double { playbackPosition.seconds }
-    var length: Double { playback.length }
-    var shuffleEnabled: Bool { playback.shuffleEnabled }
-    var autoplayTracks: [RelatedTrack] { playback.autoplayTracks }
+    var length: Double { playbackUI.length }
+    var shuffleEnabled: Bool { playbackUI.shuffleEnabled }
+    var autoplayTracks: [RelatedTrack] { playbackUI.autoplayTracks }
     var listenTracker: ListenTracker { if case .active(let s) = playback.phase { s.listenTracker } else { ListenTracker() } }
-    var repeatMode: PlaybackQueue.RepeatMode { get { playback.repeatMode } set { dispatch(.setRepeatMode(newValue)) } }
+    var repeatMode: PlaybackQueue.RepeatMode { get { playbackUI.repeatMode } set { dispatch(.setRepeatMode(newValue)) } }
     var autoplayEnabled: Bool {
-        get { playback.autoplayEnabled }
+        get { playbackUI.autoplayEnabled }
         set { settings.autoplayEnabled = newValue; dispatch(.setAutoplayEnabled(newValue)) }
     }
     var sleepResumeLimit: Duration { get { playback.sleepResumeLimit } set { playback.sleepResumeLimit = newValue } }
     var autoplayPreview: ArraySlice<RelatedTrack> {
         repeatMode == .off ? autoplayTracks.prefix(max(0, 10 - (queue.count - firstUpcoming))) : []
     }
-    var canStartPlayback: Bool { playback.canStartPlayback(restoringOutput: restoringOutput) }
-    var canSelectOutput: Bool { playback.canSelectOutput }
-    var canRequestPlayback: Bool { playback.canRequestPlayback(restoringOutput: restoringOutput) }
-    var canAdvance: Bool { playback.canAdvance(restoringOutput: restoringOutput) }
+    var canStartPlayback: Bool { playbackUI.canStartPlayback }
+    var canSelectOutput: Bool { playbackUI.canSelectOutput }
+    var canRequestPlayback: Bool { playbackUI.canRequestPlayback }
+    var canAdvance: Bool { playbackUI.canAdvance }
 
-    let settings: Settings
-    @Published var volume = 0.8 { didSet { updateMacVolume() } }
-    @Published var replayGainEnabled: Bool {
-        didSet { settings.replayGainEnabled = replayGainEnabled; updateMacVolume() }
+    @ObservationIgnored let settings: Settings
+    var volume: Double {
+        get { preferences.volume }
+        set { preferences.volume = newValue; updateMacVolume() }
     }
-    @Published var reportsPlays: Bool {
-        didSet { settings.reportsPlays = reportsPlays }
+    var replayGainEnabled: Bool {
+        get { preferences.replayGainEnabled }
+        set { preferences.replayGainEnabled = newValue; settings.replayGainEnabled = newValue; updateMacVolume() }
     }
-    @Published var showQueue = false
-    @Published var macTransition: MacTransition {
-        didSet {
-            settings.macTransition = macTransition
+    var reportsPlays: Bool {
+        get { preferences.reportsPlays }
+        set { preferences.reportsPlays = newValue; settings.reportsPlays = newValue }
+    }
+    var showQueue: Bool { get { navigation.showQueue } set { navigation.showQueue = newValue } }
+    var macTransition: MacTransition {
+        get { preferences.macTransition }
+        set {
+            preferences.macTransition = newValue
+            settings.macTransition = newValue
             clearMacUpcoming(); prepareMacUpcoming(playback.nextEntry(automatic: true))
         }
     }
-    @Published var equalizerEnabled: Bool {
-        didSet { settings.equalizerEnabled = equalizerEnabled; applyEqualizer() }
+    var equalizerEnabled: Bool {
+        get { preferences.equalizerEnabled }
+        set { preferences.equalizerEnabled = newValue; settings.equalizerEnabled = newValue; applyEqualizer() }
     }
-    @Published var equalizerGains: [Double]
-    private var equalizerRevision = 0
-    @Published var crossfadeSeconds: Double {
-        didSet { settings.crossfadeSeconds = crossfadeSeconds }
+    var equalizerGains: [Double] {
+        get { preferences.equalizerGains }
+        set { preferences.equalizerGains = newValue }
     }
-    @Published private(set) var autoplayLoading = false
-    private var autoplaySeed: Track?
-    private var autoplayTask: Task<Void, Never>?
+    @ObservationIgnored private var equalizerRevision = 0
+    var crossfadeSeconds: Double {
+        get { preferences.crossfadeSeconds }
+        set { preferences.crossfadeSeconds = newValue; settings.crossfadeSeconds = newValue }
+    }
+    var autoplayLoading: Bool {
+        get { playbackUI.autoplayLoading }
+        set { playbackUI.autoplayLoading = newValue }
+    }
+    @ObservationIgnored private var autoplaySeed: Track?
+    @ObservationIgnored private var autoplayTask: Task<Void, Never>?
 
-    var preferredOutput: String?
-    @Published var restoringOutput = false
-    @Published var renderer: DLNARenderer?
-    @Published var verifiedOutputs: [DLNARenderer] = []
-    var outputVerifiedAt: [String: ContinuousClock.Instant] = [:]
+    @ObservationIgnored var preferredOutput: String?
+    var restoringOutput: Bool {
+        get { output.restoringOutput }
+        set {
+            output.restoringOutput = newValue
+            playbackUI.sync(from: playback, restoringOutput: newValue)
+        }
+    }
+    var renderer: DLNARenderer? { get { output.renderer } set { output.renderer = newValue } }
+    var verifiedOutputs: [DLNARenderer] { get { output.verifiedOutputs } set { output.verifiedOutputs = newValue } }
+    @ObservationIgnored var outputVerifiedAt: [String: ContinuousClock.Instant] = [:]
     var outputs: [DLNARenderer] {
         let now = appClock.now
         return verifiedOutputs.filter { outputVerifiedAt[$0.rememberedID].map { $0.duration(to: now) < .seconds(60) } ?? false }
     }
-    @Published var scanningOutputs = false
-    var lastOutputScan: ContinuousClock.Instant?
-    @Published var outputError: String?
-    let appClock: any AppClock
-    let dlna: DLNAPlaybackSession
-    @Published var receiverVolume: Double?
-    var receiverVolumeRange: DLNAVolumeRange?
-    var confirmedReceiverVolume: Int?
-    var pendingReceiverVolume: Int?
-    var receiverVolumeSettlingUntil: ContinuousClock.Instant?
-    var volumeMonitor: Task<Void, Never>?
-    var volumeWriter: Task<Void, Never>?
-    var sleepObservers: [NSObjectProtocol] = []
-    var sleepResumeTask: Task<Void, Never>?
-    var previousRendererForStop: DLNARenderer?
-    var lastObservedTransferFault = Date.distantPast
+    var scanningOutputs: Bool { get { output.scanningOutputs } set { output.scanningOutputs = newValue } }
+    @ObservationIgnored var lastOutputScan: ContinuousClock.Instant?
+    var outputError: String? { get { output.outputError } set { output.outputError = newValue } }
+    @ObservationIgnored let appClock: any AppClock
+    @ObservationIgnored let dlna: DLNAPlaybackSession
+    var receiverVolume: Double? { get { output.receiverVolume } set { output.receiverVolume = newValue } }
+    @ObservationIgnored var receiverVolumeRange: DLNAVolumeRange?
+    @ObservationIgnored var confirmedReceiverVolume: Int?
+    @ObservationIgnored var pendingReceiverVolume: Int?
+    @ObservationIgnored var receiverVolumeSettlingUntil: ContinuousClock.Instant?
+    @ObservationIgnored var volumeMonitor: Task<Void, Never>?
+    @ObservationIgnored var volumeWriter: Task<Void, Never>?
+    @ObservationIgnored var sleepObservers: [NSObjectProtocol] = []
+    @ObservationIgnored var sleepResumeTask: Task<Void, Never>?
+    @ObservationIgnored var previousRendererForStop: DLNARenderer?
+    @ObservationIgnored var lastObservedTransferFault = Date.distantPast
 
     #if TEACUP_TEST
     static let defaultAudioOutputEnabled = false
@@ -263,35 +277,41 @@ import SwiftUI
     static let defaultAudioOutputEnabled = true
     #endif
 
-    let audioOutputEnabled: Bool
-    var player: AVQueuePlayer
+    @ObservationIgnored let audioOutputEnabled: Bool
+    @ObservationIgnored var player: AVQueuePlayer
     var macAudioPlayer: AVPlayer { player }
     private struct MacUpcoming {
         let entry: PlaybackQueue.Entry
         let item: AVPlayerItem
         let overlap: AVQueuePlayer?
     }
-    private var macActiveToken: PlaybackToken?
-    private var macUpcoming: MacUpcoming?
-    private var macCurrentItem: AVPlayerItem?
-    @Published private var macStreamDetails: AudioStreamDetails?
-    private var fadeBeginning: Double?
-    private var fadeDuration = 0.0
-    private var currentItemObserver: NSKeyValueObservation?
-    private var timeObserver: Any?
-    private var endObserver: NSObjectProtocol?
-    private var itemObserver: NSKeyValueObservation?
-    private var playbackObserver: NSKeyValueObservation?
-    private var rateObserver: NSKeyValueObservation?
-    @Published private var audioLevels: (request: WaveformRequest, trace: AudioLevelTrace, complete: Bool)?
-    private var waveformCache: [WaveformRequest: AudioLevelTrace] = [:]
-    private var waveformCacheOrder: [WaveformRequest] = []
-    private let persistsCheckpoint: Bool
-    private var checkpointWriteGeneration: UInt64 = 0
-    private var pendingCheckpoint: PlaybackCheckpoint?
-    private var restoringCheckpoint = false
-    private var lastCheckpointWrite: ContinuousClock.Instant?
-    private var attemptedRestore = false
+    @ObservationIgnored private var macActiveToken: PlaybackToken?
+    @ObservationIgnored private var macUpcoming: MacUpcoming?
+    @ObservationIgnored private var macCurrentItem: AVPlayerItem?
+    private var macStreamDetails: AudioStreamDetails? {
+        get { output.macStreamDetails }
+        set { output.macStreamDetails = newValue }
+    }
+    @ObservationIgnored private var fadeBeginning: Double?
+    @ObservationIgnored private var fadeDuration = 0.0
+    @ObservationIgnored private var currentItemObserver: NSKeyValueObservation?
+    @ObservationIgnored private var timeObserver: Any?
+    @ObservationIgnored private var endObserver: NSObjectProtocol?
+    @ObservationIgnored private var itemObserver: NSKeyValueObservation?
+    @ObservationIgnored private var playbackObserver: NSKeyValueObservation?
+    @ObservationIgnored private var rateObserver: NSKeyValueObservation?
+    private var audioLevels: (request: WaveformRequest, trace: AudioLevelTrace, complete: Bool)? {
+        get { output.audioLevels }
+        set { output.audioLevels = newValue }
+    }
+    @ObservationIgnored private var waveformCache: [WaveformRequest: AudioLevelTrace] = [:]
+    @ObservationIgnored private var waveformCacheOrder: [WaveformRequest] = []
+    @ObservationIgnored private let persistsCheckpoint: Bool
+    @ObservationIgnored private var checkpointWriteGeneration: UInt64 = 0
+    @ObservationIgnored private var pendingCheckpoint: PlaybackCheckpoint?
+    @ObservationIgnored private var restoringCheckpoint = false
+    @ObservationIgnored private var lastCheckpointWrite: ContinuousClock.Instant?
+    @ObservationIgnored private var attemptedRestore = false
 
     struct WaveformRequest: Hashable {
         let trackID: String
@@ -331,22 +351,18 @@ import SwiftUI
     init(settings: Settings = .standard, persistsCheckpoint: Bool = false, clock: any AppClock = ContinuousClock(),
          audioOutputEnabled: Bool = Library.defaultAudioOutputEnabled) {
         self.settings = settings
+        self.preferences = PlaybackPreferencesStore(settings: settings)
         self.persistsCheckpoint = persistsCheckpoint
         self.appClock = clock
         self.audioOutputEnabled = audioOutputEnabled
         self.player = Self.makeMacPlayer(audioOutputEnabled: audioOutputEnabled)
         self.dlna = DLNAPlaybackSession(clock: clock)
-        self.replayGainEnabled = settings.replayGainEnabled
-        self.reportsPlays = settings.reportsPlays
-        self.macTransition = settings.macTransition
-        self.equalizerEnabled = settings.equalizerEnabled
-        self.equalizerGains = settings.equalizerGains
-        self.crossfadeSeconds = settings.crossfadeSeconds
         self.preferredOutput = settings.selectedOutputID
         self.playback.autoplayEnabled = settings.autoplayEnabled
         pendingCheckpoint = persistsCheckpoint ? settings.playbackCheckpoint : nil
-        restoringOutput = preferredOutput != nil
-        files = settings.localLibrary
+        output.restoringOutput = preferredOutput != nil
+        session.files = settings.localLibrary
+        playbackUI.sync(from: playback, restoringOutput: output.restoringOutput)
         updateMacVolume()
         playbackPosition.liveIndicator = { [weak self] in
             guard let self, self.renderer == nil, let item = self.macCurrentItem,
@@ -375,13 +391,12 @@ import SwiftUI
     // MARK: - Playback State Machine Dispatch & Effect Execution
 
     func dispatch(_ event: PlaybackEvent) {
-        let before = playback.uiState(restoringOutput: restoringOutput)
         let env = PlaybackEnvironment(
             canPlay: { [weak self] in self?.playableURL(for: $0) != nil },
             hasServer: server != nil, restoringOutput: restoringOutput
         )
         let effects = reduce(&playback, event, now: appClock.now, env: env)
-        if playback.uiState(restoringOutput: restoringOutput) != before { objectWillChange.send() }
+        playbackUI.sync(from: playback, restoringOutput: restoringOutput)
         if playbackPosition.seconds != playback.position { playbackPosition.seconds = playback.position }
         if dlna.relay != nil { dlna.interruptedPosition = playback.interruptedPosition }
         for effect in effects { perform(effect) }
@@ -1003,10 +1018,7 @@ import SwiftUI
     }
 
     private func show(_ next: Route) {
-        recentRoutes.removeAll { $0.key == next.key }
-        recentRoutes.append(next)
-        if recentRoutes.count > 8 { recentRoutes.removeFirst() }
-        route = next
+        navigation.show(next)
     }
 
     func focusSearch() { searchFocusRequest += 1; navigate(.page(.search)) }
@@ -1238,23 +1250,23 @@ import SwiftUI
 
     func restore() async {
         guard !attemptedRestore else { return }
-        attemptedRestore = true; restoring = true; readingSavedPassword = true
-        defer { readingSavedPassword = false; restoring = false }
+        attemptedRestore = true; session.connectionPhase = .readingSavedPassword
+        defer { session.connectionPhase = .idle }
         do {
             let saved = try await Task.detached { try SavedServer.read() }.value
             if server == nil { profile = saved }
         } catch {
             if server == nil { notice = error.localizedDescription }
         }
-        readingSavedPassword = false
+        session.connectionPhase = .connecting
         guard !Task.isCancelled, let profile, server == nil else { return }
         await reconnectProfile(profile)
     }
 
     func reconnectSavedServer() async {
         guard let profile, server == nil, !restoring else { return }
-        restoring = true; notice = nil
-        defer { restoring = false }
+        session.connectionPhase = .connecting; notice = nil
+        defer { session.connectionPhase = .idle }
         await reconnectProfile(profile)
     }
 
@@ -1270,7 +1282,7 @@ import SwiftUI
 
     func connect(_ candidate: Server, remember: Bool) async throws {
         guard !restoring else { throw MusicError(message: "Wait for the current server connection to finish.") }
-        restoring = true; defer { restoring = false }
+        session.connectionPhase = .connecting; defer { session.connectionPhase = .idle }
         let ping = try await candidate.request("ping")
         try Task.checkCancellation()
         guard !outputBusy else { throw MusicError(message: "Wait for the current playback change to finish.") }
@@ -1291,7 +1303,7 @@ import SwiftUI
 
     func switchServer(_ selected: Server) async {
         guard !restoring, !outputBusy else { return }
-        restoring = true; defer { restoring = false }
+        session.connectionPhase = .connecting; defer { session.connectionPhase = .idle }
         do {
             let ping = try await selected.pingForReconnect(clock: appClock)
             try Task.checkCancellation()
@@ -1305,7 +1317,7 @@ import SwiftUI
 
     func forget(_ selected: Server) async throws {
         guard !restoring else { throw MusicError(message: "Wait for the current server connection to finish.") }
-        restoring = true; defer { restoring = false }
+        session.connectionPhase = .connecting; defer { session.connectionPhase = .idle }
         try await Task.detached { try SavedServer.forget(selected) }.value
         if profile?.historyKey == selected.historyKey { profile = nil }
         otherServers.removeAll { $0.historyKey == selected.historyKey }
@@ -1337,7 +1349,7 @@ import SwiftUI
 
     private func clearHomeReleases() {
         homeReleaseScan = nil; homeReleases = []
-        checkingHomeReleases = false; homeReleasesIncomplete = false; homeReleaseProgress = nil
+        session.homeReleaseScanPhase = .idle()
     }
 
     func loadHomeReleases(refresh: Bool = false, settings overrideSettings: Settings? = nil,
@@ -1347,12 +1359,15 @@ import SwiftUI
         guard let server, !checkingHomeReleases else { return }
         let store = overrideSettings ?? self.settings
         let scan = UUID()
-        homeReleaseScan = scan; checkingHomeReleases = true
-        homeReleasesIncomplete = false; homeReleaseProgress = nil
+        homeReleaseScan = scan
+        session.homeReleaseScanPhase = .scanning(checked: 0, total: 0)
         defer {
             if homeReleaseScan == scan {
-                if Task.isCancelled { homeReleasesIncomplete = true }
-                checkingHomeReleases = false; homeReleaseProgress = nil
+                if Task.isCancelled {
+                    session.homeReleaseScanPhase = .idle(incomplete: true)
+                } else if session.homeReleaseScanPhase.isScanning {
+                    session.homeReleaseScanPhase = .idle(incomplete: false)
+                }
             }
         }
 
@@ -1366,7 +1381,7 @@ import SwiftUI
         guard homeReleaseScan == scan, !Task.isCancelled else { return }
         if let local { homeReleases = HomeRelease.merge(albums: local, catalog: homeReleases.compactMap(\.catalog)) }
         guard let reply = await index else {
-            if homeReleaseScan == scan && !Task.isCancelled { homeReleasesIncomplete = true }
+            if homeReleaseScan == scan && !Task.isCancelled { session.homeReleaseScanPhase = .idle(incomplete: true) }
             return
         }
         guard homeReleaseScan == scan, !Task.isCancelled else { return }
@@ -1385,7 +1400,7 @@ import SwiftUI
             homeReleases = HomeRelease.merge(albums: local ?? homeReleases.compactMap(\.album).filter { $0.releaseDate.isRecent() }, catalog: [])
         }
         if !refresh, let cached, sameArtists, progress == nil, Date.now.timeIntervalSince(cached.savedAt) < 21600 {
-            homeReleasesIncomplete = local == nil; return
+            session.homeReleaseScanPhase = .idle(incomplete: local == nil); return
         }
 
         let priority = Set(history.prefix(30).compactMap(\.artist).map(ReleaseCatalog.normalizedName))
@@ -1402,7 +1417,7 @@ import SwiftUI
         let outstanding = ordered.filter { planned.remove(key($0)) != nil }
         let batches = stride(from: 0, to: outstanding.count, by: 40).map { Array(outstanding[$0..<min($0 + 40, outstanding.count)]) }
         var releases = progress?.matches.filter { $0.date.isRecent() } ?? []
-        homeReleaseProgress = (artistKeys.count - remaining.count, artistKeys.count)
+        session.homeReleaseScanPhase = .scanning(checked: artistKeys.count - remaining.count, total: artistKeys.count)
 
         func saveProgress() async {
             var seen = Set<UUID>()
@@ -1433,7 +1448,7 @@ import SwiftUI
                     if let entries {
                         releases += entries
                         remaining.subtract(batch.map(key))
-                        homeReleaseProgress = (artistKeys.count - remaining.count, artistKeys.count)
+                        session.homeReleaseScanPhase = .scanning(checked: artistKeys.count - remaining.count, total: artistKeys.count)
                         await saveProgress()
                     } else {
                         failed.append(batch)
@@ -1455,7 +1470,7 @@ import SwiftUI
             _ = await collect(retryBatches)
         }
         guard homeReleaseScan == scan, !Task.isCancelled else { return }
-        homeReleasesIncomplete = !remaining.isEmpty || local == nil
+        session.homeReleaseScanPhase = .idle(incomplete: !remaining.isEmpty || local == nil)
         let covered = artistKeys.count - remaining.count
         let seconds = Date.now.timeIntervalSince(scanStarted)
         Logger(subsystem: "local.teacup.player", category: "releases").notice(
@@ -1464,7 +1479,7 @@ import SwiftUI
     }
 
     private func resetNavigation() {
-        backStack = []; forwardStack = []; recentRoutes = [.page(.home)]; route = .page(.home)
+        navigation.reset()
     }
 
     var savableQueue: [Track] {

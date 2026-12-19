@@ -1,7 +1,7 @@
 import SwiftUI
 
 @MainActor struct PlaylistChooser: View {
-    @ObservedObject var library: Library
+    let library: Library
     let song: Track
     let added: (String) -> Void
     @State private var playlists: [MusicPlaylist]
@@ -83,7 +83,7 @@ enum ServerConnectionMode: Identifiable {
 }
 
 @MainActor struct ConnectionSheet: View {
-    @ObservedObject var library: Library
+    let library: Library
     let mode: ServerConnectionMode
     let close: () -> Void
 

@@ -75,7 +75,7 @@ struct AirPlayPicker: NSViewRepresentable {
 }
 
 @MainActor struct EqualizerPanel: View {
-    @ObservedObject var library: Library
+    @Bindable var library: Library
     @State private var draggingBand: Int?
     private let travel = 116.0
 
@@ -225,7 +225,7 @@ struct AirPlayPicker: NSViewRepresentable {
 }
 
 @MainActor struct PlayerVolume: View {
-    @ObservedObject var library: Library
+    @Bindable var library: Library
 
     var body: some View {
         if let device = library.renderer {
@@ -245,12 +245,12 @@ struct AirPlayPicker: NSViewRepresentable {
 }
 
 @MainActor struct PlayerTransport: View {
-    @ObservedObject var library: Library
+    let library: Library
     let expanded: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let pausable = library.playback.isPausable
+        let pausable = library.isPausable
         HStack(spacing: expanded ? 19 : 10) {
             control("backward.fill", "Previous Track", size: expanded ? 25 : 14, width: 44, action: library.previous)
                 .disabled(library.current == nil || !library.canRequestPlayback)
@@ -279,7 +279,7 @@ struct AirPlayPicker: NSViewRepresentable {
 }
 
 @MainActor struct PlaybackScrubber: View {
-    @ObservedObject var library: Library
+    let library: Library
     let expanded: Bool
     var details: String? = nil
     var detailsHelp = ""
@@ -288,7 +288,7 @@ struct AirPlayPicker: NSViewRepresentable {
     @State private var playhead = 0.0
 
     var body: some View {
-        let smoothing = library.playing ? (library.playback.capabilities.needsPolling ? 0.88 : 0.20) : 0
+        let smoothing = library.playing ? (library.playbackUI.capabilities.needsPolling ? 0.88 : 0.20) : 0
         PlaybackPositionReader(clock: library.playbackPosition) { position in
             if expanded {
                 VStack(spacing: 4) {
@@ -334,7 +334,7 @@ struct AirPlayPicker: NSViewRepresentable {
 }
 
 @MainActor struct QueueModeControls: View {
-    @ObservedObject var library: Library
+    let library: Library
 
     var body: some View {
         let repeatOff = library.repeatMode == .off
@@ -353,7 +353,7 @@ struct AirPlayPicker: NSViewRepresentable {
 }
 
 @MainActor struct NowPlaying<Outputs: View, Queue: View>: View {
-    @ObservedObject var library: Library
+    let library: Library
     let selectedOutput: MacOutput
     let close: () -> Void
     let motionVisible: Bool

@@ -126,7 +126,7 @@ extension Server {
 }
 
 @MainActor struct PlaylistBuilder: View {
-    @ObservedObject var library: Library
+    let library: Library
     @Environment(\.dismiss) private var dismiss
     @State private var source: Source = .recent
     @State private var spotify: [SpotifyPlaylistExport.Playlist] = []
