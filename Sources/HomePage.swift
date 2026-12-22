@@ -61,7 +61,7 @@ import SwiftUI
                 }
             } else if let data = phase.value {
                 if data.newestAlbums.isEmpty && data.recentAlbums.isEmpty && phase.failureMessage == nil {
-                    EmptyState(title: "No albums yet", icon: "square.stack")
+                    EmptyState(title: "No albums yet")
                     Button("Browse Albums") { library.navigate(.page(.albums)) }.buttonStyle(SubtleButton(framed: true))
                 }
                 if !data.recentAlbums.isEmpty {
