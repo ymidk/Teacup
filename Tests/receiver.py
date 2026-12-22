@@ -301,7 +301,7 @@ class DenonTelnetStub:
 
 class Fixture(BaseHTTPRequestHandler):
     denon_telnet = DenonTelnetStub()
-    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "end-clock-reset-silence", "denon-wake", "denon-wake-drop", "denon-wake-stuck-drop", "switch-loop", "delayed-arm", "flac-slice-resume", "pre-seek", "reject-pre-seek", *CANCELLATION_CASES, *SILENT_STALL_CASES)}
+    renderers = {key: Renderer() for key in ("missing-uri", "missing-play", "lost-reply", "handoff", "stopped-handoff", "false-start-paused", "slow-position", "slow-transition", "sleep-pause", "sleep-stay-paused", "cruise", "slow-queue-update", "slow-catalog-update", "rapid-skip", "rapid-skip-preload", "end-clock-reset", "end-clock-reset-silence", "denon-wake", "denon-wake-drop", "denon-wake-stuck-drop", "switch-loop", "delayed-arm", "flac-slice-resume", "pre-seek", "reject-pre-seek", "command-menu-cast-pause", *CANCELLATION_CASES, *SILENT_STALL_CASES)}
 
     def log_message(self, *_):
         pass

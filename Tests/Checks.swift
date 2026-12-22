@@ -3145,7 +3145,13 @@ func release(_ origin: URL, route: String) async throws {
     }
 
     @MainActor static func commandMenuLibraryCheck(_ origin: URL) async throws {
-        let library = Library()
+        let suite = "local.teacup.command-menu-fixture-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw CheckFailure("No fixture preferences available.")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let library = Library(settings: Settings(defaults: defaults))
         try require(library.commandSuggestions(playerOpen: false, macOutput: "This Mac").contains { $0.id == .action(.connectServer) },
                     "Offline suggestions must offer to connect a server.")
         try require(try await library.searchServer("tea").isEmpty, "Searching without a server must return nothing.")
@@ -3164,7 +3170,7 @@ func release(_ origin: URL, route: String) async throws {
         try require(!library.navigation.commandMenuOpen, "Navigating must close the command menu.")
 
         // Favorite and Song Radio commands bind directly to the displayed track, not a later library.current.
-        let authed = Library()
+        let authed = Library(settings: Settings(defaults: defaults))
         authed.server = try Server(address: origin.absoluteString, username: "tester", password: "fixture-password",
                                    allowLocalHTTP: true)
         let first = Track(id: "remote-1", title: "First Song")
@@ -3182,6 +3188,40 @@ func release(_ origin: URL, route: String) async throws {
         }
         try require(favoriteTarget != nil && radioTarget != nil,
                     "Favorite and Song Radio commands must carry the displayed song even if playback advances.")
+
+        // Pausing a DLNA cast temporarily drops canStartPlayback; once settled, Play replaces the retained Pause row.
+        let path = URL(fileURLWithPath: CommandLine.arguments[2]).absoluteString
+        let route = "command-menu-cast-pause"
+        let clock = TestClock()
+        let receiver = try await renderer(origin, route: route)
+        let casting = Library(settings: Settings(defaults: defaults), clock: clock)
+        casting.addDiscoveredOutput(receiver)
+        casting.selectOutput(receiver)
+        casting.files = [Track(id: path, title: "Cast Song", duration: 30)]
+        casting.play(casting.files)
+        _ = try await drive(clock, origin: origin, route: route) { casting.playing && casting.canStartPlayback }
+        try require(casting.playing && casting.canStartPlayback, "The cast fixture must be playing and controllable.")
+        var menu = CommandResults()
+        let beforeSuggestions = casting.commandSuggestions(playerOpen: false, macOutput: "This Mac")
+        let beforeStamps = CommandPalette.suggestionStamps(for: beforeSuggestions)
+        menu.setSources(suggestions: beforeSuggestions, catalog: [])
+        try require(menu.selected?.id == .action(.playPause) && menu.selected?.title == "Pause",
+                    "A playing cast must select Pause by default.")
+        casting.toggle()
+        let duringSuggestions = casting.commandSuggestions(playerOpen: false, macOutput: "This Mac")
+        let duringStamps = CommandPalette.suggestionStamps(for: duringSuggestions)
+        if duringStamps != beforeStamps { menu.setSuggestions(duringSuggestions) }
+        try require(menu.selected?.id == .action(.playPause),
+                    "While the cast pause is in flight, selection must not jump to an unrelated row.")
+        _ = try await drive(clock, origin: origin, route: route) { !casting.playing && casting.canStartPlayback }
+        let afterSuggestions = casting.commandSuggestions(playerOpen: false, macOutput: "This Mac")
+        let afterStamps = CommandPalette.suggestionStamps(for: afterSuggestions)
+        try require(afterStamps != duringStamps && afterStamps != beforeStamps,
+                    "Suggestion stamps must change when canStartPlayback returns so the menu refreshes to Play.")
+        menu.setSuggestions(afterSuggestions)
+        try require(menu.selected?.id == .action(.playPause) && menu.selected?.title == "Play",
+                    "Once the cast pauses, the selected Play/Pause row must update from Pause to Play.")
+        casting.selectOutput(nil)
         print("Command menu navigation and shortcut suspension passed.")
     }
 

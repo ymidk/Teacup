@@ -330,6 +330,17 @@ extension Library {
     let close: () -> Void
     let perform: (CommandItem.Target) -> Void
 
+    struct SuggestionStamp: Equatable, Sendable {
+        let id: CommandItem.ID
+        let title: String
+        let subtitle: String?
+        let symbol: String
+    }
+
+    static func suggestionStamps(for items: [CommandItem]) -> [SuggestionStamp] {
+        items.map { SuggestionStamp(id: $0.id, title: $0.title, subtitle: $0.subtitle, symbol: $0.symbol) }
+    }
+
     private enum ServerPhase { case idle, searching, failed }
 
     @State private var text = ""
@@ -338,7 +349,9 @@ extension Library {
     @FocusState private var focused: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
+        let currentSuggestions = suggestions
+        let stamps = Self.suggestionStamps(for: currentSuggestions)
+        return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").foregroundStyle(mutedText).accessibilityHidden(true)
                 TextField("Search or jump to…", text: $text)
@@ -378,14 +391,12 @@ extension Library {
         .onExitCommand(perform: close)
         .accessibilityAddTraits(.isModal)
         .onAppear {
-            results.setSources(suggestions: suggestions, catalog: [])
+            results.setSources(suggestions: currentSuggestions, catalog: [])
             focused = true
         }
         .task { await loadCatalog() }
         .onChange(of: text) { results.search(text) }
-        .onChange(of: library.current?.id) { results.setSuggestions(suggestions) }
-        .onChange(of: library.playing) { results.setSuggestions(suggestions) }
-        .onChange(of: library.favoriteRevision) { results.setSuggestions(suggestions) }
+        .onChange(of: stamps) { results.setSuggestions(currentSuggestions) }
         .task(id: results.query) { await searchServer(results.query) }
     }
 
