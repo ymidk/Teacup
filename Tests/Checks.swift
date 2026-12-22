@@ -284,6 +284,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("denonWakeStuckDropCheck") { try await denonWakeStuckDropCheck(origin) },
             CheckCase("releaseResumeCheck") { try await releaseResumeCheck(origin) },
             CheckCase("releaseRefreshFallbackCheck") { try await releaseRefreshFallbackCheck(origin) },
+            CheckCase(parallel: "audioQualitySummaryCheck") { try audioQualitySummaryCheck() },
             CheckCase(parallel: "invariantPlaybackQueueChecks") { try InvariantChecks.playbackQueueChecks() },
             CheckCase(parallel: "invariantReleaseDateChecks") { try InvariantChecks.releaseDateChecks() },
             CheckCase(parallel: "invariantListenTrackerChecks") { try InvariantChecks.listenTrackerChecks() },
@@ -3401,6 +3402,60 @@ func release(_ origin: URL, route: String) async throws {
         try require(library.homeReleases.count == 1 && library.homeReleases.first?.album?.id == "al-prev-year",
                     "Failed getAlbumList2 refresh after artist list change must preserve previously matched year-only album.")
         print("Release refresh fallback preserves year-only library matches.")
+    }
+
+    static func audioQualitySummaryCheck() throws {
+        let flacTrack = Track(id: "t-flac", title: "Tea", artist: "Cup", suffix: "flac",
+                              bitRate: 900, bitDepth: 16, samplingRate: 44_100)
+        let flacSource = AudioStreamDetails(format: "FLAC", kilobitsPerSecond: 900)
+        let aacStream = AudioStreamDetails(format: "AAC", kilobitsPerSecond: 131)
+
+        // 1. Transcoded stream: VoiceOver announces played AAC quality first, then source FLAC and output.
+        guard let transcoded = AudioQualitySummary(stream: aacStream, source: flacSource, track: flacTrack, outputName: "This Mac") else {
+            throw CheckFailure("Expected AudioQualitySummary for transcoded stream.")
+        }
+        try require(transcoded.label == "AAC · 131 kbps",
+                    "Unexpected transcoded hover label: \(transcoded.label)")
+        try require(transcoded.help == "FLAC · 900 kbps · 44.1 kHz · 16-bit\nOutput: This Mac",
+                    "Unexpected transcoded help: \(transcoded.help)")
+        try require(transcoded.accessibilityText == "AAC · 131 kbps\nSource: FLAC · 900 kbps · 44.1 kHz · 16-bit\nOutput: This Mac",
+                    "Unexpected transcoded VoiceOver text: \(transcoded.accessibilityText)")
+
+        // 2. Stream known with no track source metadata: VoiceOver includes played stream, no leading newline.
+        let bareTrack = Track(id: "t-bare", title: "Bare", artist: "Cup")
+        guard let streamOnly = AudioQualitySummary(stream: aacStream, source: nil, track: bareTrack, outputName: "This Mac") else {
+            throw CheckFailure("Expected AudioQualitySummary when only stream details exist.")
+        }
+        try require(streamOnly.label == "AAC · 131 kbps",
+                    "Unexpected stream-only label: \(streamOnly.label)")
+        try require(streamOnly.help == "Output: This Mac",
+                    "Unexpected stream-only help: \(streamOnly.help)")
+        try require(streamOnly.accessibilityText == "AAC · 131 kbps\nOutput: This Mac",
+                    "Unexpected stream-only VoiceOver text: \(streamOnly.accessibilityText)")
+
+        // 3. Stream unknown: VoiceOver keeps the same "Source ..." prefix as the hover label.
+        guard let sourceOnly = AudioQualitySummary(stream: nil, source: flacSource, track: flacTrack, outputName: "Living Room") else {
+            throw CheckFailure("Expected AudioQualitySummary when only source details exist.")
+        }
+        try require(sourceOnly.label == "Source FLAC · 900 kbps",
+                    "Unexpected source-only label: \(sourceOnly.label)")
+        try require(sourceOnly.accessibilityText == "Source FLAC · 900 kbps\n44.1 kHz · 16-bit\nOutput: Living Room",
+                    "Unexpected source-only VoiceOver text: \(sourceOnly.accessibilityText)")
+
+        // 4. Direct playback matching source: no duplicated format/bitrate line.
+        guard let direct = AudioQualitySummary(stream: flacSource, source: flacSource, track: flacTrack, outputName: "This Mac") else {
+            throw CheckFailure("Expected AudioQualitySummary for direct stream.")
+        }
+        try require(direct.label == "FLAC · 900 kbps",
+                    "Unexpected direct label: \(direct.label)")
+        try require(direct.accessibilityText == "FLAC · 900 kbps\n44.1 kHz · 16-bit\nOutput: This Mac",
+                    "Unexpected direct VoiceOver text: \(direct.accessibilityText)")
+
+        // 5. Neither stream nor source known: omitted.
+        try require(AudioQualitySummary(stream: nil, source: nil, track: bareTrack, outputName: "This Mac") == nil,
+                    "Expected nil AudioQualitySummary when both stream and source are absent.")
+
+        print("Audio quality summary checks passed.")
     }
 }
 

@@ -278,13 +278,53 @@ struct AirPlayPicker: NSViewRepresentable {
     }
 }
 
+struct AudioQualitySummary: Equatable, Sendable {
+    let label: String
+    let help: String
+    let accessibilityText: String
+
+    init?(stream: AudioStreamDetails?, source: AudioStreamDetails?, track: Track, outputName: String) {
+        let streamText = stream?.text
+        let sourceText = source?.text
+        guard let label = streamText ?? sourceText.map({ "Source \($0)" }) else { return nil }
+        self.label = label
+
+        var extraSpecs: [String] = []
+        if let rate = track.samplingRate, rate > 0 { extraSpecs.append("\(Double(rate) / 1000) kHz") }
+        if let depth = track.bitDepth, depth > 0 { extraSpecs.append("\(depth)-bit") }
+        if let channels = track.channelCount, channels > 0 { extraSpecs.append("\(channels) ch") }
+
+        let sourceParts = ([sourceText].compactMap { $0 }) + extraSpecs
+        let sourceSummary = sourceParts.joined(separator: " · ")
+        let outputLine = "Output: \(outputName)"
+
+        self.help = [sourceSummary.isEmpty ? nil : sourceSummary, outputLine]
+            .compactMap { $0 }
+            .joined(separator: "\n")
+
+        var accessibilityLines = [label]
+        if let streamText {
+            if sourceText == streamText {
+                if !extraSpecs.isEmpty {
+                    accessibilityLines.append(extraSpecs.joined(separator: " · "))
+                }
+            } else if !sourceSummary.isEmpty {
+                accessibilityLines.append("Source: \(sourceSummary)")
+            }
+        } else if !extraSpecs.isEmpty {
+            accessibilityLines.append(extraSpecs.joined(separator: " · "))
+        }
+        accessibilityLines.append(outputLine)
+        self.accessibilityText = accessibilityLines.joined(separator: "\n")
+    }
+}
+
 @MainActor struct PlaybackScrubber: View {
     let library: Library
     let expanded: Bool
-    var details: String? = nil
-    var detailsHelp = ""
-    var showsDetails = false
+    var audioQuality: AudioQualitySummary? = nil
     @State private var movingPlayhead = false
+    @State private var hovered = false
     @State private var playhead = 0.0
 
     var body: some View {
@@ -298,16 +338,19 @@ struct AirPlayPicker: NSViewRepresentable {
                         Spacer(minLength: 8)
                         if library.preparingCast {
                             Text("Preparing audio…")
-                        } else if showsDetails, let details {
-                            Text(library.streamDetails?.text == nil ? "Source \(details)" : details)
+                        } else if let audioQuality {
+                            Text(audioQuality.label)
                                 .font(.system(size: 10.5, weight: .medium)).padding(.horizontal, 8).padding(.vertical, 2)
-                                .background(.white.opacity(0.08), in: Capsule()).lineLimit(1).help(detailsHelp)
+                                .background(.white.opacity(0.08), in: Capsule()).lineLimit(1).help(audioQuality.help)
+                                .opacity(hovered ? 1 : 0).motion(.quick, value: hovered)
                         }
                         Spacer(minLength: 8)
                         Text(clock(library.length > 0 ? library.length : nil))
                     }
                     .font(.caption.monospacedDigit()).foregroundStyle(mutedText)
                 }
+                .contentShape(Rectangle())
+                .onHover { hovered = $0 }
             } else {
                 HStack(spacing: 8) {
                     Text(clock(movingPlayhead ? playhead : position)).frame(width: 44, alignment: .trailing)
@@ -329,6 +372,9 @@ struct AirPlayPicker: NSViewRepresentable {
             movingPlayhead = editing
         }
         .id(library.current?.id)
+        // The visible label only appears on hover, so VoiceOver reads the details from the slider.
+        .accessibilityCustomContent(AccessibilityCustomContentKey(Text("Audio Quality"), id: "audio-quality"),
+                                    audioQuality.map { Text($0.accessibilityText) })
         .disabled(library.length <= 0 || (library.outputBusy && !library.outputCommandQuiet))
     }
 }
@@ -363,13 +409,6 @@ struct AirPlayPicker: NSViewRepresentable {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var colorContrast
-    @AppStorage(Settings.Key.expandedPlayerVolume) private var showsVolume = true
-    @AppStorage(Settings.Key.expandedPlayerDetails) private var showsDetails = true
-    @AppStorage(Settings.Key.expandedPlayerFavorite) private var showsFavorite = true
-    @AppStorage(Settings.Key.expandedPlayerLyrics) private var showsLyricsButton = true
-    @AppStorage(Settings.Key.expandedPlayerQueue) private var showsQueueButton = true
-    @AppStorage(Settings.Key.expandedPlayerOutput) private var showsOutput = true
-    @AppStorage(Settings.Key.expandedPlayerArtwork) private var showsArtworkBackdrop = true
     @AppStorage(Settings.Key.expandedPlayerPanel) private var panelRaw = ExpandedPlayerPanel.lyrics.rawValue
     private var panel: ExpandedPlayerPanel { ExpandedPlayerPanel(rawValue: panelRaw) ?? .lyrics }
     @State private var lyricsResult: LyricsCatalog.Result?
@@ -414,17 +453,18 @@ struct AirPlayPicker: NSViewRepresentable {
                         case .equalizer: EqualizerPanel(library: library).frame(maxHeight: .infinity)
                         case .controls: Spacer(minLength: 0)
                         }
-                        let details = library.streamDetails?.text ?? library.sourceDetails?.text
-                        PlaybackScrubber(library: library, expanded: true, details: details,
-                                         detailsHelp: showsDetails && details != nil ? audioDetails(song) : "",
-                                         showsDetails: showsDetails)
+                        let audioQuality = AudioQualitySummary(
+                            stream: library.streamDetails,
+                            source: library.sourceDetails,
+                            track: song,
+                            outputName: selectedOutput.name
+                        )
+                        PlaybackScrubber(library: library, expanded: true, audioQuality: audioQuality)
                         PlayerTransport(library: library, expanded: true)
-                        if showsVolume {
-                            HStack(spacing: 10) {
-                                Image(systemName: "speaker.fill"); PlayerVolume(library: library); Image(systemName: "speaker.wave.3.fill")
-                            }
-                            .font(.caption).foregroundStyle(mutedText).frame(maxWidth: 245)
+                        HStack(spacing: 10) {
+                            Image(systemName: "speaker.fill"); PlayerVolume(library: library); Image(systemName: "speaker.wave.3.fill")
                         }
+                        .font(.caption).foregroundStyle(mutedText).frame(maxWidth: 245)
                         if panel == .controls { Spacer(minLength: 0) }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -433,10 +473,8 @@ struct AirPlayPicker: NSViewRepresentable {
                 .background {
                     ZStack {
                         surface
-                        if showsArtworkBackdrop {
-                            RecordArt(id: song.coverArt, server: library.server, pixels: 120)
-                                .scaleEffect(1.18).blur(radius: 52).opacity(0.28).drawingGroup()
-                        }
+                        RecordArt(id: song.coverArt, server: library.server, pixels: 120)
+                            .scaleEffect(1.18).blur(radius: 52).opacity(0.28).drawingGroup()
                         LinearGradient(colors: [canvas.opacity(0.18), canvas.opacity(0.85)], startPoint: .topLeading, endPoint: .bottomTrailing)
                     }.accessibilityHidden(true)
                 }
@@ -481,44 +519,23 @@ struct AirPlayPicker: NSViewRepresentable {
         let canSave = song.localURL == nil && library.server != nil
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 3) {
-                if showsLyricsButton || panel == .lyrics {
-                    icon("quote.bubble", panel == .lyrics ? "Hide Lyrics" : "Show Lyrics", active: panel == .lyrics) { toggle(.lyrics) }
-                }
-                if showsQueueButton || panel == .queue {
-                    icon("list.bullet", panel == .queue ? "Hide Queue" : "Show Queue", active: panel == .queue) { toggle(.queue) }
-                        .keyboardShortcut("k")
-                }
+                icon("quote.bubble", panel == .lyrics ? "Hide Lyrics" : "Show Lyrics", active: panel == .lyrics) { toggle(.lyrics) }
+                icon("list.bullet", panel == .queue ? "Hide Queue" : "Show Queue", active: panel == .queue) { toggle(.queue) }
+                    .keyboardShortcut("k")
                 icon("slider.horizontal.3", panel == .equalizer ? "Hide Equalizer" : "Show Equalizer", active: panel == .equalizer) { toggle(.equalizer) }
                 QueueModeControls(library: library)
                 Spacer(minLength: 4)
-                if showsFavorite && canSave {
+                if canSave {
                     icon(favorite ? "heart.fill" : "heart", favorite ? "Remove from Favorites" : "Add to Favorites", active: favorite) {
                         Task { await library.setFavorite(song, to: !favorite) }
                     }
                 }
-                if showsOutput {
-                    icon(selectedOutput.symbol, "Audio Output: \(selectedOutput.name)") { choosingOutput.toggle() }
-                        .popover(isPresented: $choosingOutput) { outputPicker { choosingOutput = false } }
-                }
+                icon(selectedOutput.symbol, "Audio Output: \(selectedOutput.name)") { choosingOutput.toggle() }
+                    .popover(isPresented: $choosingOutput) { outputPicker { choosingOutput = false } }
                 IconMenu(label: "Player Options", width: 30, height: 32, font: .system(size: 15, weight: .medium), tooltip: true) {
                     Button("Add to Playlist…") { choosingPlaylist = true }.disabled(!canSave)
                     Button("New Playlist…") { newPlaylist(song) }.disabled(!canSave)
                     Button("Song Radio") { library.startRadio(song) }.disabled(!canSave || !library.canRequestPlayback)
-                    Button(panel == .lyrics ? "Hide Lyrics" : "Show Lyrics") { toggle(.lyrics) }
-                    if showsQueueButton || panel == .queue {
-                        Button(panel == .queue ? "Hide Queue" : "Show Queue") { toggle(.queue) }
-                    } else {
-                        Button("Show Queue") { toggle(.queue) }.keyboardShortcut("k")
-                    }
-                    Menu("Show in Player") {
-                        Toggle("Volume Slider", isOn: $showsVolume)
-                        Toggle("Audio Quality Info", isOn: $showsDetails)
-                        Toggle("Favorite Button", isOn: $showsFavorite)
-                        Toggle("Lyrics Button", isOn: $showsLyricsButton)
-                        Toggle("Queue Button", isOn: $showsQueueButton)
-                        Toggle("Output Button", isOn: $showsOutput)
-                        Toggle("Artwork Backdrop", isOn: $showsArtworkBackdrop)
-                    }
                 }
                 .popover(isPresented: $choosingPlaylist) {
                     PlaylistChooser(library: library, song: song) { name in
@@ -542,14 +559,6 @@ struct AirPlayPicker: NSViewRepresentable {
         withAnimation(Motion.standard.animation(reduceMotion: reduceMotion)) {
             panelRaw = (panel == selection ? ExpandedPlayerPanel.controls : selection).rawValue
         }
-    }
-
-    private func audioDetails(_ song: Track) -> String {
-        var source = [library.sourceDetails?.text].compactMap { $0 }
-        if let rate = song.samplingRate, rate > 0 { source.append("\(Double(rate) / 1000) kHz") }
-        if let depth = song.bitDepth, depth > 0 { source.append("\(depth)-bit") }
-        if let channels = song.channelCount, channels > 0 { source.append("\(channels) ch") }
-        return "\(source.joined(separator: " · "))\nOutput: \(selectedOutput.name)"
     }
 
     private var lyricPane: some View {

@@ -20,13 +20,6 @@ struct Settings {
         static let localLibrary = "local-library"
         static let playbackCheckpoint = "playback-checkpoint"
         static let migratedDefaults = "teacup-migrated-defaults"
-        static let expandedPlayerVolume = "expanded-player-volume"
-        static let expandedPlayerDetails = "expanded-player-details"
-        static let expandedPlayerFavorite = "expanded-player-favorite"
-        static let expandedPlayerLyrics = "expanded-player-lyrics"
-        static let expandedPlayerQueue = "expanded-player-queue"
-        static let expandedPlayerOutput = "expanded-player-output"
-        static let expandedPlayerArtwork = "expanded-player-artwork"
         static let expandedPlayerPanel = "expanded-player-panel"
 
         static func releaseCache(serverKey: String) -> String { "new-release-albums:\(serverKey)" }
