@@ -521,7 +521,7 @@ struct AudioQualitySummary: Equatable, Sendable {
             HStack(spacing: 3) {
                 icon("quote.bubble", panel == .lyrics ? "Hide Lyrics" : "Show Lyrics", active: panel == .lyrics) { toggle(.lyrics) }
                 icon("list.bullet", panel == .queue ? "Hide Queue" : "Show Queue", active: panel == .queue) { toggle(.queue) }
-                    .keyboardShortcut("k")
+                    .keyboardShortcut("u", modifiers: [.command, .option])
                 icon("slider.horizontal.3", panel == .equalizer ? "Hide Equalizer" : "Show Equalizer", active: panel == .equalizer) { toggle(.equalizer) }
                 QueueModeControls(library: library)
                 Spacer(minLength: 4)

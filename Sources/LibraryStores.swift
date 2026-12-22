@@ -66,15 +66,18 @@ enum HomeReleaseScanPhase: Equatable, Sendable {
     var showQueue = false
     var textInputActive = false
     var modalSheetActive = false
+    var commandMenuOpen = false
+    var playerOpen = false
     var notice: String?
 
-    var playbackShortcutsSuspended: Bool { textInputActive || modalSheetActive }
+    var playbackShortcutsSuspended: Bool { textInputActive || modalSheetActive || commandMenuOpen }
 
     func show(_ next: Library.Route) {
         recentRoutes.removeAll { $0.key == next.key }
         recentRoutes.append(next)
         if recentRoutes.count > 8 { recentRoutes.removeFirst() }
         route = next
+        commandMenuOpen = false
     }
 
     func reset() {

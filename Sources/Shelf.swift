@@ -25,7 +25,10 @@ import UniformTypeIdentifiers
         if airPlayActive && macOutput.symbol != "airplay.audio" { return MacOutput(name: "AirPlay", symbol: "airplay.audio") }
         return macOutput
     }
-    @State private var showingNowPlaying = false
+    private var showingNowPlaying: Bool {
+        get { library.navigation.playerOpen }
+        nonmutating set { library.navigation.playerOpen = newValue }
+    }
     @State private var showingPlaylistBuilder = false
     @State private var namingPlaylist = false
     @State private var playlistName = ""
@@ -165,6 +168,21 @@ import UniformTypeIdentifiers
             }
         }
         .motion(.standard, value: showingNowPlaying)
+        .overlay(alignment: .top) {
+            if library.navigation.commandMenuOpen {
+                ZStack(alignment: .top) {
+                    Button(action: closeCommandMenu) { Color.black.opacity(0.42) }
+                        .buttonStyle(.plain)
+                        .accessibilityHidden(true)
+                    CommandPalette(library: library, playerOpen: showingNowPlaying, macOutput: macOutput.name,
+                                   close: closeCommandMenu, perform: performCommand)
+                        .padding(.top, 86)
+                }
+                .transition(.opacity)
+            }
+        }
+        .motion(.quick, value: library.navigation.commandMenuOpen)
+        .onChange(of: library.showQueue) { closeCommandMenu() }
         .controlTooltipLayer()
         // The window has no title bar: everything runs to the top edge and the header shares the row with the window buttons.
         .ignoresSafeArea(.container, edges: .top)
@@ -411,7 +429,7 @@ import UniformTypeIdentifiers
             }
             .buttonStyle(SubtleButton(highlight: AnyShape(Capsule())))
             .frostedSurface(in: Capsule())
-            .keyboardShortcut("k")
+            .keyboardShortcut("u", modifiers: [.command, .option])
             .accessibilityLabel("Show Queue")
             .modifier(ControlTooltip(label: "Show Queue", alignment: .bottomTrailing))
             .opacity(library.showQueue ? 0 : 1)
@@ -741,7 +759,52 @@ import UniformTypeIdentifiers
     }
 
     private func closePlayer() {
-        showingNowPlaying = false
+        // Escape reaches the player's close button first, even with the command menu over it.
+        if library.navigation.commandMenuOpen { closeCommandMenu() } else { showingNowPlaying = false }
+    }
+
+    private func closeCommandMenu() {
+        if library.navigation.commandMenuOpen { library.navigation.commandMenuOpen = false }
+    }
+
+    private func performCommand(_ target: CommandItem.Target) {
+        func open(_ route: Library.Route) {
+            showingNowPlaying = false
+            library.navigate(route)
+        }
+        switch target {
+        case .page(.search): showingNowPlaying = false; library.focusSearch()
+        case .page(let page): open(.page(page))
+        case .newReleases: open(.newReleases)
+        case .playlist(let playlist): open(.playlist(playlist))
+        case .artist(let artist): open(.artist(artist))
+        case .album(let album): open(.album(album))
+        case .song(let song):
+            guard library.canRequestPlayback else {
+                library.notice = "Wait for the current playback change to finish."
+                return
+            }
+            library.play([song])
+        case .output(let device): library.selectOutput(device)
+        case .favorite(let song, let favorite): Task { await library.setFavorite(song, to: favorite) }
+        case .songRadio(let song): library.startRadio(song)
+        case .action(let action): performCommand(action)
+        }
+    }
+
+    private func performCommand(_ action: CommandAction) {
+        switch action {
+        case .playPause: library.toggle()
+        case .nextTrack: library.next()
+        case .lyrics: openPlayer(openingLyrics: true)
+        case .queue:
+            if showingNowPlaying { library.settings.expandedPlayerPanel = .queue }
+            else { library.showQueue.toggle() }
+        case .chooseOutput: choosingOutput = true
+        case .addFiles: importing = true
+        case .buildPlaylist: showingPlaylistBuilder = true
+        case .connectServer: connectionMode = .existing
+        }
     }
 
     private var transport: some View {

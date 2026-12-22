@@ -272,6 +272,8 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("connectionKeyboardCheck") { try connectionKeyboardCheck() },
             CheckCase("observableIsolationCheck") { try observableIsolationCheck() },
             CheckCase(parallel: "pageStateChecks") { try pageStateChecks() },
+            CheckCase(parallel: "commandResultsCheck") { try commandResultsCheck() },
+            CheckCase("commandMenuLibraryCheck") { try await commandMenuLibraryCheck(origin) },
             CheckCase(parallel: "homePageConcurrentRefreshCheck") { try await homePageConcurrentRefreshCheck() },
             CheckCase(parallel: "artistDirectoryUnitAndPropertyChecks") { try artistDirectoryUnitAndPropertyChecks() },
             CheckCase(parallel: "sliderFocusVisualCheck") { try sliderFocusVisualCheck() },
@@ -3001,6 +3003,411 @@ func release(_ origin: URL, route: String) async throws {
         try require(!incomplete.isScanning && incomplete.isIncomplete && incomplete.progress == nil,
                     "Idle incomplete phase must not report scanning or progress.")
         print("Fine-grained @Observable store isolation and phase enums passed.")
+    }
+
+    static func commandResultsCheck() throws {
+        func song(_ id: String, _ title: String, artist: String = "Band", album: String = "Record") -> Track {
+            Track(id: id, title: title, artist: artist, album: album)
+        }
+        func artist(_ id: String, _ name: String) -> Artist {
+            Artist(id: id, name: name, coverArt: nil, albumCount: nil, musicBrainzId: nil)
+        }
+        let playlist = MusicPlaylist(id: "p1", name: "Late Night Tea", owner: nil)
+        let catalog = [
+            CommandItem(song("s1", "Steam")), CommandItem(song("s2", "Tea")), CommandItem(song("s3", "Teardrop")),
+            CommandItem(playlist), CommandItem(artist("a1", "Tea")), CommandItem(song("s4", "Kettle", artist: "Teal Room")),
+            CommandItem(song("s5", "Unrelated")), CommandItem(song("s6", "Días – Uno"))
+        ]
+        func ids(_ query: String) -> [CommandItem.ID] { CommandItem.ranked(catalog, for: query).map(\.id) }
+
+        // 1. Exact, prefix, word-prefix, credited name, then mid-word; artists before songs on a tie.
+        try require(ids("tea") == [.artist("a1"), .song("s2"), .song("s3"), .playlist("p1"), .song("s4"), .song("s1")],
+                    "Command ranking order mismatch: \(ids("tea")).")
+        try require(ids("DIAS uno") == [.song("s6")], "Ranking must ignore case, accents and punctuation.")
+        try require(ids("teal kettle") == [.song("s4")], "Words may match across the title and the credit.")
+
+        // 2. Suggestions show before typing; typing selects the best match.
+        var results = CommandResults()
+        let home = CommandItem(.page(.home), title: "Home", symbol: "house")
+        let queue = CommandItem(.action(.queue), title: "Show Queue", symbol: "list.bullet", keywords: "up next")
+        results.setSuggestions([queue, home])
+        results.setCatalog(catalog)
+        try require(results.items.map(\.id) == [.action(.queue), .page(.home)] && results.selection == .action(.queue),
+                    "An empty query must list only the suggestions.")
+        results.moveSelection(by: -1)
+        try require(results.selection == .action(.queue), "Selection must stop at the first row.")
+        results.moveSelection(by: 9)
+        try require(results.selection == .page(.home), "Selection must stop at the last row.")
+        results.search("up next")
+        try require(results.selected?.id == .action(.queue), "Keywords must find an action.")
+
+        // 3. Server results land below, without duplicates, and never move the selection.
+        results.search("tea")
+        results.moveSelection(by: 1)
+        let before = results.local.map(\.id)
+        try require(results.selection == .song("s2"), "Arrow must select the second match.")
+        results.receive(SearchResults(songs: [song("s2", "Tea"), song("s9", "Tea for Two")]), for: "tea")
+        try require(results.local.map(\.id) == before && results.server.map(\.id) == [.song("s9")]
+                    && results.selection == .song("s2"), "Server results must be appended without moving the selection.")
+
+        // 4. A reply for an earlier query is dropped; still-matching rows stay up while the next reply loads.
+        results.search("tea f")
+        try require(results.server.map(\.id) == [.song("s9")], "Rows that still match must survive the next keystroke.")
+        results.receive(SearchResults(songs: [song("s10", "Tea Party")]), for: "tea")
+        try require(!results.items.contains { $0.id == .song("s10") }, "A stale reply must be ignored.")
+
+        // 5. With no local match, the first server result is selected; clearing drops server rows.
+        results.search("zither")
+        try require(results.items.isEmpty && results.selected == nil, "Nothing should be selected without matches.")
+        results.receive(SearchResults(artists: [artist("a9", "Zither Trio")]), for: "zither")
+        try require(results.selection == .artist("a9"), "The first server result must be selected when it is the only match.")
+        results.search("")
+        try require(results.server.isEmpty && results.items.count == 2, "Clearing the query must return to the suggestions.")
+        results.receive(SearchResults(artists: [artist("a9", "Zither Trio")]), for: "")
+        try require(results.server.isEmpty, "An empty query must never list server results.")
+
+        // 6. Names arriving late from the catalog keep the chosen item selected, even when 8+ better matches arrive.
+        results.setSuggestions([])
+        results.setCatalog([CommandItem(song("s3", "Teardrop"))])
+        results.search("tea")
+        results.setCatalog(catalog)
+        try require(results.selection == .song("s3") && results.local.first?.id == .artist("a1"),
+                    "A late catalog must not change what Return opens.")
+
+        var crowded = CommandResults()
+        let theEnd = song("the-end", "The End")
+        let manyArtists = (1...(CommandResults.localLimit + 2)).map { CommandItem(artist("the-band-\($0)", "The Band \($0)")) }
+        crowded.setCatalog([CommandItem(theEnd)])
+        crowded.search("the")
+        try require(crowded.selection == .song("the-end"), "The initial local song should be selected.")
+        crowded.setCatalog(manyArtists + [CommandItem(theEnd)])
+        try require(crowded.selected?.id == .song("the-end")
+                    && crowded.local.count == CommandResults.localLimit
+                    && crowded.local.first?.id == .artist("the-band-1")
+                    && Set(crowded.items.map(\.id)).count == crowded.items.count,
+                    "A late artist directory filling all local slots must keep the chosen song selected.")
+
+        // 6b. Advancing playback while a track-bound suggestion is selected must not jump selection to Play/Pause.
+        var trackSuggestions = CommandResults()
+        let firstSong = song("first", "First")
+        let secondSong = song("second", "Second")
+        func playbackSuggestions(for track: Track) -> [CommandItem] {
+            [
+                CommandItem(.action(.playPause), title: "Pause", subtitle: track.title, symbol: "pause.fill"),
+                CommandItem(.favorite(track, true), title: "Add to Favorites", subtitle: track.title, symbol: "heart"),
+                CommandItem(.songRadio(track), title: "Song Radio", subtitle: track.title, symbol: "dot.radiowaves.left.and.right")
+            ]
+        }
+        trackSuggestions.setSuggestions(playbackSuggestions(for: firstSong))
+        trackSuggestions.moveSelection(by: 1)
+        try require(trackSuggestions.selected?.id == .favorite("first", true), "Arrow should select Add to Favorites for First.")
+        trackSuggestions.setSuggestions(playbackSuggestions(for: secondSong))
+        try require(trackSuggestions.selected?.id == .favorite("first", true)
+                    && Set(trackSuggestions.items.map(\.id)).count == trackSuggestions.items.count,
+                    "A track change must keep Add to Favorites · First selected instead of jumping to Play/Pause.")
+        trackSuggestions.search("radio")
+        try require(trackSuggestions.selected?.id == .songRadio("second"), "Typing a query should refresh to the current track.")
+        trackSuggestions.setSuggestions(playbackSuggestions(for: firstSong))
+        try require(trackSuggestions.selected?.id == .songRadio("second"),
+                    "A track change while filtered must keep Song Radio · Second selected.")
+        trackSuggestions.search("")
+        try require(!trackSuggestions.items.contains { $0.id == .songRadio("second") },
+                    "Clearing the query drops the previously retained stale-track row.")
+
+        // 7. Broadening a query replaces retained server results with fresh matches while preserving any selected row.
+        let fullTea = (1...CommandResults.serverLimit).map { song("tea-\($0)", "Tea Song \($0)") }
+        let freshTe = [song("te-exact", "Te")] + (1...CommandResults.serverLimit).map { song("te-\($0)", "Tempo \($0)") }
+        results.setSuggestions([])
+        results.setCatalog([CommandItem(song("local-te", "Teacup"))])
+        results.search("tea")
+        results.receive(SearchResults(songs: fullTea), for: "tea")
+        try require(results.server.count == CommandResults.serverLimit, "Initial server reply must fill the limit.")
+        results.search("te")
+        try require(results.selection == .song("local-te") && results.server.count == CommandResults.serverLimit,
+                    "Still-matching server results stay up while the broadened query loads.")
+        results.receive(SearchResults(songs: freshTe), for: "te")
+        try require(results.server.count == CommandResults.serverLimit
+                    && results.server.first?.id == .song("te-exact")
+                    && results.selection == .song("local-te"),
+                    "Fresh results for a broadened query must replace retained rows instead of being discarded.")
+
+        // When the user selected a retained server item, keep it selected while filling remaining slots with fresh matches.
+        results.setSuggestions([])
+        results.setCatalog([])
+        results.search("tea")
+        results.receive(SearchResults(songs: fullTea), for: "tea")
+        results.search("te")
+        results.moveSelection(by: 2)
+        try require(results.selection == .song("tea-3"), "Arrow keys should select a retained server row.")
+        results.receive(SearchResults(songs: freshTe), for: "te")
+        try require(results.selection == .song("tea-3")
+                    && results.server.contains { $0.id == .song("tea-3") }
+                    && results.server.contains { $0.id == .song("te-exact") }
+                    && results.server.count == CommandResults.serverLimit,
+                    "A selected retained server row must stay selected while fresh results fill the remaining slots.")
+
+        // 8. Switching servers drops old catalog, server rows and selection while keeping the typed query and fencing stale replies.
+        var switched = CommandResults()
+        let albumA = Album(stubFrom: Track(id: "t-a", title: "Track", artist: "Artist A",
+                                           album: "Shared Album", albumId: "a-album-1"))!
+        let albumB = Album(stubFrom: Track(id: "t-b", title: "Track", artist: "Artist B",
+                                           album: "Shared Album", albumId: "b-album-1"))!
+        switched.syncRevision(1, suggestions: [home])
+        switched.setCatalog([CommandItem(artist("a-artist-1", "Shared Artist"))], forRevision: 1)
+        switched.search("Shared Album")
+        switched.receive(SearchResults(albums: [albumA]), for: "Shared Album", revision: 1)
+        try require(switched.selected?.id == .album("a-album-1"), "Server A album must be selected before switching.")
+        switched.syncRevision(2, suggestions: [home])
+        try require(switched.query == "Shared Album" && switched.items.isEmpty && switched.selected == nil,
+                    "Switching servers must drop server A rows and selection while keeping the typed query.")
+        switched.setCatalog([CommandItem(artist("a-artist-1", "Shared Artist"))], forRevision: 1)
+        switched.receive(SearchResults(albums: [albumA]), for: "Shared Album", revision: 1)
+        try require(switched.items.isEmpty && switched.selected == nil,
+                    "Late catalog and search replies from the previous server revision must be ignored.")
+        switched.receive(SearchResults(albums: [albumB]), for: "Shared Album", revision: 2)
+        try require(switched.selected?.id == .album("b-album-1")
+                    && !switched.items.contains { $0.id == .album("a-album-1") },
+                    "Fresh results for the new server revision must replace server A and become selected.")
+
+        // 9. Typing before connecting preserves the query so results land once the server connects.
+        var reconnecting = CommandResults()
+        reconnecting.setSuggestions([home])
+        reconnecting.search("Shared Album")
+        try require(reconnecting.items.isEmpty && reconnecting.selected == nil,
+                    "Searching while disconnected should show no matches.")
+        reconnecting.syncRevision(1, suggestions: [home])
+        try require(reconnecting.query == "Shared Album", "Connecting must preserve the already-typed query.")
+        reconnecting.receive(SearchResults(albums: [albumB]), for: "Shared Album", revision: 1)
+        try require(reconnecting.selected?.id == .album("b-album-1"),
+                    "Results arriving after reconnect must populate and select the matching item.")
+
+        // 10. Reconnecting keeps a chosen page or local Files song selected even when Play appears at row 0.
+        let play = CommandItem(.action(.playPause), title: "Play", subtitle: "Saved Track", symbol: "play.fill")
+        let albumsPage = CommandItem(.page(.albums), title: "Albums", symbol: "square.stack")
+        let decadesPage = CommandItem(.page(.decades), title: "Decades", symbol: "calendar")
+        let addFiles = CommandItem(.action(.addFiles), title: "Add Files…", symbol: "folder.badge.plus")
+        let connectServer = CommandItem(.action(.connectServer), title: "Connect Server…", symbol: "network")
+        let offlineSuggestions = [queue, home, albumsPage, decadesPage, addFiles, connectServer]
+        let onlineSuggestions = [play, queue, home, albumsPage, decadesPage, addFiles]
+
+        var pageReconnect = CommandResults()
+        pageReconnect.setSuggestions(offlineSuggestions)
+        pageReconnect.moveSelection(by: 2)
+        try require(pageReconnect.selected?.id == .page(.albums), "Arrow keys should select Albums before reconnect.")
+        pageReconnect.syncRevision(1, suggestions: onlineSuggestions)
+        try require(pageReconnect.selected?.id == .page(.albums) && pageReconnect.items.first?.id == .action(.playPause),
+                    "Reconnecting with Play at row 0 must keep the chosen page selected.")
+
+        var filteredReconnect = CommandResults()
+        filteredReconnect.setSuggestions(offlineSuggestions)
+        filteredReconnect.search("a")
+        while filteredReconnect.selected?.id != .page(.decades) {
+            let beforeID = filteredReconnect.selection
+            filteredReconnect.moveSelection(by: 1)
+            if filteredReconnect.selection == beforeID { break }
+        }
+        try require(filteredReconnect.selected?.id == .page(.decades), "Arrow keys should select Decades while filtered on 'a'.")
+        filteredReconnect.syncRevision(1, suggestions: onlineSuggestions)
+        try require(filteredReconnect.selected?.id == .page(.decades),
+                    "Reconnecting while filtered must keep Decades selected instead of jumping to Albums.")
+
+        let localFile = Track(id: "file:///tmp/amber-demo.flac", title: "Amber Demo", artist: "Local Band", album: "Local Tape")
+        let remoteSong = song("remote-amber", "Amber Remote")
+        var filesReconnect = CommandResults()
+        filesReconnect.setSuggestions(offlineSuggestions)
+        filesReconnect.setCatalog([CommandItem(localFile), CommandItem(remoteSong), CommandItem(artist("a-amber", "Amber Artist"))])
+        filesReconnect.search("amber")
+        while filesReconnect.selected?.id != .song(localFile.id) {
+            let beforeID = filesReconnect.selection
+            filesReconnect.moveSelection(by: 1)
+            if filesReconnect.selection == beforeID { break }
+        }
+        try require(filesReconnect.selected?.id == .song(localFile.id), "Should select the local Files song before reconnect.")
+        filesReconnect.syncRevision(1, suggestions: onlineSuggestions)
+        try require(filesReconnect.selected?.id == .song(localFile.id)
+                    && !filesReconnect.items.contains { $0.id == .song(remoteSong.id) || $0.id == .artist("a-amber") },
+                    "Reconnecting must keep a selected local Files song while dropping server-bound catalog items.")
+
+        var connectActionDrop = CommandResults()
+        connectActionDrop.setSuggestions(offlineSuggestions)
+        connectActionDrop.moveSelection(by: 9)
+        try require(connectActionDrop.selected?.id == .action(.connectServer), "Should select Connect Server while offline.")
+        connectActionDrop.syncRevision(1, suggestions: onlineSuggestions)
+        try require(connectActionDrop.selected?.id == .action(.playPause)
+                    && !connectActionDrop.items.contains { $0.id == .action(.connectServer) },
+                    "Connecting must drop Connect Server… when it is no longer offered.")
+        print("Command menu ranking and stale-result checks passed.")
+    }
+
+    @MainActor static func commandMenuLibraryCheck(_ origin: URL) async throws {
+        let suite = "local.teacup.command-menu-fixture-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw CheckFailure("No fixture preferences available.")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let library = Library(settings: Settings(defaults: defaults))
+        try require(library.commandSuggestions(playerOpen: false, macOutput: "This Mac").contains { $0.id == .action(.connectServer) },
+                    "Offline suggestions must offer to connect a server.")
+        try require(try await library.searchServer("tea").isEmpty, "Searching without a server must return nothing.")
+        library.toggleCommandMenu()
+        try require(library.navigation.commandMenuOpen && library.playbackShortcutsSuspended,
+                    "Playback shortcuts must suspend while the command menu is open.")
+        library.navigation.playerOpen = true
+        library.jump(to: .home)
+        try require(!library.navigation.commandMenuOpen && !library.navigation.playerOpen && !library.playbackShortcutsSuspended,
+                    "Jumping to the current page must still uncover it.")
+        library.modalSheetActive = true
+        library.toggleCommandMenu(); library.jump(to: .albums)
+        try require(!library.navigation.commandMenuOpen && library.route == .page(.home), "A sheet must block the Go commands.")
+        library.modalSheetActive = false
+        library.toggleCommandMenu(); library.navigate(.page(.albums))
+        try require(!library.navigation.commandMenuOpen, "Navigating must close the command menu.")
+
+        // Favorite and Song Radio commands bind directly to the displayed track, not a later library.current.
+        let authed = Library(settings: Settings(defaults: defaults))
+        authed.server = try Server(address: origin.absoluteString, username: "tester", password: "fixture-password",
+                                   allowLocalHTTP: true)
+        let first = Track(id: "remote-1", title: "First Song")
+        let second = Track(id: "remote-2", title: "Second Song")
+        authed.playbackUI.queue.replace(with: [first, second], startingAt: 0, shuffle: false)
+        let firstSuggestions = authed.commandSuggestions(playerOpen: false, macOutput: "This Mac")
+        authed.playbackUI.queue.replace(with: [first, second], startingAt: 1, shuffle: false)
+        let favoriteTarget = firstSuggestions.first {
+            if case .favorite(let track, let flag) = $0.target { return track.id == first.id && flag }
+            return false
+        }
+        let radioTarget = firstSuggestions.first {
+            if case .songRadio(let track) = $0.target { return track.id == first.id }
+            return false
+        }
+        try require(favoriteTarget != nil && radioTarget != nil,
+                    "Favorite and Song Radio commands must carry the displayed song even if playback advances.")
+
+        // Pausing a DLNA cast temporarily drops canStartPlayback; once settled, Play replaces the retained Pause row.
+        let path = URL(fileURLWithPath: CommandLine.arguments[2]).absoluteString
+        let route = "command-menu-cast-pause"
+        let clock = TestClock()
+        let receiver = try await renderer(origin, route: route)
+        let casting = Library(settings: Settings(defaults: defaults), clock: clock)
+        casting.addDiscoveredOutput(receiver)
+        casting.selectOutput(receiver)
+        casting.files = [Track(id: path, title: "Cast Song", duration: 30)]
+        casting.play(casting.files)
+        _ = try await drive(clock, origin: origin, route: route) { casting.playing && casting.canStartPlayback }
+        try require(casting.playing && casting.canStartPlayback, "The cast fixture must be playing and controllable.")
+        var menu = CommandResults()
+        var filteredMenu = CommandResults()
+        let beforeSuggestions = casting.commandSuggestions(playerOpen: false, macOutput: "This Mac")
+        let beforeStamps = CommandPalette.suggestionStamps(for: beforeSuggestions)
+        menu.setSuggestions(beforeSuggestions)
+        filteredMenu.setSuggestions(beforeSuggestions)
+        filteredMenu.search("pause")
+        try require(menu.selected?.id == .action(.playPause) && menu.selected?.title == "Pause",
+                    "A playing cast must select Pause by default.")
+        try require(filteredMenu.selected?.id == .action(.playPause) && filteredMenu.selected?.title == "Pause",
+                    "Searching 'pause' while casting must select Pause.")
+        var catalogUpdates: [[CommandItem]] = []
+        let catalogLoad = Task {
+            await CommandPalette.loadCatalog(for: casting) { catalogUpdates.append($0) }
+        }
+        casting.toggle()
+        let duringSuggestions = casting.commandSuggestions(playerOpen: false, macOutput: "This Mac")
+        let duringStamps = CommandPalette.suggestionStamps(for: duringSuggestions)
+        if duringStamps != beforeStamps {
+            menu.setSuggestions(duringSuggestions)
+            filteredMenu.setSuggestions(duringSuggestions)
+        }
+        try require(menu.selected?.id == .action(.playPause) && filteredMenu.selected?.id == .action(.playPause),
+                    "While the cast pause is in flight, selection must not jump to an unrelated row.")
+        _ = try await drive(clock, origin: origin, route: route) { !casting.playing && casting.canStartPlayback }
+        let afterSuggestions = casting.commandSuggestions(playerOpen: false, macOutput: "This Mac")
+        let afterStamps = CommandPalette.suggestionStamps(for: afterSuggestions)
+        try require(afterStamps != duringStamps && afterStamps != beforeStamps,
+                    "Suggestion stamps must change when canStartPlayback returns so the menu refreshes to Play.")
+        menu.setSuggestions(afterSuggestions)
+        filteredMenu.setSuggestions(afterSuggestions)
+        try require(filteredMenu.selected?.id == .action(.playPause) && filteredMenu.selected?.title == "Play",
+                    "After searching 'pause' and pausing the cast, the retained selected row must refresh to Play.")
+        await catalogLoad.value
+        try require(!catalogUpdates.isEmpty, "loadCatalog must deliver the local catalog.")
+        for catalog in catalogUpdates {
+            menu.setCatalog(catalog)
+            filteredMenu.setCatalog(catalog)
+        }
+        try require(menu.selected?.id == .action(.playPause) && menu.selected?.title == "Play",
+                    "Once the cast pauses, finishing loadCatalog must keep the fresh Play row.")
+        try require(filteredMenu.selected?.id == .action(.playPause) && filteredMenu.selected?.title == "Play"
+                    && Set(filteredMenu.items.map(\.id)).count == filteredMenu.items.count,
+                    "Finishing loadCatalog while filtered on 'pause' must keep the fresh Play row without duplicates.")
+        menu.search("Cast Song")
+        try require(menu.selected?.id == .song(path),
+                    "The loaded catalog must remain searchable after playback state changes.")
+        casting.selectOutput(nil)
+
+        // Switching servers while the command menu is open drops server A's catalog/results and reloads server B's.
+        let serverA = try Server(address: origin.absoluteString, username: "command-menu-a",
+                                 password: "fixture-password", allowLocalHTTP: true)
+        let serverB = try Server(address: origin.absoluteString, username: "command-menu-b",
+                                 password: "fixture-password", allowLocalHTTP: true)
+        let switching = Library(settings: Settings(defaults: defaults))
+        try await switching.connect(serverA, remember: false)
+        let revA = switching.revision
+        var switchMenu = CommandResults()
+        switchMenu.syncRevision(revA, suggestions: switching.commandSuggestions(playerOpen: false, macOutput: "This Mac"))
+        await CommandPalette.loadCatalog(for: switching) { switchMenu.setCatalog($0, forRevision: revA) }
+        switchMenu.search("Shared Album")
+        let keyA = CommandPalette.SearchKey(query: switchMenu.query, revision: switching.revision)
+        let foundA = try await switching.searchServer(switchMenu.query, artists: 4, albums: 6, songs: 12)
+        switchMenu.receive(foundA, for: switchMenu.query, revision: revA)
+        try require(switchMenu.selected?.id == .album("a-album-1"),
+                    "Server A search must select server A's album.")
+
+        try await switching.connect(serverB, remember: false)
+        let revB = switching.revision
+        let keyB = CommandPalette.SearchKey(query: switchMenu.query, revision: switching.revision)
+        try require(revB != revA && keyB != keyA,
+                    "Switching servers must advance library.revision and change the search task key.")
+        switchMenu.syncRevision(revB, suggestions: switching.commandSuggestions(playerOpen: false, macOutput: "This Mac"))
+        try require(switchMenu.query == "Shared Album" && switchMenu.selected == nil && switchMenu.items.isEmpty,
+                    "Switching servers must immediately clear server A items and selection while keeping the typed query.")
+        await CommandPalette.loadCatalog(for: switching) { switchMenu.setCatalog($0, forRevision: revB) }
+        let foundB = try await switching.searchServer(switchMenu.query, artists: 4, albums: 6, songs: 12)
+        switchMenu.receive(foundB, for: switchMenu.query, revision: revB)
+        try require(switchMenu.selected?.id == .album("b-album-1"),
+                    "Searching after switching to server B must select server B's album.")
+        switchMenu.search("Shared Artist")
+        try require(switchMenu.selected?.id == .artist("b-artist-1"),
+                    "Reloaded catalog after switching to server B must return server B's artist.")
+        switchMenu.search("Shared Playlist")
+        try require(switchMenu.selected?.id == .playlist("b-pl-1"),
+                    "Reloaded catalog after switching to server B must return server B's playlist.")
+
+        // Typing a query before reconnecting triggers a fresh search task key and catalog load once connected.
+        let reconnectLib = Library(settings: Settings(defaults: defaults))
+        var reconnectMenu = CommandResults()
+        reconnectMenu.syncRevision(reconnectLib.revision,
+                                   suggestions: reconnectLib.commandSuggestions(playerOpen: false, macOutput: "This Mac"))
+        reconnectMenu.search("Shared Album")
+        let offlineKey = CommandPalette.SearchKey(query: reconnectMenu.query, revision: reconnectLib.revision)
+        try require(try await reconnectLib.searchServer(reconnectMenu.query).isEmpty && reconnectMenu.selected == nil,
+                    "Before connecting, server search must return nothing.")
+        try await reconnectLib.connect(serverB, remember: false)
+        let onlineRev = reconnectLib.revision
+        let onlineKey = CommandPalette.SearchKey(query: reconnectMenu.query, revision: onlineRev)
+        try require(onlineKey != offlineKey,
+                    "Reconnecting must change the command menu's search task key so the typed query is sent.")
+        reconnectMenu.syncRevision(onlineRev,
+                                   suggestions: reconnectLib.commandSuggestions(playerOpen: false, macOutput: "This Mac"))
+        await CommandPalette.loadCatalog(for: reconnectLib) { reconnectMenu.setCatalog($0, forRevision: onlineRev) }
+        let afterReconnect = try await reconnectLib.searchServer(reconnectMenu.query, artists: 4, albums: 6, songs: 12)
+        reconnectMenu.receive(afterReconnect, for: reconnectMenu.query, revision: onlineRev)
+        try require(reconnectMenu.selected?.id == .album("b-album-1"),
+                    "After reconnecting, the previously typed query must return and select the server's album.")
+        reconnectMenu.search("Shared Playlist")
+        try require(reconnectMenu.selected?.id == .playlist("b-pl-1"),
+                    "After reconnecting, loadCatalog must populate the newly connected server's playlists.")
+        print("Command menu navigation and shortcut suspension passed.")
     }
 
     static func pageStateChecks() throws {

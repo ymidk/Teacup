@@ -1021,7 +1021,7 @@ import SwiftUI
         navigation.show(next)
     }
 
-    func focusSearch() { searchFocusRequest += 1; navigate(.page(.search)) }
+    func focusSearch() { navigation.commandMenuOpen = false; searchFocusRequest += 1; navigate(.page(.search)) }
 
     func openArtist(_ name: String, id: String? = nil, catalogID: UUID? = nil) async {
         let origin = server, from = route
