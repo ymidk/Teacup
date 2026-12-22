@@ -429,7 +429,16 @@ class Fixture(BaseHTTPRequestHandler):
                 type(self).scrobbles.append(self.path.split("?", 1)[1])
             repeat = {"id": "heard-sibling", "title": "Another Song", "albumId": "heard-album"}
             if endpoint == "/rest/getArtists.view":
-                if qs.get("u", [""])[0] == "release-scan-503":
+                user = qs.get("u", [""])[0]
+                if user == "command-menu-a":
+                    response["artists"] = {"index": [{"artist": [
+                        {"id": "a-artist-1", "name": "Shared Artist"},
+                    ]}]}
+                elif user == "command-menu-b":
+                    response["artists"] = {"index": [{"artist": [
+                        {"id": "b-artist-1", "name": "Shared Artist"},
+                    ]}]}
+                elif user == "release-scan-503":
                     type(self).release_scan_503_artist_calls += 1
                     artists = [{"id": "ar-national", "name": "The National"}]
                     if type(self).release_scan_503_artist_calls >= 3:
@@ -632,10 +641,38 @@ class Fixture(BaseHTTPRequestHandler):
                         {"id": "al-sg-1", "name": "Bridge Over Troubled Water", "artist": "Simon & Garfunkel", "artistId": "ar-simon-garfunkel", "year": 1970},
                     ]}
             elif endpoint == "/rest/getPlaylists.view":
-                response["playlists"] = {"playlist": [
-                    {"id": "pl-1", "name": "Late Night", "owner": "loading-test"},
-                    {"id": "pl-2", "name": "Focus", "owner": "other-user"},
-                ]}
+                user = qs.get("u", [""])[0]
+                if user == "command-menu-a":
+                    response["playlists"] = {"playlist": [
+                        {"id": "a-pl-1", "name": "Shared Playlist", "owner": "command-menu-a"},
+                    ]}
+                elif user == "command-menu-b":
+                    response["playlists"] = {"playlist": [
+                        {"id": "b-pl-1", "name": "Shared Playlist", "owner": "command-menu-b"},
+                    ]}
+                else:
+                    response["playlists"] = {"playlist": [
+                        {"id": "pl-1", "name": "Late Night", "owner": "loading-test"},
+                        {"id": "pl-2", "name": "Focus", "owner": "other-user"},
+                    ]}
+            elif endpoint == "/rest/search3.view":
+                user = qs.get("u", [""])[0]
+                query = qs.get("query", [""])[0].lower()
+                if user == "command-menu-a":
+                    prefix, label = "a", "A"
+                elif user == "command-menu-b":
+                    prefix, label = "b", "B"
+                else:
+                    prefix, label = None, None
+                if prefix is not None:
+                    result = {}
+                    if "shared" in query or "artist" in query:
+                        result["artist"] = [{"id": f"{prefix}-artist-1", "name": "Shared Artist"}]
+                    if "shared" in query or "album" in query:
+                        result["album"] = [{"id": f"{prefix}-album-1", "name": "Shared Album", "artist": f"Artist {label}"}]
+                    if "shared" in query or "song" in query:
+                        result["song"] = [{"id": f"{prefix}-song-1", "title": "Shared Song", "artist": f"Artist {label}"}]
+                    response["searchResult3"] = result
             self.reply(json.dumps({"subsonic-response": response}), "application/json")
             return
         if len(parts) != 2 or parts[0] not in self.renderers:

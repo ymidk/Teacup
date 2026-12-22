@@ -129,6 +129,7 @@ struct CommandResults {
     static let localLimit = 8
     static let serverLimit = 12
 
+    private(set) var revision = 0
     private(set) var query = ""
     private(set) var local: [CommandItem] = []
     private(set) var server: [CommandItem] = []
@@ -141,7 +142,24 @@ struct CommandResults {
     var items: [CommandItem] { local + server }
     var selected: CommandItem? { items.first { $0.id == selection } }
 
+    /// Drops server-bound results, catalog and selection when the connected server changes while keeping the typed query.
+    mutating func syncRevision(_ revision: Int, suggestions: [CommandItem]) {
+        guard revision != self.revision else { return }
+        self.revision = revision
+        self.suggestions = suggestions
+        catalog = []
+        server = []
+        selection = nil
+        refresh()
+        repairSelection()
+    }
+
     mutating func setCatalog(_ catalog: [CommandItem]) {
+        setCatalog(catalog, forRevision: revision)
+    }
+
+    mutating func setCatalog(_ catalog: [CommandItem], forRevision revision: Int) {
+        guard revision == self.revision else { return }
         let chosen = selected
         let chosenLocalIndex = local.firstIndex { $0.id == selection }
         self.catalog = catalog
@@ -167,7 +185,8 @@ struct CommandResults {
         selection = items.first?.id
     }
 
-    mutating func receive(_ results: SearchResults, for text: String) {
+    mutating func receive(_ results: SearchResults, for text: String, revision: Int? = nil) {
+        guard revision == nil || revision == self.revision else { return }
         guard !query.isEmpty, text == query else { return }
         let found = results.artists.map(CommandItem.init) + results.albums.map(CommandItem.init)
             + results.songs.map(CommandItem.init)
@@ -226,10 +245,12 @@ extension Library {
     /// The server search behind both the Search page and the command menu.
     func searchServer(_ query: String, artists: Int = 12, albums: Int = 12, songs: Int = 60) async throws -> SearchResults {
         guard let server else { return SearchResults() }
+        let startRevision = revision
         let reply = try await server.request("search3", [
             "query": query, "artistCount": String(artists), "albumCount": String(albums), "songCount": String(songs)
         ])
         try Task.checkCancellation()
+        guard revision == startRevision else { return SearchResults() }
         return SearchResults(
             artists: artistDirectory.resolvedSearchArtists(reply.searchResult3?.artist ?? [], matching: query),
             albums: reply.searchResult3?.album ?? [],
@@ -341,6 +362,11 @@ extension Library {
         items.map { SuggestionStamp(id: $0.id, title: $0.title, subtitle: $0.subtitle, symbol: $0.symbol) }
     }
 
+    struct SearchKey: Equatable, Sendable {
+        let query: String
+        let revision: Int
+    }
+
     private enum ServerPhase { case idle, searching, failed }
 
     @State private var text = ""
@@ -391,13 +417,27 @@ extension Library {
         .onExitCommand(perform: close)
         .accessibilityAddTraits(.isModal)
         .onAppear {
+            results.syncRevision(library.revision, suggestions: currentSuggestions)
             results.setSuggestions(currentSuggestions)
             focused = true
         }
-        .task { await Self.loadCatalog(for: library) { results.setCatalog($0) } }
+        .onChange(of: library.revision) {
+            serverPhase = .idle
+            results.syncRevision(library.revision, suggestions: currentSuggestions)
+        }
+        .task(id: library.revision) {
+            let revision = library.revision
+            results.syncRevision(revision, suggestions: suggestions)
+            await Self.loadCatalog(for: library) { results.setCatalog($0, forRevision: revision) }
+        }
         .onChange(of: text) { results.search(text) }
-        .onChange(of: stamps) { results.setSuggestions(currentSuggestions) }
-        .task(id: results.query) { await searchServer(results.query) }
+        .onChange(of: stamps) {
+            results.syncRevision(library.revision, suggestions: currentSuggestions)
+            results.setSuggestions(currentSuggestions)
+        }
+        .task(id: SearchKey(query: results.query, revision: library.revision)) {
+            await searchServer(results.query, revision: library.revision)
+        }
     }
 
     private var suggestions: [CommandItem] {
@@ -478,33 +518,38 @@ extension Library {
 
     /// Updates only the local catalog; suggestions are owned by `onAppear` and `onChange`.
     @MainActor static func loadCatalog(for library: Library, apply: @MainActor ([CommandItem]) -> Void) async {
+        let revision = library.revision
         let initial = await library.commandCatalog()
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, library.revision == revision else { return }
         apply(initial)
         guard let server = library.server else { return }
         async let directory = try? library.loadArtistDirectory()
         if library.cachedPlaylists == nil,
            let playlists = try? await server.request("getPlaylists").playlists?.playlist,
-           !Task.isCancelled, library.server?.historyKey == server.historyKey {
+           !Task.isCancelled, library.revision == revision, library.server?.historyKey == server.historyKey {
             library.cachePlaylists(playlists)
         }
         _ = await directory
+        guard !Task.isCancelled, library.revision == revision else { return }
         let catalog = await library.commandCatalog()
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, library.revision == revision else { return }
         apply(catalog)
     }
 
-    private func searchServer(_ query: String) async {
+    private func searchServer(_ query: String, revision: Int) async {
+        results.syncRevision(revision, suggestions: suggestions)
         guard !query.isEmpty, library.server != nil else { serverPhase = .idle; return }
         do {
             try await library.appClock.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, library.revision == revision else { return }
             serverPhase = .searching
             let found = try await library.searchServer(query, artists: 4, albums: 6, songs: 12)
             try Task.checkCancellation()
-            results.receive(found, for: query)
+            guard library.revision == revision else { return }
+            results.receive(found, for: query, revision: revision)
             serverPhase = .idle
         } catch {
-            if !Task.isCancelled { serverPhase = .failed }
+            if !Task.isCancelled, library.revision == revision { serverPhase = .failed }
         }
     }
 }

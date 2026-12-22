@@ -3145,6 +3145,41 @@ func release(_ origin: URL, route: String) async throws {
                     && results.server.contains { $0.id == .song("te-exact") }
                     && results.server.count == CommandResults.serverLimit,
                     "A selected retained server row must stay selected while fresh results fill the remaining slots.")
+
+        // 8. Switching servers drops old catalog, server rows and selection while keeping the typed query and fencing stale replies.
+        var switched = CommandResults()
+        let albumA = Album(stubFrom: Track(id: "t-a", title: "Track", artist: "Artist A",
+                                           album: "Shared Album", albumId: "a-album-1"))!
+        let albumB = Album(stubFrom: Track(id: "t-b", title: "Track", artist: "Artist B",
+                                           album: "Shared Album", albumId: "b-album-1"))!
+        switched.syncRevision(1, suggestions: [home])
+        switched.setCatalog([CommandItem(artist("a-artist-1", "Shared Artist"))], forRevision: 1)
+        switched.search("Shared Album")
+        switched.receive(SearchResults(albums: [albumA]), for: "Shared Album", revision: 1)
+        try require(switched.selected?.id == .album("a-album-1"), "Server A album must be selected before switching.")
+        switched.syncRevision(2, suggestions: [home])
+        try require(switched.query == "Shared Album" && switched.items.isEmpty && switched.selected == nil,
+                    "Switching servers must drop server A rows and selection while keeping the typed query.")
+        switched.setCatalog([CommandItem(artist("a-artist-1", "Shared Artist"))], forRevision: 1)
+        switched.receive(SearchResults(albums: [albumA]), for: "Shared Album", revision: 1)
+        try require(switched.items.isEmpty && switched.selected == nil,
+                    "Late catalog and search replies from the previous server revision must be ignored.")
+        switched.receive(SearchResults(albums: [albumB]), for: "Shared Album", revision: 2)
+        try require(switched.selected?.id == .album("b-album-1")
+                    && !switched.items.contains { $0.id == .album("a-album-1") },
+                    "Fresh results for the new server revision must replace server A and become selected.")
+
+        // 9. Typing before connecting preserves the query so results land once the server connects.
+        var reconnecting = CommandResults()
+        reconnecting.setSuggestions([home])
+        reconnecting.search("Shared Album")
+        try require(reconnecting.items.isEmpty && reconnecting.selected == nil,
+                    "Searching while disconnected should show no matches.")
+        reconnecting.syncRevision(1, suggestions: [home])
+        try require(reconnecting.query == "Shared Album", "Connecting must preserve the already-typed query.")
+        reconnecting.receive(SearchResults(albums: [albumB]), for: "Shared Album", revision: 1)
+        try require(reconnecting.selected?.id == .album("b-album-1"),
+                    "Results arriving after reconnect must populate and select the matching item.")
         print("Command menu ranking and stale-result checks passed.")
     }
 
@@ -3253,6 +3288,69 @@ func release(_ origin: URL, route: String) async throws {
         try require(menu.selected?.id == .song(path),
                     "The loaded catalog must remain searchable after playback state changes.")
         casting.selectOutput(nil)
+
+        // Switching servers while the command menu is open drops server A's catalog/results and reloads server B's.
+        let serverA = try Server(address: origin.absoluteString, username: "command-menu-a",
+                                 password: "fixture-password", allowLocalHTTP: true)
+        let serverB = try Server(address: origin.absoluteString, username: "command-menu-b",
+                                 password: "fixture-password", allowLocalHTTP: true)
+        let switching = Library(settings: Settings(defaults: defaults))
+        try await switching.connect(serverA, remember: false)
+        let revA = switching.revision
+        var switchMenu = CommandResults()
+        switchMenu.syncRevision(revA, suggestions: switching.commandSuggestions(playerOpen: false, macOutput: "This Mac"))
+        await CommandPalette.loadCatalog(for: switching) { switchMenu.setCatalog($0, forRevision: revA) }
+        switchMenu.search("Shared Album")
+        let keyA = CommandPalette.SearchKey(query: switchMenu.query, revision: switching.revision)
+        let foundA = try await switching.searchServer(switchMenu.query, artists: 4, albums: 6, songs: 12)
+        switchMenu.receive(foundA, for: switchMenu.query, revision: revA)
+        try require(switchMenu.selected?.id == .album("a-album-1"),
+                    "Server A search must select server A's album.")
+
+        try await switching.connect(serverB, remember: false)
+        let revB = switching.revision
+        let keyB = CommandPalette.SearchKey(query: switchMenu.query, revision: switching.revision)
+        try require(revB != revA && keyB != keyA,
+                    "Switching servers must advance library.revision and change the search task key.")
+        switchMenu.syncRevision(revB, suggestions: switching.commandSuggestions(playerOpen: false, macOutput: "This Mac"))
+        try require(switchMenu.query == "Shared Album" && switchMenu.selected == nil && switchMenu.items.isEmpty,
+                    "Switching servers must immediately clear server A items and selection while keeping the typed query.")
+        await CommandPalette.loadCatalog(for: switching) { switchMenu.setCatalog($0, forRevision: revB) }
+        let foundB = try await switching.searchServer(switchMenu.query, artists: 4, albums: 6, songs: 12)
+        switchMenu.receive(foundB, for: switchMenu.query, revision: revB)
+        try require(switchMenu.selected?.id == .album("b-album-1"),
+                    "Searching after switching to server B must select server B's album.")
+        switchMenu.search("Shared Artist")
+        try require(switchMenu.selected?.id == .artist("b-artist-1"),
+                    "Reloaded catalog after switching to server B must return server B's artist.")
+        switchMenu.search("Shared Playlist")
+        try require(switchMenu.selected?.id == .playlist("b-pl-1"),
+                    "Reloaded catalog after switching to server B must return server B's playlist.")
+
+        // Typing a query before reconnecting triggers a fresh search task key and catalog load once connected.
+        let reconnectLib = Library(settings: Settings(defaults: defaults))
+        var reconnectMenu = CommandResults()
+        reconnectMenu.syncRevision(reconnectLib.revision,
+                                   suggestions: reconnectLib.commandSuggestions(playerOpen: false, macOutput: "This Mac"))
+        reconnectMenu.search("Shared Album")
+        let offlineKey = CommandPalette.SearchKey(query: reconnectMenu.query, revision: reconnectLib.revision)
+        try require(try await reconnectLib.searchServer(reconnectMenu.query).isEmpty && reconnectMenu.selected == nil,
+                    "Before connecting, server search must return nothing.")
+        try await reconnectLib.connect(serverB, remember: false)
+        let onlineRev = reconnectLib.revision
+        let onlineKey = CommandPalette.SearchKey(query: reconnectMenu.query, revision: onlineRev)
+        try require(onlineKey != offlineKey,
+                    "Reconnecting must change the command menu's search task key so the typed query is sent.")
+        reconnectMenu.syncRevision(onlineRev,
+                                   suggestions: reconnectLib.commandSuggestions(playerOpen: false, macOutput: "This Mac"))
+        await CommandPalette.loadCatalog(for: reconnectLib) { reconnectMenu.setCatalog($0, forRevision: onlineRev) }
+        let afterReconnect = try await reconnectLib.searchServer(reconnectMenu.query, artists: 4, albums: 6, songs: 12)
+        reconnectMenu.receive(afterReconnect, for: reconnectMenu.query, revision: onlineRev)
+        try require(reconnectMenu.selected?.id == .album("b-album-1"),
+                    "After reconnecting, the previously typed query must return and select the server's album.")
+        reconnectMenu.search("Shared Playlist")
+        try require(reconnectMenu.selected?.id == .playlist("b-pl-1"),
+                    "After reconnecting, loadCatalog must populate the newly connected server's playlists.")
         print("Command menu navigation and shortcut suspension passed.")
     }
 
