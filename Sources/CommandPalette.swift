@@ -141,10 +141,9 @@ struct CommandResults {
     var items: [CommandItem] { local + server }
     var selected: CommandItem? { items.first { $0.id == selection } }
 
-    mutating func setSources(suggestions: [CommandItem], catalog: [CommandItem]) {
+    mutating func setCatalog(_ catalog: [CommandItem]) {
         let chosen = selected
         let chosenLocalIndex = local.firstIndex { $0.id == selection }
-        self.suggestions = suggestions
         self.catalog = catalog
         refresh(preserving: chosen, at: chosenLocalIndex)
         repairSelection()
@@ -391,10 +390,10 @@ extension Library {
         .onExitCommand(perform: close)
         .accessibilityAddTraits(.isModal)
         .onAppear {
-            results.setSources(suggestions: currentSuggestions, catalog: [])
+            results.setSuggestions(currentSuggestions)
             focused = true
         }
-        .task { await loadCatalog() }
+        .task { await Self.loadCatalog(for: library) { results.setCatalog($0) } }
         .onChange(of: text) { results.search(text) }
         .onChange(of: stamps) { results.setSuggestions(currentSuggestions) }
         .task(id: results.query) { await searchServer(results.query) }
@@ -476,8 +475,11 @@ extension Library {
         perform(item.target)
     }
 
-    private func loadCatalog() async {
-        results.setSources(suggestions: suggestions, catalog: await library.commandCatalog())
+    /// Updates only the local catalog; suggestions are owned by `onAppear` and `onChange`.
+    @MainActor static func loadCatalog(for library: Library, apply: @MainActor ([CommandItem]) -> Void) async {
+        let initial = await library.commandCatalog()
+        guard !Task.isCancelled else { return }
+        apply(initial)
         guard let server = library.server else { return }
         async let directory = try? library.loadArtistDirectory()
         if library.cachedPlaylists == nil,
@@ -488,7 +490,7 @@ extension Library {
         _ = await directory
         let catalog = await library.commandCatalog()
         guard !Task.isCancelled else { return }
-        results.setSources(suggestions: suggestions, catalog: catalog)
+        apply(catalog)
     }
 
     private func searchServer(_ query: String) async {

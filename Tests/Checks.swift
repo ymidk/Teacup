@@ -3030,7 +3030,8 @@ func release(_ origin: URL, route: String) async throws {
         var results = CommandResults()
         let home = CommandItem(.page(.home), title: "Home", symbol: "house")
         let queue = CommandItem(.action(.queue), title: "Show Queue", symbol: "list.bullet", keywords: "up next")
-        results.setSources(suggestions: [queue, home], catalog: catalog)
+        results.setSuggestions([queue, home])
+        results.setCatalog(catalog)
         try require(results.items.map(\.id) == [.action(.queue), .page(.home)] && results.selection == .action(.queue),
                     "An empty query must list only the suggestions.")
         results.moveSelection(by: -1)
@@ -3066,19 +3067,20 @@ func release(_ origin: URL, route: String) async throws {
         try require(results.server.isEmpty, "An empty query must never list server results.")
 
         // 6. Names arriving late from the catalog keep the chosen item selected, even when 8+ better matches arrive.
-        results.setSources(suggestions: [], catalog: [CommandItem(song("s3", "Teardrop"))])
+        results.setSuggestions([])
+        results.setCatalog([CommandItem(song("s3", "Teardrop"))])
         results.search("tea")
-        results.setSources(suggestions: [], catalog: catalog)
+        results.setCatalog(catalog)
         try require(results.selection == .song("s3") && results.local.first?.id == .artist("a1"),
                     "A late catalog must not change what Return opens.")
 
         var crowded = CommandResults()
         let theEnd = song("the-end", "The End")
         let manyArtists = (1...(CommandResults.localLimit + 2)).map { CommandItem(artist("the-band-\($0)", "The Band \($0)")) }
-        crowded.setSources(suggestions: [], catalog: [CommandItem(theEnd)])
+        crowded.setCatalog([CommandItem(theEnd)])
         crowded.search("the")
         try require(crowded.selection == .song("the-end"), "The initial local song should be selected.")
-        crowded.setSources(suggestions: [], catalog: manyArtists + [CommandItem(theEnd)])
+        crowded.setCatalog(manyArtists + [CommandItem(theEnd)])
         try require(crowded.selected?.id == .song("the-end")
                     && crowded.local.count == CommandResults.localLimit
                     && crowded.local.first?.id == .artist("the-band-1")
@@ -3096,7 +3098,7 @@ func release(_ origin: URL, route: String) async throws {
                 CommandItem(.songRadio(track), title: "Song Radio", subtitle: track.title, symbol: "dot.radiowaves.left.and.right")
             ]
         }
-        trackSuggestions.setSources(suggestions: playbackSuggestions(for: firstSong), catalog: [])
+        trackSuggestions.setSuggestions(playbackSuggestions(for: firstSong))
         trackSuggestions.moveSelection(by: 1)
         try require(trackSuggestions.selected?.id == .favorite("first", true), "Arrow should select Add to Favorites for First.")
         trackSuggestions.setSuggestions(playbackSuggestions(for: secondSong))
@@ -3115,7 +3117,8 @@ func release(_ origin: URL, route: String) async throws {
         // 7. Broadening a query replaces retained server results with fresh matches while preserving any selected row.
         let fullTea = (1...CommandResults.serverLimit).map { song("tea-\($0)", "Tea Song \($0)") }
         let freshTe = [song("te-exact", "Te")] + (1...CommandResults.serverLimit).map { song("te-\($0)", "Tempo \($0)") }
-        results.setSources(suggestions: [], catalog: [CommandItem(song("local-te", "Teacup"))])
+        results.setSuggestions([])
+        results.setCatalog([CommandItem(song("local-te", "Teacup"))])
         results.search("tea")
         results.receive(SearchResults(songs: fullTea), for: "tea")
         try require(results.server.count == CommandResults.serverLimit, "Initial server reply must fill the limit.")
@@ -3129,7 +3132,8 @@ func release(_ origin: URL, route: String) async throws {
                     "Fresh results for a broadened query must replace retained rows instead of being discarded.")
 
         // When the user selected a retained server item, keep it selected while filling remaining slots with fresh matches.
-        results.setSources(suggestions: [], catalog: [])
+        results.setSuggestions([])
+        results.setCatalog([])
         results.search("tea")
         results.receive(SearchResults(songs: fullTea), for: "tea")
         results.search("te")
@@ -3204,9 +3208,13 @@ func release(_ origin: URL, route: String) async throws {
         var menu = CommandResults()
         let beforeSuggestions = casting.commandSuggestions(playerOpen: false, macOutput: "This Mac")
         let beforeStamps = CommandPalette.suggestionStamps(for: beforeSuggestions)
-        menu.setSources(suggestions: beforeSuggestions, catalog: [])
+        menu.setSuggestions(beforeSuggestions)
         try require(menu.selected?.id == .action(.playPause) && menu.selected?.title == "Pause",
                     "A playing cast must select Pause by default.")
+        var catalogUpdates: [[CommandItem]] = []
+        let catalogLoad = Task {
+            await CommandPalette.loadCatalog(for: casting) { catalogUpdates.append($0) }
+        }
         casting.toggle()
         let duringSuggestions = casting.commandSuggestions(playerOpen: false, macOutput: "This Mac")
         let duringStamps = CommandPalette.suggestionStamps(for: duringSuggestions)
@@ -3219,8 +3227,14 @@ func release(_ origin: URL, route: String) async throws {
         try require(afterStamps != duringStamps && afterStamps != beforeStamps,
                     "Suggestion stamps must change when canStartPlayback returns so the menu refreshes to Play.")
         menu.setSuggestions(afterSuggestions)
+        await catalogLoad.value
+        try require(!catalogUpdates.isEmpty, "loadCatalog must deliver the local catalog.")
+        for catalog in catalogUpdates { menu.setCatalog(catalog) }
         try require(menu.selected?.id == .action(.playPause) && menu.selected?.title == "Play",
-                    "Once the cast pauses, the selected Play/Pause row must update from Pause to Play.")
+                    "Once the cast pauses, finishing loadCatalog must keep the fresh Play row.")
+        menu.search("Cast Song")
+        try require(menu.selected?.id == .song(path),
+                    "The loaded catalog must remain searchable after playback state changes.")
         casting.selectOutput(nil)
         print("Command menu navigation and shortcut suspension passed.")
     }
