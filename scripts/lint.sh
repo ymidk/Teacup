@@ -122,7 +122,11 @@ motion_case_re = re.compile(r'^\s*case \.(quick|standard|slow|spring):\s')
 approved_motion_re = re.compile(
     r'\bMotion\s*\.\s*(?:quick|standard|slow|spring)\s*\.\s*animation\s*\(\s*reduceMotion:(?!\s*false\b)'
 )
-approved_modifier_re = re.compile(r'\.motion\s*\(\s*\.(?:quick|standard|slow|spring)\b')
+approved_modifier_re = re.compile(
+    r'\.motion\s*\(\s*(?:[^,():?]+\?\s*(?:Motion\s*)?\.(?:quick|standard|slow|spring)\s*:\s*)?'
+    r'(?:Motion\s*)?\.(?:quick|standard|slow|spring)\b'
+)
+regex_literal_re = re.compile(r'(#+)/[\s\S]*?/\1|(?<![^\s(,=:\[{])/(?![\s/*])(?:\\.|[^/\\\n])+/')
 radius_re = re.compile(
     r'\bcornerRadius\s*:(?!\s*(?:[^,():?]+\?\s*Radius\.(?:small|control|card|panel)\s*:\s*)?Radius\.(?:small|control|card|panel)\s*[,)])'
     r'|\.cornerRadius\s*\('
@@ -136,8 +140,9 @@ anim_re = re.compile(
     r'|\bAnimation\s*\.'
     r'|\.animation\s*\(\s*(?!minimumInterval:)'
     r'|\bwithAnimation\b(?!\s*\(\s*APPROVED\b)'
-    r'|\bTransaction\s*\(\s*animation\s*:(?!\s*APPROVED\b)'
-    r'|\.animation\s*=(?!=)(?!\s*APPROVED\b)'
+    r'|\bTransaction\s*\(\s*animation\s*:(?!\s*(?:APPROVED|nil)\b)'
+    r'|\bwithTransaction\s*\(\s*\\\.animation\b(?!\s*,\s*(?:APPROVED|nil)\b)'
+    r'|\.animation\s*=(?!=)(?!\s*(?:APPROVED|nil)\b)'
     r'|\.(?:phaseAnimator|keyframeAnimator)\s*\('
     r'|\bAPPROVED\b[^\n;{}]*\??\s*\.\s*(?:speed|delay|repeatCount|repeatForever)\s*\('
 )
@@ -169,6 +174,9 @@ def strip_comments_and_strings(text: str) -> str:
                     else:
                         out.append("\n" if text[i] == "\n" else " ")
                         i += 1
+            elif literal := regex_literal_re.match(text, i):
+                out.append("".join("\n" if ch == "\n" else " " for ch in literal.group(0)))
+                i = literal.end()
             else:
                 h = 0
                 while i + h < n and text[i + h] == "#":
