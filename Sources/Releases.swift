@@ -213,7 +213,7 @@ struct ArtistRelease: Codable, Identifiable, Sendable {
         }
     }
 
-    func libraryAlbum(in index: AlbumIndex, matchArtist: Bool = false) -> Album? {
+    func libraryAlbum(in index: AlbumIndex, matchArtist: Bool = false, allowNearbyYear: Bool = false) -> Album? {
         if let tagged = index.byMBID[id] { return tagged }
         for edition in releases ?? [] {
             if let tagged = index.byMBID[edition.id] { return tagged }
@@ -233,9 +233,10 @@ struct ArtistRelease: Codable, Identifiable, Sendable {
             creditNames = []
             creditArtistIDs = []
         }
-        func match(in bucket: [AlbumIndex.Entry]?) -> Album? {
+        func match(in bucket: [AlbumIndex.Entry]?, requireImpreciseDate: Bool = false) -> Album? {
             bucket?.first { entry in
                 guard !entry.album.hasReleaseType || entry.album.isAlbum == isAlbum else { return false }
+                if requireImpreciseDate, entry.album.releaseDate.month != nil { return false }
                 guard matchArtist else { return true }
                 return !entry.artistMBIDs.isDisjoint(with: creditArtistIDs)
                     || !entry.artistNames.isDisjoint(with: creditNames)
@@ -244,21 +245,23 @@ struct ArtistRelease: Codable, Identifiable, Sendable {
         if let exact = match(in: index.byTitleYear[AlbumIndex.key(title: title, year: date.year)]) {
             return exact
         }
-        if let year = date.year {
-            for adjacent in [year - 1, year + 1] {
-                if let nearby = match(in: index.byTitleYear[AlbumIndex.key(title: title, year: adjacent)]) {
-                    return nearby
-                }
+        if allowNearbyYear, let year = date.year, let month = date.month {
+            let adjacentYear: Int? = switch month {
+            case 1: year - 1
+            case 12: year + 1
+            default: nil
             }
-            if let undated = match(in: index.byTitleYear[AlbumIndex.key(title: title, year: nil)]) {
-                return undated
+            if let adjacentYear,
+               let nearby = match(in: index.byTitleYear[AlbumIndex.key(title: title, year: adjacentYear)],
+                                  requireImpreciseDate: true) {
+                return nearby
             }
         }
         return nil
     }
 
-    func libraryAlbum(in albums: [Album], matchArtist: Bool = false) -> Album? {
-        libraryAlbum(in: AlbumIndex(albums), matchArtist: matchArtist)
+    func libraryAlbum(in albums: [Album], matchArtist: Bool = false, allowNearbyYear: Bool = false) -> Album? {
+        libraryAlbum(in: AlbumIndex(albums), matchArtist: matchArtist, allowNearbyYear: allowNearbyYear)
     }
 }
 
@@ -296,8 +299,8 @@ struct HomeRelease: Identifiable, Sendable {
         let ownedIndex = ArtistRelease.AlbumIndex(owned)
         let additionalIndex = additionalLibraryAlbums.isEmpty ? nil : ArtistRelease.AlbumIndex(additionalLibraryAlbums)
         let releases = catalog.map { release in
-            let album = release.libraryAlbum(in: ownedIndex)
-                ?? additionalIndex.flatMap { release.libraryAlbum(in: $0, matchArtist: true) }
+            let album = release.libraryAlbum(in: ownedIndex, allowNearbyYear: true)
+                ?? additionalIndex.flatMap { release.libraryAlbum(in: $0, matchArtist: true, allowNearbyYear: true) }
             return Self(album: album, catalog: release)
         }
         var represented = Set(releases.compactMap { $0.album?.id })
@@ -318,7 +321,7 @@ struct HomeRelease: Identifiable, Sendable {
         var matchedAlbums = Set<String>()
         var seenReleases = Set<UUID>()
         var items = catalog.filter { $0.isAlbum && seenReleases.insert($0.id).inserted }.map { release in
-            let album = release.libraryAlbum(in: index, matchArtist: true)
+            let album = release.libraryAlbum(in: index, matchArtist: true, allowNearbyYear: true)
             if let album { matchedAlbums.insert(album.id) }
             return Self(album: album, catalog: release)
         }
@@ -488,20 +491,29 @@ actor ReleaseCatalog {
             }.joined(separator: " OR ")
             let response = try await releaseGroups(query)
             for (ids, albums) in artists {
-                var evidence: [UUID: Set<String>] = [:]
-                for release in response where release.libraryAlbum(in: albums) != nil {
-                    let credited = Set((release.credits ?? []).map { $0.artist.id }).intersection(ids)
-                    if credited.count == 1, let id = credited.first {
-                        evidence[id, default: []].insert(Self.normalizedName(release.title))
-                    }
-                }
-                let ranked = evidence.sorted { $0.value.count > $1.value.count }
-                if let match = ranked.first, ranked.count == 1 || match.value.count > ranked[1].value.count {
-                    identifiers.insert(match.key)
+                if let match = Self.disambiguateArtistID(candidates: ids, albums: albums, response: response) {
+                    identifiers.insert(match)
                 }
             }
         }
         return identifiers
+    }
+
+    nonisolated static func disambiguateArtistID(candidates ids: Set<UUID>, albums: [Album],
+                                                 response: [ArtistRelease]) -> UUID? {
+        let index = ArtistRelease.AlbumIndex(albums)
+        var evidence: [UUID: Set<String>] = [:]
+        for release in response where release.libraryAlbum(in: index) != nil {
+            let credited = Set((release.credits ?? []).map { $0.artist.id }).intersection(ids)
+            if credited.count == 1, let id = credited.first {
+                evidence[id, default: []].insert(Self.normalizedName(release.title))
+            }
+        }
+        let ranked = evidence.sorted { $0.value.count > $1.value.count }
+        if let match = ranked.first, ranked.count == 1 || match.value.count > ranked[1].value.count {
+            return match.key
+        }
+        return nil
     }
 
     func recentReleases(artist name: String, id: String?) async throws -> Result {

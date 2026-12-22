@@ -1396,8 +1396,9 @@ import SwiftUI
         let sameArtists = cached?.artists == artistKeys
         let former = sameArtists ? savedReleases : []
         let progress = sameArtists ? cached?.progress : nil
+        let albums = local ?? homeReleases.compactMap(\.album)
         if cached != nil && !sameArtists {
-            homeReleases = HomeRelease.merge(albums: local ?? homeReleases.compactMap(\.album).filter { $0.releaseDate.isRecent() }, catalog: [])
+            homeReleases = HomeRelease.merge(albums: albums, catalog: [])
         }
         if !refresh, let cached, sameArtists, progress == nil, Date.now.timeIntervalSince(cached.savedAt) < 21600 {
             session.homeReleaseScanPhase = .idle(incomplete: local == nil); return
@@ -1411,7 +1412,6 @@ import SwiftUI
             .map(\.0)
 
         let scanStarted = Date.now
-        let albums = local ?? homeReleases.compactMap(\.album).filter { $0.releaseDate.isRecent() }
         var remaining = (progress?.remaining ?? Set(artistKeys)).intersection(artistKeys)
         var planned = remaining
         let outstanding = ordered.filter { planned.remove(key($0)) != nil }

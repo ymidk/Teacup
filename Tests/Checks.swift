@@ -283,6 +283,7 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("denonWakeDroppedStreamCheck") { try await denonWakeDroppedStreamCheck(origin) },
             CheckCase("denonWakeStuckDropCheck") { try await denonWakeStuckDropCheck(origin) },
             CheckCase("releaseResumeCheck") { try await releaseResumeCheck(origin) },
+            CheckCase("releaseRefreshFallbackCheck") { try await releaseRefreshFallbackCheck(origin) },
             CheckCase(parallel: "invariantPlaybackQueueChecks") { try InvariantChecks.playbackQueueChecks() },
             CheckCase(parallel: "invariantReleaseDateChecks") { try InvariantChecks.releaseDateChecks() },
             CheckCase(parallel: "invariantListenTrackerChecks") { try InvariantChecks.listenTrackerChecks() },
@@ -3295,7 +3296,111 @@ func release(_ origin: URL, route: String) async throws {
                                                   additionalLibraryAlbums: [mbidFeaturedAlbum], asOf: now)
         try require(refreshedMBID.count == 1 && refreshedMBID.first?.album?.id == "al-mbid",
                     "HomeRelease.refreshed must retain direct MBID matches for additional library albums.")
+
+        // 8. Undated and precise earlier self-titled albums must NOT falsely match a newer self-titled release.
+        let undatedSelfTitled = try decodeAlbum("""
+            {"id":"al-undated","name":"Self Titled","artist":"Same Artist","releaseTypes":["album"]}
+            """)
+        let earlierFullDate = try decodeAlbum("""
+            {"id":"al-2025-jan","name":"Self Titled","artist":"Same Artist","year":2025,
+             "releaseDate":{"year":2025,"month":1,"day":10},"releaseTypes":["album"]}
+            """)
+        let earlierYearOnly = try decodeAlbum("""
+            {"id":"al-2025-yr","name":"Self Titled","artist":"Same Artist","year":2025,"releaseTypes":["album"]}
+            """)
+        let late2026Release = ArtistRelease(
+            id: UUID(), title: "Self Titled", format: "Album", firstReleaseDate: "2026-11-20", releases: nil,
+            credits: [.init(artist: .init(id: UUID(), name: "Same Artist"), name: "Same Artist", joinphrase: nil)]
+        )
+        let jan2026Release = ArtistRelease(
+            id: UUID(), title: "Self Titled", format: "Album", firstReleaseDate: "2026-01-15", releases: nil,
+            credits: [.init(artist: .init(id: UUID(), name: "Same Artist"), name: "Same Artist", joinphrase: nil)]
+        )
+        let dec2025Release = ArtistRelease(
+            id: UUID(), title: "Self Titled", format: "Album", firstReleaseDate: "2025-12-27", releases: nil,
+            credits: [.init(artist: .init(id: UUID(), name: "Same Artist"), name: "Same Artist", joinphrase: nil)]
+        )
+        let year2026Only = try decodeAlbum("""
+            {"id":"al-2026-yr","name":"Self Titled","artist":"Same Artist","year":2026,"releaseTypes":["album"]}
+            """)
+        try require(HomeRelease.refreshed([late2026Release], saved: [], albums: [undatedSelfTitled], asOf: now).first?.album == nil,
+                    "Undated same-title library album must not match a new release.")
+        try require(HomeRelease.refreshed([late2026Release], saved: [], albums: [earlierFullDate], asOf: now).first?.album == nil,
+                    "Full-date 2025-01-10 album must not match a 2026-11-20 release.")
+        try require(HomeRelease.refreshed([jan2026Release], saved: [], albums: [earlierFullDate], asOf: now).first?.album == nil,
+                    "Full-date 2025-01-10 album must not match a 2026-01-15 release.")
+        try require(HomeRelease.refreshed([late2026Release], saved: [], albums: [earlierYearOnly], asOf: now).first?.album == nil,
+                    "Year-only 2025 album must not match a November 2026 release.")
+        try require(HomeRelease.refreshed([jan2026Release], saved: [], albums: [earlierYearOnly], asOf: now).first?.album?.id == "al-2025-yr",
+                    "Year-only 2025 album should match a compatible January 2026 release.")
+        try require(HomeRelease.refreshed([dec2025Release], saved: [], albums: [year2026Only], asOf: now).first?.album?.id == "al-2026-yr",
+                    "Year-only 2026 album should match a compatible December 2025 release.")
+
+        // 9. Artist disambiguation requires exact year matches so homonymous artists do not tie or misidentify.
+        let novaA = UUID()
+        let novaB = UUID()
+        let novaLibraryAlbum = try decodeAlbum("""
+            {"id":"al-home-2024","name":"Home","artist":"Nova","year":2024,"releaseTypes":["album"]}
+            """)
+        let novaARelease = ArtistRelease(
+            id: UUID(), title: "Home", format: "Album", firstReleaseDate: "2024-01-10", releases: nil,
+            credits: [.init(artist: .init(id: novaA, name: "Nova"), name: "Nova", joinphrase: nil)]
+        )
+        let novaBRelease = ArtistRelease(
+            id: UUID(), title: "Home", format: "Album", firstReleaseDate: "2023-12-20", releases: nil,
+            credits: [.init(artist: .init(id: novaB, name: "Nova"), name: "Nova", joinphrase: nil)]
+        )
+        let resolvedBoth = ReleaseCatalog.disambiguateArtistID(
+            candidates: [novaA, novaB], albums: [novaLibraryAlbum], response: [novaARelease, novaBRelease]
+        )
+        try require(resolvedBoth == novaA,
+                    "Artist disambiguation must require exact year and pick artist A (2024) over artist B (2023).")
+        let resolvedOnlyB = ReleaseCatalog.disambiguateArtistID(
+            candidates: [novaA, novaB], albums: [novaLibraryAlbum], response: [novaBRelease]
+        )
+        try require(resolvedOnlyB == nil,
+                    "Artist disambiguation must not misidentify artist B from an adjacent-year release.")
         print("New Release library matching checks passed.")
+    }
+
+    @MainActor static func releaseRefreshFallbackCheck(_ origin: URL) async throws {
+        let suiteName = "local.teacup.release-refresh-fallback"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw CheckFailure("No fixture preferences available.")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let server = try Server(address: origin.absoluteString, username: "release-scan-503", password: "fixture-password",
+                                allowLocalHTTP: true)
+        let calendar = Calendar(identifier: .gregorian)
+        let cutoff = calendar.date(byAdding: .year, value: -1, to: Date.now)!
+        let recentPrevYearDate = calendar.date(byAdding: .day, value: 5, to: cutoff)!
+        let releaseDateStr = recentPrevYearDate.formatted(.iso8601.year().month().day().dateSeparator(.dash))
+        let release = ArtistRelease(
+            id: UUID(), title: "Late Year LP", format: "Album", firstReleaseDate: releaseDateStr, releases: nil,
+            credits: [.init(artist: .init(id: UUID(), name: "The National"), name: "The National", joinphrase: nil)]
+        )
+
+        let library = Library(clock: TestClock())
+        library.server = server
+        let settings = Settings(defaults: defaults)
+
+        // 1. First scan succeeds and matches the year-only previous-year album to the recent catalog release.
+        await library.loadHomeReleases(refresh: true, settings: settings) { _, _, _ in [release] }
+        try require(library.homeReleases.count == 1 && library.homeReleases.first?.album?.id == "al-prev-year",
+                    "Initial scan must match year-only previous-year library album.")
+
+        // 2. Refresh when getAlbumList2 fails (HTTP 503) with unchanged artists preserves the matched album.
+        await library.loadHomeReleases(refresh: true, settings: settings) { _, _, _ in [release] }
+        try require(library.homeReleases.count == 1 && library.homeReleases.first?.album?.id == "al-prev-year",
+                    "Failed getAlbumList2 refresh must preserve previously matched year-only album.")
+
+        // 3. Refresh when getAlbumList2 fails (HTTP 503) and artist list changed also preserves the matched album.
+        await library.loadHomeReleases(refresh: true, settings: settings) { _, _, _ in [release] }
+        try require(library.homeReleases.count == 1 && library.homeReleases.first?.album?.id == "al-prev-year",
+                    "Failed getAlbumList2 refresh after artist list change must preserve previously matched year-only album.")
+        print("Release refresh fallback preserves year-only library matches.")
     }
 }
 
