@@ -151,7 +151,7 @@ enum ServerConnectionMode: Identifiable {
                     fieldLabel("Server")
                     field(focus: .address) {
                         HStack(spacing: 4) {
-                            let protocolShape = RoundedRectangle(cornerRadius: 4)
+                            let protocolShape = RoundedRectangle(cornerRadius: Radius.small)
                             Menu {
                                 ForEach(ProtocolChoice.allCases) { choice in
                                     Button(choice.rawValue + "://") { scheme = choice }
@@ -266,8 +266,8 @@ enum ServerConnectionMode: Identifiable {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 9)
             .frame(height: 32)
-            .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(RoundedRectangle(cornerRadius: 7))
+            .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: Radius.control))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.control))
             .onTapGesture { focused = target }
     }
 

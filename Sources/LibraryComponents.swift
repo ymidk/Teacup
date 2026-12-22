@@ -224,8 +224,8 @@ import SwiftUI
         .padding(19)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
-            RoundedRectangle(cornerRadius: 15).fill(.regularMaterial)
-                .overlay { RoundedRectangle(cornerRadius: 15).fill(canvas.opacity(0.28)) }
+            RoundedRectangle(cornerRadius: Radius.card).fill(.regularMaterial)
+                .overlay { RoundedRectangle(cornerRadius: Radius.card).fill(canvas.opacity(0.28)) }
         }
     }
 }
@@ -490,7 +490,7 @@ import SwiftUI
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
-                    .modifier(SubtleRow(fill: current ? selection.opacity(0.12) : (index.isMultiple(of: 2) ? .white.opacity(0.035) : .clear), cornerRadius: 10))
+                    .modifier(SubtleRow(fill: current ? selection.opacity(0.12) : (index.isMultiple(of: 2) ? .white.opacity(0.035) : .clear), cornerRadius: Radius.card))
                     .onTapGesture {
                         if library.canRequestPlayback { play() }
                     }

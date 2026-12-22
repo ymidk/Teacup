@@ -26,7 +26,56 @@ let selection = Color(red: 0xBB / 255.0, green: 0x84 / 255.0, blue: 0xFD / 255.0
 let navigationHeight: CGFloat = 49
 let playerClearance: CGFloat = 96
 
+/// The app's only corner radii. Pick the one that names the role rather than adding a value in between.
+enum Radius {
+    /// Labels and fields inside another control.
+    static let small: CGFloat = 5
+    /// Buttons, text fields and artwork.
+    static let control: CGFloat = 8
+    /// Rows, cards and banners.
+    static let card: CGFloat = 12
+    /// Surfaces that float over the window: the rail, queue, transport and player.
+    static let panel: CGFloat = 20
+}
+
+/// The app's only animation timings.
+enum Motion {
+    /// Hover, press and other direct feedback.
+    case quick
+    /// Panels, pages and selection.
+    case standard
+    /// Scrolling to a new place.
+    case slow
+    /// A symbol swapping for another.
+    case spring
+
+    func animation(reduceMotion: Bool) -> Animation? {
+        guard !reduceMotion else { return nil }
+        return switch self {
+        case .quick: .easeOut(duration: 0.12)
+        case .standard: .easeInOut(duration: 0.18)
+        case .slow: .easeInOut(duration: 0.25)
+        case .spring: .snappy(duration: 0.18)
+        }
+    }
+}
+
+private struct MotionModifier<Value: Equatable>: ViewModifier {
+    let motion: Motion
+    let value: Value
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.animation(motion.animation(reduceMotion: reduceMotion), value: value)
+    }
+}
+
 extension View {
+    /// Animates changes to `value` with one of the app's timings, or not at all when Reduce Motion is on.
+    func motion<Value: Equatable>(_ motion: Motion, value: Value) -> some View {
+        modifier(MotionModifier(motion: motion, value: value))
+    }
+
     func frostedSurface<S: Shape>(in shape: S, shade: Color = canvas.opacity(0.28)) -> some View {
         background {
             shape.fill(.regularMaterial)
@@ -115,7 +164,7 @@ struct HoverZoomModifier: ViewModifier {
         if enabled {
             content
                 .scaleEffect(hovering && !reduceMotion ? 1.035 : 1)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: hovering)
+                .motion(.standard, value: hovering)
                 .onHover { hovering = $0 }
         } else {
             content
@@ -175,9 +224,9 @@ struct HoverZoomModifier: ViewModifier {
                 }
             }
             .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                     .stroke(.white.opacity(0.09), lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
@@ -192,7 +241,7 @@ struct HoverZoomModifier: ViewModifier {
                 artwork = nil
                 loadedKey = key
                 if let id, let server, let local = await server.artwork(id, size: pixels), !Task.isCancelled {
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                    withAnimation(Motion.quick.animation(reduceMotion: reduceMotion)) {
                         artwork = local
                         loadedKey = key
                     }
@@ -200,7 +249,7 @@ struct HoverZoomModifier: ViewModifier {
                 }
                 guard !Task.isCancelled, let catalog = release?.catalog,
                       let archived = await CatalogCover.artwork(catalog.id, maxPixels: pixels), !Task.isCancelled else { return }
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                withAnimation(Motion.quick.animation(reduceMotion: reduceMotion)) {
                     artwork = archived
                     loadedKey = key
                 }
@@ -234,7 +283,7 @@ struct HoverZoomModifier: ViewModifier {
         .task {
             do { try await clock.sleep(for: delay) } catch { return }
             guard !Task.isCancelled else { return }
-            withAnimation(reduceMotion ? nil : .easeIn(duration: 0.14)) {
+            withAnimation(Motion.quick.animation(reduceMotion: reduceMotion)) {
                 visible = true
             }
         }
@@ -652,7 +701,7 @@ struct SubtleRow: ViewModifier {
     var fill: Color = .clear
     var pressed = false
     var showsKeyboardFocus = false
-    var cornerRadius: CGFloat = 10
+    var cornerRadius = Radius.card
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.isFocused) private var focused
@@ -668,12 +717,12 @@ struct SubtleRow: ViewModifier {
         content
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(fill)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: fill)
+                    .motion(.quick, value: fill)
             }
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(Color.white.opacity(highlight * 0.45))
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: highlight)
+                    .motion(.quick, value: highlight)
             }
             .contentShape(Rectangle())
             .onHover { hovered = $0 }
@@ -749,7 +798,7 @@ struct ButtonFeedback: ViewModifier {
             .opacity(isEnabled ? (pressed ? 0.72 : 1) : 0.38)
             .background {
                 if let container {
-                    RoundedRectangle(cornerRadius: 8)
+                    RoundedRectangle(cornerRadius: Radius.control)
                         .fill(pressed ? textColor.opacity(0.24) : active ? textColor.opacity(0.14) : container)
                 } else if !underlined {
                     let fill = pressed ? Color.white.opacity(0.18) : active ? Color.white.opacity(0.10) : .clear
@@ -759,7 +808,7 @@ struct ButtonFeedback: ViewModifier {
                         GeometryReader { geometry in
                             // A bare word or glyph gets room around it; a control with its own frame is already big enough.
                             let bare = geometry.size.height < 20
-                            RoundedRectangle(cornerRadius: 7)
+                            RoundedRectangle(cornerRadius: Radius.control)
                                 .fill(fill)
                                 .padding(.horizontal, bare ? -6 : 0)
                                 .padding(.vertical, bare ? -3 : 0)
@@ -768,8 +817,8 @@ struct ButtonFeedback: ViewModifier {
                 }
             }
             .scaleEffect(pressed && !reduceMotion && isEnabled ? 0.96 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: active)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: pressed)
+            .motion(.quick, value: active)
+            .motion(.quick, value: pressed)
             .onHover { hovered = $0 }
     }
 }
@@ -792,7 +841,7 @@ struct ControlTooltip: ViewModifier {
             .onHover { value in
                 hovered = value
                 if !value {
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.09)) { visible = false }
+                    withAnimation(Motion.quick.animation(reduceMotion: reduceMotion)) { visible = false }
                 }
             }
             .task(id: hovered) {
@@ -800,7 +849,7 @@ struct ControlTooltip: ViewModifier {
                 do {
                     try await clock.sleep(for: .milliseconds(450))
                     if hovered && !Task.isCancelled {
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { visible = true }
+                        withAnimation(Motion.standard.animation(reduceMotion: reduceMotion)) { visible = true }
                     }
                 } catch {}
             }
@@ -830,7 +879,7 @@ extension View {
                         .foregroundStyle(textColor)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 4)
-                        .background(surface, in: RoundedRectangle(cornerRadius: 5))
+                        .background(surface, in: RoundedRectangle(cornerRadius: Radius.small))
                         .shadow(color: .black.opacity(0.25), radius: 4, y: 2)
                         .fixedSize()
                         // A zero-height strip along the control's bottom edge: the label hangs below it.
@@ -866,10 +915,10 @@ extension View {
             Image(systemName: symbol)
                 .font(font)
                 .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: symbol)
+                .motion(.spring, value: symbol)
                 .frame(width: width, height: height)
                 .foregroundStyle(active ? activeColor : inactiveColor)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: active)
+                .motion(.standard, value: active)
                 .contentShape(Rectangle())
         }
         .buttonStyle(SubtleButton(highlight: highlight))
@@ -941,7 +990,7 @@ extension View {
             }
         }
         .padding(10)
-        .background(surface, in: RoundedRectangle(cornerRadius: 9))
+        .background(surface, in: RoundedRectangle(cornerRadius: Radius.control))
     }
 
     @ViewBuilder private var field: some View {
@@ -980,13 +1029,13 @@ extension View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 .frame(maxWidth: 420, alignment: .leading)
-                .frostedSurface(in: RoundedRectangle(cornerRadius: 14), shade: chrome.opacity(0.68))
+                .frostedSurface(in: RoundedRectangle(cornerRadius: Radius.card), shade: chrome.opacity(0.68))
                 .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
         } else {
             content
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(surface.opacity(0.9), in: RoundedRectangle(cornerRadius: 10))
+                .background(surface.opacity(0.9), in: RoundedRectangle(cornerRadius: Radius.card))
         }
     }
 }
@@ -1005,7 +1054,7 @@ extension View {
             }
         }
         .padding(tinted ? 12 : 0)
-        .background(tinted ? selection.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .background(tinted ? selection.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: Radius.control))
     }
 }
 
@@ -1074,7 +1123,7 @@ extension View {
             }
             .padding(card ? 8 : 7)
             .contentShape(Rectangle())
-            .background(card ? surface : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .background(card ? surface : .clear, in: RoundedRectangle(cornerRadius: Radius.card))
         }
         .buttonStyle(SubtleButton(row: true))
     }
@@ -1095,7 +1144,7 @@ extension View {
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(surface, in: RoundedRectangle(cornerRadius: 10))
+            .background(surface, in: RoundedRectangle(cornerRadius: Radius.card))
         } else {
             VStack(spacing: 8) {
                 Image(systemName: icon).font(.title2).accessibilityHidden(true)

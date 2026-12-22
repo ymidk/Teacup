@@ -19,7 +19,7 @@ struct MovingCover: View {
             if let frame {
                 Image(decorative: frame, scale: 1)
                     .resizable().scaledToFill().frame(width: size, height: size)
-                    .clipped().clipShape(RoundedRectangle(cornerRadius: 9))
+                    .clipped().clipShape(RoundedRectangle(cornerRadius: Radius.control))
             }
         }
         .accessibilityHidden(true)
@@ -192,7 +192,7 @@ struct AirPlayPicker: NSViewRepresentable {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .opacity(enabled ? 1 : 0.40).contentShape(Rectangle())
             .onHover { hovered = $0 }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: visuals.halo)
+            .motion(.quick, value: visuals.halo)
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { change in
                     guard enabled else { return }
@@ -258,7 +258,7 @@ struct AirPlayPicker: NSViewRepresentable {
                 Image(systemName: pausable ? "pause.fill" : "play.fill")
                     .font(.system(size: expanded ? 37 : 23, weight: .semibold)).foregroundStyle(Color.white)
                     .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                    .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: pausable)
+                    .motion(.spring, value: pausable)
                     .frame(width: expanded ? 57 : 44, height: expanded ? 50 : 36).contentShape(Rectangle())
             }
             .accessibilityLabel(pausable ? "Pause" : "Play").help(pausable ? "Pause" : "Play")
@@ -440,14 +440,14 @@ struct AirPlayPicker: NSViewRepresentable {
                         LinearGradient(colors: [canvas.opacity(0.18), canvas.opacity(0.85)], startPoint: .topLeading, endPoint: .bottomTrailing)
                     }.accessibilityHidden(true)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
                         .stroke(LinearGradient(colors: [.white.opacity(0.16), .white.opacity(0.05)], startPoint: .top, endPoint: .bottom), lineWidth: 0.75)
                         .allowsHitTesting(false)
                 }
-                .background { RoundedRectangle(cornerRadius: 26, style: .continuous).fill(surface).shadow(color: .black.opacity(0.28), radius: 28, y: 12) }
-                .contentShape(RoundedRectangle(cornerRadius: 26)).onTapGesture {}
+                .background { RoundedRectangle(cornerRadius: Radius.panel, style: .continuous).fill(surface).shadow(color: .black.opacity(0.28), radius: 28, y: 12) }
+                .contentShape(RoundedRectangle(cornerRadius: Radius.panel)).onTapGesture {}
             }
         }
         .frame(maxWidth: 1120, maxHeight: 780).onExitCommand(perform: close)
@@ -539,7 +539,7 @@ struct AirPlayPicker: NSViewRepresentable {
     }
 
     private func toggle(_ selection: ExpandedPlayerPanel) {
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+        withAnimation(Motion.standard.animation(reduceMotion: reduceMotion)) {
             panelRaw = (panel == selection ? ExpandedPlayerPanel.controls : selection).rawValue
         }
     }
@@ -571,7 +571,7 @@ struct AirPlayPicker: NSViewRepresentable {
                         .verticalEdgeFade(20)
                         .onChange(of: active, initial: true) { previous, index in
                             guard let index else { if !lyrics.lines.isEmpty { scroll.scrollTo(0, anchor: .top) }; return }
-                            withAnimation(reduceMotion || previous == nil ? nil : .easeInOut(duration: 0.25)) {
+                            withAnimation(Motion.slow.animation(reduceMotion: reduceMotion || previous == nil)) {
                                 scroll.scrollTo(index, anchor: UnitPoint(x: 0, y: 0.32))
                             }
                         }
@@ -600,7 +600,7 @@ struct AirPlayPicker: NSViewRepresentable {
         let label = Text(line.value.isEmpty ? "♪" : line.value)
             .font(.system(size: synced ? 27 : 23, weight: .bold)).multilineTextAlignment(.leading)
             .foregroundStyle(textColor.opacity(opacity)).frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle()).animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: opacity)
+            .contentShape(Rectangle()).motion(.standard, value: opacity)
         if synced, let start = line.start {
             Button { library.seek(start / 1000) } label: { label }
                 .buttonStyle(TextLinkButton()).accessibilityAddTraits(distance == 0 ? .isSelected : [])
