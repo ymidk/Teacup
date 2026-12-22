@@ -1197,6 +1197,61 @@ private final class DLNAAudioFile: Sendable {
 
     private struct InvalidInitialRange: Error {}
 
+    private static func safeMimeType(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty, raw.count <= 64,
+              raw.utf8.allSatisfy({ (33...126).contains($0) }) else { return nil }
+        return raw
+    }
+
+    private static func readErrorBody(from url: URL?, maxBytes: Int = 65_536) -> (data: Data?, byteCount: Int64?) {
+        guard let url else { return (nil, nil) }
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { return (nil, nil) }
+        let byteCount = Int64(size)
+        guard size > 0, size <= maxBytes, let data = try? Data(contentsOf: url) else {
+            return (nil, byteCount)
+        }
+        return (data, byteCount)
+    }
+
+    private static func subsonicErrorCode(in data: Data?) -> Int? {
+        guard let data,
+              let reply = try? JSONDecoder().decode(Envelope.self, from: data).response,
+              reply.status != "ok" else { return nil }
+        return reply.error?.code ?? 0
+    }
+
+    private static func rejectedResponseError(response: HTTPURLResponse, bodyURL: URL?, probeRange: Bool) -> DLNAError {
+        let status = response.statusCode
+        let mime = safeMimeType(response.mimeType)
+        let (body, byteCount) = readErrorBody(from: bodyURL)
+        let subsonicCode = subsonicErrorCode(in: body)
+        let sizeLabel = byteCount.map { "\($0)B" } ?? "?B"
+        if let subsonicCode {
+            playbackLog.error("Audio stream rejected: HTTP \(status, privacy: .public), MIME \(mime ?? "[none]", privacy: .public), \(sizeLabel, privacy: .public), Subsonic code \(subsonicCode, privacy: .public) (probeRange=\(probeRange, privacy: .public)).")
+            switch subsonicCode {
+            case 70:
+                return DLNAError(message: "The music server couldn’t find this track (code 70).")
+            case 40...44:
+                return DLNAError(message: "The music server rejected your credentials (code \(subsonicCode)).")
+            case 50:
+                return DLNAError(message: "Your account isn’t allowed to stream this track (code 50).")
+            default:
+                return DLNAError(message: "The music server couldn’t stream this track (code \(subsonicCode)).")
+            }
+        }
+        playbackLog.error("Audio stream rejected: HTTP \(status, privacy: .public), MIME \(mime ?? "[none]", privacy: .public), \(sizeLabel, privacy: .public) (probeRange=\(probeRange, privacy: .public)).")
+        if status == 404 {
+            return DLNAError(message: "The music server couldn’t find this track (HTTP 404).")
+        }
+        if status != 200 {
+            return DLNAError(message: "The music server did not return a playable audio file (HTTP \(status)).")
+        }
+        if let mime {
+            return DLNAError(message: "The music server did not return a playable audio file (\(mime)).")
+        }
+        return DLNAError(message: "The music server did not return a playable audio file.")
+    }
+
     private static func open(_ source: URL, using session: URLSession, probeRange: Bool) async throws -> DLNAAudioFile {
         var request = URLRequest(url: source, timeoutInterval: 30)
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
@@ -1211,11 +1266,15 @@ private final class DLNAAudioFile: Sendable {
                             throw ServerTransportError(code: error.code)
                         }
                         if error != nil { throw DLNAError(message: "Couldn’t download the track.") }
-                        guard let response = response as? HTTPURLResponse else { throw InvalidInitialRange() }
+                        guard let response = response as? HTTPURLResponse else {
+                            if probeRange { throw InvalidInitialRange() }
+                            playbackLog.error("Audio stream rejected: non-HTTP response (probeRange=false).")
+                            throw DLNAError(message: "The music server did not return a playable audio file.")
+                        }
                         if probeRange && [400, 405, 416, 501].contains(response.statusCode) { throw InvalidInitialRange() }
                         guard let temporaryURL, let type = response.mimeType,
                               type.hasPrefix("audio/") || type == "application/octet-stream" else {
-                            throw DLNAError(message: "The music server did not return a playable audio file.")
+                            throw rejectedResponseError(response: response, bodyURL: temporaryURL, probeRange: probeRange)
                         }
                         if response.statusCode == 206, probeRange {
                             guard let span = RemoteAudioRanges.span(response), span.start == 0,
@@ -1233,10 +1292,11 @@ private final class DLNAAudioFile: Sendable {
                             continuation.resume(returning: try DLNAAudioFile(temporaryURL, totalLength: span.length, ranges: ranges))
                         } else {
                             guard response.statusCode == 200 else {
-                                throw DLNAError(message: "The music server did not return a playable audio file.")
+                                throw rejectedResponseError(response: response, bodyURL: temporaryURL, probeRange: probeRange)
                             }
                             let file = try DLNAAudioFile(temporaryURL)
                             if response.expectedContentLength > 0 && UInt64(response.expectedContentLength) != file.length {
+                                playbackLog.error("Audio stream incomplete: expected \(response.expectedContentLength, privacy: .public)B, got \(file.length, privacy: .public)B.")
                                 throw DLNAError(message: "The music server returned an incomplete audio file.")
                             }
                             continuation.resume(returning: file)

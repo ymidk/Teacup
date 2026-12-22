@@ -290,7 +290,8 @@ import SwiftUI
         let saved = HomeRelease.saved(for: artist, in: library.homeReleases)
         let owned = content.albums.filter { $0.section(for: artist, directory: library.artistDirectory) == .album }
         let catalog: [ArtistRelease] = if case .releases(let items) = content.releaseCatalog { items } else { saved.compactMap(\.catalog) }
-        let visible = HomeRelease.refreshed(catalog, saved: saved, albums: owned)
+        let visible = HomeRelease.refreshed(catalog, saved: saved, albums: owned,
+                                            additionalLibraryAlbums: content.featuredAlbums)
         if !visible.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {

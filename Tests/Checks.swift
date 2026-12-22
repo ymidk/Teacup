@@ -277,6 +277,8 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase(parallel: "sliderFocusVisualCheck") { try sliderFocusVisualCheck() },
             CheckCase(parallel: "waveformCheck", lane: "waveform") { try await waveformCheck(origin) },
             CheckCase(parallel: "bufferedWaveformCheck", lane: "waveform") { try await bufferedWaveformCheck(origin) },
+            CheckCase(parallel: "dlnaStreamErrorDiagnosticsCheck") { try await dlnaStreamErrorDiagnosticsCheck(origin) },
+            CheckCase(parallel: "newReleaseLibraryMatchingCheck") { try newReleaseLibraryMatchingCheck() },
             CheckCase("denonWakeCheck") { try await denonWakeCheck(origin) },
             CheckCase("denonWakeDroppedStreamCheck") { try await denonWakeDroppedStreamCheck(origin) },
             CheckCase("denonWakeStuckDropCheck") { try await denonWakeStuckDropCheck(origin) },
@@ -3167,6 +3169,108 @@ func release(_ origin: URL, route: String) async throws {
         try require(box.phase.hasLoaded && afterInitial.playlists == [p1, p2, p3] && afterInitial.loadedPlaylistRevision == 3,
                     "Initial load must preserve newer playlist update that completed while loading.")
         print("Home page concurrent refresh checks passed.")
+    }
+
+    static func dlnaStreamErrorDiagnosticsCheck(_ origin: URL) async throws {
+        let cases: [(id: String, fullyBuffered: Bool, expected: String)] = [
+            ("subsonic-missing", false, "The music server couldn’t find this track (code 70)."),
+            ("subsonic-missing", true, "The music server couldn’t find this track (code 70)."),
+            ("subsonic-auth", false, "The music server rejected your credentials (code 40)."),
+            ("subsonic-forbidden", false, "Your account isn’t allowed to stream this track (code 50)."),
+            ("subsonic-generic", false, "The music server couldn’t stream this track (code 0)."),
+            ("broken-fixture", false, "The music server couldn’t find this track (HTTP 404)."),
+            ("http-500-audio", false, "The music server did not return a playable audio file (HTTP 500)."),
+            ("html-200", false, "The music server did not return a playable audio file (text/html).")
+        ]
+        for item in cases {
+            var components = URLComponents(url: origin.appendingPathComponent("rest/stream.view"),
+                                           resolvingAgainstBaseURL: false)!
+            components.queryItems = [URLQueryItem(name: "id", value: item.id)]
+            let resource = DLNAResource(source: components.url!, contentType: "audio/flac", suffix: "flac")
+            do {
+                let relay = try await DLNARelay.prepare(resource: resource, peer: "127.0.0.1",
+                                                        fullyBuffered: item.fullyBuffered)
+                relay.stop()
+                throw CheckFailure("Expected stream error for \(item.id) (fullyBuffered=\(item.fullyBuffered)).")
+            } catch let error as DLNAError {
+                try require(error.message == item.expected,
+                            "Unexpected error for \(item.id): got '\(error.message)', expected '\(item.expected)'.")
+            }
+        }
+        print("DLNA stream error diagnostics passed.")
+    }
+
+    static func newReleaseLibraryMatchingCheck() throws {
+        let decoder = JSONDecoder()
+        func decodeAlbum(_ json: String) throws -> Album {
+            try decoder.decode(Album.self, from: Data(json.utf8))
+        }
+        let now = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 6, day: 15))!
+
+        // 1. Unicode punctuation differences ("–" vs "-", "’" vs "'") match library albums.
+        let hyphenAlbum = try decodeAlbum("""
+            {"id":"al-remixes","name":"Science - The Remixes","artist":"deadmau5","year":2026,"releaseTypes":["album"]}
+            """)
+        let hyphenRelease = ArtistRelease(
+            id: UUID(), title: "Science – The Remixes", format: "Album", firstReleaseDate: "2026-03-20", releases: nil,
+            credits: [.init(artist: .init(id: UUID(), name: "deadmau5"), name: "deadmau5", joinphrase: nil)]
+        )
+        let mergedHyphen = HomeRelease.merge(albums: [hyphenAlbum], catalog: [hyphenRelease], asOf: now)
+        try require(mergedHyphen.count == 1 && mergedHyphen.first?.album?.id == "al-remixes",
+                    "New Release with typographic en-dash must match ASCII-hyphen library album.")
+
+        // 2. Multi-artist collaboration matches via album.artists even when display separators differ.
+        let collabArtistID = UUID()
+        let collabAlbum = try decodeAlbum("""
+            {"id":"al-collab","name":"9 months & 50 hours","artist":"Fred again..; LATIN MAFIA","year":2026,
+             "artists":[{"id":"ar-1","name":"Fred again..","musicBrainzId":"\(collabArtistID.uuidString.lowercased())"},
+                        {"id":"ar-2","name":"LATIN MAFIA"}]}
+            """)
+        let collabRelease = ArtistRelease(
+            id: UUID(), title: "9 months & 50 hours", format: "Album", firstReleaseDate: "2026-05-01", releases: nil,
+            credits: [
+                .init(artist: .init(id: collabArtistID, name: "Fred again.."), name: "Fred again..", joinphrase: " & "),
+                .init(artist: .init(id: UUID(), name: "LATIN MAFIA"), name: "LATIN MAFIA", joinphrase: nil)
+            ]
+        )
+        let mergedCollab = HomeRelease.merge(albums: [collabAlbum], catalog: [collabRelease], asOf: now)
+        try require(mergedCollab.count == 1 && mergedCollab.first?.album?.id == "al-collab",
+                    "Collaboration New Release must match library album across different artist separators.")
+
+        // 3. Year-only album from year-1 matches a recent MusicBrainz release, while an unmatched year-only year-1
+        //    album does NOT appear as a standalone local-only new release.
+        let yearOnlyMatched = try decodeAlbum("""
+            {"id":"al-dec25","name":"Late Year LP","artist":"The National","year":2025,"releaseTypes":["album"]}
+            """)
+        let yearOnlyUnmatched = try decodeAlbum("""
+            {"id":"al-old25","name":"Early 2025 LP","artist":"The National","year":2025,"releaseTypes":["album"]}
+            """)
+        let decRelease = ArtistRelease(
+            id: UUID(), title: "Late Year LP", format: "Album", firstReleaseDate: "2025-12-10", releases: nil,
+            credits: [.init(artist: .init(id: UUID(), name: "The National"), name: "The National", joinphrase: nil)]
+        )
+        let mergedYear = HomeRelease.merge(albums: [yearOnlyMatched, yearOnlyUnmatched], catalog: [decRelease], asOf: now)
+        try require(mergedYear.count == 1 && mergedYear.first?.album?.id == "al-dec25",
+                    "Year-only year-1 album must match recent catalog release without surfacing unmatched old albums.")
+
+        // 4. Single with same title does not falsely match an Album release.
+        let singleAlbum = try decodeAlbum("""
+            {"id":"al-single","name":"Same Title","artist":"Artist A","year":2026,"releaseTypes":["single"]}
+            """)
+        let albumRelease = ArtistRelease(
+            id: UUID(), title: "Same Title", format: "Album", firstReleaseDate: "2026-04-01", releases: nil,
+            credits: [.init(artist: .init(id: UUID(), name: "Artist A"), name: "Artist A", joinphrase: nil)]
+        )
+        let mergedSingle = HomeRelease.merge(albums: [singleAlbum], catalog: [albumRelease], asOf: now)
+        try require(mergedSingle.count == 1 && mergedSingle.first?.album == nil,
+                    "Single release type must not match an Album new release.")
+
+        // 5. ArtistPage refreshed matches featured collaboration albums without adding them as local-only duplicates.
+        let refreshed = HomeRelease.refreshed([collabRelease], saved: [], albums: [],
+                                              additionalLibraryAlbums: [collabAlbum], asOf: now)
+        try require(refreshed.count == 1 && refreshed.first?.album?.id == "al-collab",
+                    "HomeRelease.refreshed must resolve featured library albums for artist New Releases.")
+        print("New Release library matching checks passed.")
     }
 }
 

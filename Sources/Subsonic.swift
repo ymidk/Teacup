@@ -1102,7 +1102,7 @@ struct Server: Codable, Sendable {
             ])
             let rows = reply.albumList2?.album ?? []
             let unique = rows.filter { seen.insert($0.id).inserted }
-            albums.append(contentsOf: unique.filter { $0.releaseDate.isRecent(asOf: now) })
+            albums.append(contentsOf: unique)
             guard rows.count == pageSize, !unique.isEmpty else { break }
             offset += rows.count
         }

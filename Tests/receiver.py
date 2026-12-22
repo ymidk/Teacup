@@ -375,11 +375,37 @@ class Fixture(BaseHTTPRequestHandler):
             endpoint = self.path.split("?", 1)[0]
             qs = parse_qs(parsed.query)
             if endpoint == "/rest/stream.view":
-                if qs.get("id", [""])[0] == "broken-fixture":
+                song_id = qs.get("id", [""])[0]
+                if song_id == "broken-fixture":
                     self.send_response(404)
                     self.send_header("Content-Length", "0")
                     self.send_header("Connection", "close")
                     self.end_headers()
+                elif song_id == "subsonic-missing":
+                    self.reply(json.dumps({"subsonic-response": {
+                        "status": "failed", "version": "1.16.1", "error": {"code": 70, "message": "MediaFile not found"}
+                    }}), "application/json; charset=utf-8")
+                elif song_id == "subsonic-auth":
+                    self.reply(json.dumps({"subsonic-response": {
+                        "status": "failed", "version": "1.16.1", "error": {"code": 40, "message": "Wrong username or password"}
+                    }}), "application/json")
+                elif song_id == "subsonic-forbidden":
+                    self.reply(json.dumps({"subsonic-response": {
+                        "status": "failed", "version": "1.16.1", "error": {"code": 50, "message": "Not authorized"}
+                    }}), "application/json")
+                elif song_id == "subsonic-generic":
+                    self.reply(json.dumps({"subsonic-response": {
+                        "status": "failed", "version": "1.16.1", "error": {"code": 0, "message": "I/O error"}
+                    }}), "application/json")
+                elif song_id == "http-500-audio":
+                    body = b"error"
+                    self.send_response(500)
+                    self.send_header("Content-Type", "audio/flac")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif song_id == "html-200":
+                    self.reply("<html><body>Sign in</body></html>", "text/html; charset=utf-8")
                 else:
                     data = Path(".build/tests/fixture.flac").read_bytes()
                     rng = self.headers.get("Range")
