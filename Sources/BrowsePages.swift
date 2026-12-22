@@ -940,7 +940,7 @@ private let browseBatchSize = 60
             VStack(alignment: .leading, spacing: 34) {
                 section("Server") { serverSection }
                 section("Playback") {
-                    setting("Between Songs", detail: "Applies to this Mac and AirPlay.") {
+                    setting("Between Songs", detail: "Applies to this Mac and AirPlay; Crossfade plays as Gapless over AirPlay.") {
                         Picker("Between Songs", selection: $library.macTransition) {
                             ForEach(Library.MacTransition.allCases) { mode in Text(mode.rawValue).tag(mode) }
                         }
