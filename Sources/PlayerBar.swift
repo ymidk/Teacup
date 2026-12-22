@@ -278,11 +278,51 @@ struct AirPlayPicker: NSViewRepresentable {
     }
 }
 
+struct AudioQualitySummary: Equatable, Sendable {
+    let label: String
+    let help: String
+    let accessibilityText: String
+
+    init?(stream: AudioStreamDetails?, source: AudioStreamDetails?, track: Track, outputName: String) {
+        let streamText = stream?.text
+        let sourceText = source?.text
+        guard let label = streamText ?? sourceText.map({ "Source \($0)" }) else { return nil }
+        self.label = label
+
+        var extraSpecs: [String] = []
+        if let rate = track.samplingRate, rate > 0 { extraSpecs.append("\(Double(rate) / 1000) kHz") }
+        if let depth = track.bitDepth, depth > 0 { extraSpecs.append("\(depth)-bit") }
+        if let channels = track.channelCount, channels > 0 { extraSpecs.append("\(channels) ch") }
+
+        let sourceParts = ([sourceText].compactMap { $0 }) + extraSpecs
+        let sourceSummary = sourceParts.joined(separator: " · ")
+        let outputLine = "Output: \(outputName)"
+
+        self.help = [sourceSummary.isEmpty ? nil : sourceSummary, outputLine]
+            .compactMap { $0 }
+            .joined(separator: "\n")
+
+        var accessibilityLines = [label]
+        if let streamText {
+            if sourceText == streamText {
+                if !extraSpecs.isEmpty {
+                    accessibilityLines.append(extraSpecs.joined(separator: " · "))
+                }
+            } else if !sourceSummary.isEmpty {
+                accessibilityLines.append("Source: \(sourceSummary)")
+            }
+        } else if !extraSpecs.isEmpty {
+            accessibilityLines.append(extraSpecs.joined(separator: " · "))
+        }
+        accessibilityLines.append(outputLine)
+        self.accessibilityText = accessibilityLines.joined(separator: "\n")
+    }
+}
+
 @MainActor struct PlaybackScrubber: View {
     let library: Library
     let expanded: Bool
-    var details: String? = nil
-    var detailsHelp = ""
+    var audioQuality: AudioQualitySummary? = nil
     @State private var movingPlayhead = false
     @State private var hovered = false
     @State private var playhead = 0.0
@@ -298,10 +338,10 @@ struct AirPlayPicker: NSViewRepresentable {
                         Spacer(minLength: 8)
                         if library.preparingCast {
                             Text("Preparing audio…")
-                        } else if let details {
-                            Text(library.streamDetails?.text == nil ? "Source \(details)" : details)
+                        } else if let audioQuality {
+                            Text(audioQuality.label)
                                 .font(.system(size: 10.5, weight: .medium)).padding(.horizontal, 8).padding(.vertical, 2)
-                                .background(.white.opacity(0.08), in: Capsule()).lineLimit(1).help(detailsHelp)
+                                .background(.white.opacity(0.08), in: Capsule()).lineLimit(1).help(audioQuality.help)
                                 .opacity(hovered ? 1 : 0).motion(.quick, value: hovered)
                         }
                         Spacer(minLength: 8)
@@ -334,7 +374,7 @@ struct AirPlayPicker: NSViewRepresentable {
         .id(library.current?.id)
         // The visible label only appears on hover, so VoiceOver reads the details from the slider.
         .accessibilityCustomContent(AccessibilityCustomContentKey(Text("Audio Quality"), id: "audio-quality"),
-                                    details.map { _ in Text(detailsHelp) })
+                                    audioQuality.map { Text($0.accessibilityText) })
         .disabled(library.length <= 0 || (library.outputBusy && !library.outputCommandQuiet))
     }
 }
@@ -413,9 +453,13 @@ struct AirPlayPicker: NSViewRepresentable {
                         case .equalizer: EqualizerPanel(library: library).frame(maxHeight: .infinity)
                         case .controls: Spacer(minLength: 0)
                         }
-                        let details = library.streamDetails?.text ?? library.sourceDetails?.text
-                        PlaybackScrubber(library: library, expanded: true, details: details,
-                                         detailsHelp: details == nil ? "" : audioDetails(song))
+                        let audioQuality = AudioQualitySummary(
+                            stream: library.streamDetails,
+                            source: library.sourceDetails,
+                            track: song,
+                            outputName: selectedOutput.name
+                        )
+                        PlaybackScrubber(library: library, expanded: true, audioQuality: audioQuality)
                         PlayerTransport(library: library, expanded: true)
                         HStack(spacing: 10) {
                             Image(systemName: "speaker.fill"); PlayerVolume(library: library); Image(systemName: "speaker.wave.3.fill")
@@ -515,14 +559,6 @@ struct AirPlayPicker: NSViewRepresentable {
         withAnimation(Motion.standard.animation(reduceMotion: reduceMotion)) {
             panelRaw = (panel == selection ? ExpandedPlayerPanel.controls : selection).rawValue
         }
-    }
-
-    private func audioDetails(_ song: Track) -> String {
-        var source = [library.sourceDetails?.text].compactMap { $0 }
-        if let rate = song.samplingRate, rate > 0 { source.append("\(Double(rate) / 1000) kHz") }
-        if let depth = song.bitDepth, depth > 0 { source.append("\(depth)-bit") }
-        if let channels = song.channelCount, channels > 0 { source.append("\(channels) ch") }
-        return "\(source.joined(separator: " · "))\nOutput: \(selectedOutput.name)"
     }
 
     private var lyricPane: some View {
