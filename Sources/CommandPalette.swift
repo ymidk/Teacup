@@ -196,17 +196,18 @@ struct CommandResults {
     }
 
     private mutating func refresh(preserving chosen: CommandItem? = nil, at chosenLocalIndex: Int? = nil) {
+        let preserved = chosen.map { old in (suggestions + catalog).first { $0.id == old.id } ?? old }
         if query.isEmpty {
             local = suggestions
-            if let chosen, let chosenLocalIndex, !local.contains(where: { $0.id == chosen.id }) {
-                local.insert(chosen, at: min(chosenLocalIndex, local.count))
+            if let preserved, let chosenLocalIndex, !local.contains(where: { $0.id == preserved.id }) {
+                local.insert(preserved, at: min(chosenLocalIndex, local.count))
             }
         } else {
             var known = Set<CommandItem.ID>()
             let matches = CommandItem.ranked(suggestions + catalog, for: query).filter { known.insert($0.id).inserted }
             local = Array(matches.prefix(Self.localLimit))
-            if let chosen, chosenLocalIndex != nil, !local.contains(where: { $0.id == chosen.id }) {
-                local = Array(local.prefix(max(0, Self.localLimit - 1))) + [chosen]
+            if let preserved, chosenLocalIndex != nil, !local.contains(where: { $0.id == preserved.id }) {
+                local = Array(local.prefix(max(0, Self.localLimit - 1))) + [preserved]
             }
         }
         let shown = Set(local.map(\.id))

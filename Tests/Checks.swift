@@ -3206,11 +3206,16 @@ func release(_ origin: URL, route: String) async throws {
         _ = try await drive(clock, origin: origin, route: route) { casting.playing && casting.canStartPlayback }
         try require(casting.playing && casting.canStartPlayback, "The cast fixture must be playing and controllable.")
         var menu = CommandResults()
+        var filteredMenu = CommandResults()
         let beforeSuggestions = casting.commandSuggestions(playerOpen: false, macOutput: "This Mac")
         let beforeStamps = CommandPalette.suggestionStamps(for: beforeSuggestions)
         menu.setSuggestions(beforeSuggestions)
+        filteredMenu.setSuggestions(beforeSuggestions)
+        filteredMenu.search("pause")
         try require(menu.selected?.id == .action(.playPause) && menu.selected?.title == "Pause",
                     "A playing cast must select Pause by default.")
+        try require(filteredMenu.selected?.id == .action(.playPause) && filteredMenu.selected?.title == "Pause",
+                    "Searching 'pause' while casting must select Pause.")
         var catalogUpdates: [[CommandItem]] = []
         let catalogLoad = Task {
             await CommandPalette.loadCatalog(for: casting) { catalogUpdates.append($0) }
@@ -3218,8 +3223,11 @@ func release(_ origin: URL, route: String) async throws {
         casting.toggle()
         let duringSuggestions = casting.commandSuggestions(playerOpen: false, macOutput: "This Mac")
         let duringStamps = CommandPalette.suggestionStamps(for: duringSuggestions)
-        if duringStamps != beforeStamps { menu.setSuggestions(duringSuggestions) }
-        try require(menu.selected?.id == .action(.playPause),
+        if duringStamps != beforeStamps {
+            menu.setSuggestions(duringSuggestions)
+            filteredMenu.setSuggestions(duringSuggestions)
+        }
+        try require(menu.selected?.id == .action(.playPause) && filteredMenu.selected?.id == .action(.playPause),
                     "While the cast pause is in flight, selection must not jump to an unrelated row.")
         _ = try await drive(clock, origin: origin, route: route) { !casting.playing && casting.canStartPlayback }
         let afterSuggestions = casting.commandSuggestions(playerOpen: false, macOutput: "This Mac")
@@ -3227,11 +3235,20 @@ func release(_ origin: URL, route: String) async throws {
         try require(afterStamps != duringStamps && afterStamps != beforeStamps,
                     "Suggestion stamps must change when canStartPlayback returns so the menu refreshes to Play.")
         menu.setSuggestions(afterSuggestions)
+        filteredMenu.setSuggestions(afterSuggestions)
+        try require(filteredMenu.selected?.id == .action(.playPause) && filteredMenu.selected?.title == "Play",
+                    "After searching 'pause' and pausing the cast, the retained selected row must refresh to Play.")
         await catalogLoad.value
         try require(!catalogUpdates.isEmpty, "loadCatalog must deliver the local catalog.")
-        for catalog in catalogUpdates { menu.setCatalog(catalog) }
+        for catalog in catalogUpdates {
+            menu.setCatalog(catalog)
+            filteredMenu.setCatalog(catalog)
+        }
         try require(menu.selected?.id == .action(.playPause) && menu.selected?.title == "Play",
                     "Once the cast pauses, finishing loadCatalog must keep the fresh Play row.")
+        try require(filteredMenu.selected?.id == .action(.playPause) && filteredMenu.selected?.title == "Play"
+                    && Set(filteredMenu.items.map(\.id)).count == filteredMenu.items.count,
+                    "Finishing loadCatalog while filtered on 'pause' must keep the fresh Play row without duplicates.")
         menu.search("Cast Song")
         try require(menu.selected?.id == .song(path),
                     "The loaded catalog must remain searchable after playback state changes.")
