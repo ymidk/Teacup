@@ -293,9 +293,12 @@ struct HomeRelease: Identifiable, Sendable {
     static func refreshed(_ catalog: [ArtistRelease], saved: [Self], albums: [Album],
                           additionalLibraryAlbums: [Album] = [], asOf now: Date = .now) -> [Self] {
         let owned = albums + saved.compactMap(\.album)
-        let index = ArtistRelease.AlbumIndex(owned + additionalLibraryAlbums)
+        let ownedIndex = ArtistRelease.AlbumIndex(owned)
+        let additionalIndex = additionalLibraryAlbums.isEmpty ? nil : ArtistRelease.AlbumIndex(additionalLibraryAlbums)
         let releases = catalog.map { release in
-            Self(album: release.libraryAlbum(in: index), catalog: release)
+            let album = release.libraryAlbum(in: ownedIndex)
+                ?? additionalIndex.flatMap { release.libraryAlbum(in: $0, matchArtist: true) }
+            return Self(album: album, catalog: release)
         }
         var represented = Set(releases.compactMap { $0.album?.id })
         let localOnly = owned.filter {

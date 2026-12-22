@@ -3270,6 +3270,31 @@ func release(_ origin: URL, route: String) async throws {
                                               additionalLibraryAlbums: [collabAlbum], asOf: now)
         try require(refreshed.count == 1 && refreshed.first?.album?.id == "al-collab",
                     "HomeRelease.refreshed must resolve featured library albums for artist New Releases.")
+
+        // 6. Featured album by another artist with the same title/year must NOT match unless artist credits or MBID match.
+        let unrelatedGuestAlbum = try decodeAlbum("""
+            {"id":"al-guest","name":"Same Title","artist":"Other Artist","year":2026,"releaseTypes":["album"],
+             "artists":[{"id":"ar-other","name":"Other Artist"}]}
+            """)
+        let refreshedUnrelated = HomeRelease.refreshed([albumRelease], saved: [], albums: [],
+                                                       additionalLibraryAlbums: [unrelatedGuestAlbum], asOf: now)
+        try require(refreshedUnrelated.count == 1 && refreshedUnrelated.first?.album == nil,
+                    "HomeRelease.refreshed must verify artist credits before matching additional library albums by title/year.")
+
+        // 7. Direct MBID match in additionalLibraryAlbums still resolves even when album artist text differs.
+        let mbidReleaseID = UUID()
+        let mbidFeaturedAlbum = try decodeAlbum("""
+            {"id":"al-mbid","name":"Different Local Title","artist":"Various Artists","year":2026,"releaseTypes":["album"],
+             "musicBrainzId":"\(mbidReleaseID.uuidString.lowercased())"}
+            """)
+        let mbidRelease = ArtistRelease(
+            id: mbidReleaseID, title: "Same Title", format: "Album", firstReleaseDate: "2026-04-01", releases: nil,
+            credits: [.init(artist: .init(id: UUID(), name: "Artist A"), name: "Artist A", joinphrase: nil)]
+        )
+        let refreshedMBID = HomeRelease.refreshed([mbidRelease], saved: [], albums: [],
+                                                  additionalLibraryAlbums: [mbidFeaturedAlbum], asOf: now)
+        try require(refreshedMBID.count == 1 && refreshedMBID.first?.album?.id == "al-mbid",
+                    "HomeRelease.refreshed must retain direct MBID matches for additional library albums.")
         print("New Release library matching checks passed.")
     }
 }
