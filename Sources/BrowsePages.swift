@@ -102,7 +102,7 @@ private let browseBatchSize = 60
         guard !Task.isCancelled else { return }
         let submitNow = immediateSearch
         immediateSearch = false
-        guard !query.isEmpty, let server = library.server else {
+        guard !query.isEmpty, library.server != nil else {
             phase = query.isEmpty ? .idle : .loaded(query: query, results: SearchResults())
             return
         }
@@ -111,17 +111,9 @@ private let browseBatchSize = 60
             if !submitNow { try await library.appClock.sleep(for: .milliseconds(250)) }
             try Task.checkCancellation()
             phase = .searching(query: query, previous: previous)
-            let reply = try await server.request("search3", [
-                "query": query, "artistCount": "12", "albumCount": "12", "songCount": "60"
-            ])
+            let results = try await library.searchServer(query)
             try Task.checkCancellation()
-            let rawArtists = reply.searchResult3?.artist ?? []
-            let resolved = SearchResults(
-                artists: library.artistDirectory.resolvedSearchArtists(rawArtists, matching: query),
-                albums: reply.searchResult3?.album ?? [],
-                songs: reply.searchResult3?.song ?? []
-            )
-            phase = .loaded(query: query, results: resolved)
+            phase = .loaded(query: query, results: results)
         } catch {
             if !Task.isCancelled {
                 phase = .failed(query: query, message: error.localizedDescription, previous: previous)

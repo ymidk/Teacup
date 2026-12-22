@@ -31,10 +31,14 @@ Teacup integrates with macOS Now Playing, so keyboard media keys, Control Center
 | ⌘← / ⌘→ | Previous or next track |
 | ⌥⌘← / ⌥⌘→ | Seek back or forward 10 seconds |
 | ⌘↑ / ⌘↓ | Raise or lower playback volume |
-| ⌘K | Show or hide the queue |
+| ⌘K | Open the command menu |
+| ⌘1 – ⌘7 | Home, Artists, Albums, Songs, Playlists, Favorites, Browse |
+| ⌥⌘U | Show or hide the queue |
 | ↑ / ↓, Return | Move through the focused queue and play a track |
 | ⌘F | Search |
 | ⇧⌘D | Save a playback dropout report |
+
+The command menu searches your library and also runs commands: go to a page, play a song, switch audio output, start Song Radio, or show lyrics. Use ↑ and ↓ to choose, Return to open or play, and Escape to close.
 
 ## Checks
 

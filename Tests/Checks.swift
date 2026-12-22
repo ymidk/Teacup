@@ -272,6 +272,8 @@ func release(_ origin: URL, route: String) async throws {
             CheckCase("connectionKeyboardCheck") { try connectionKeyboardCheck() },
             CheckCase("observableIsolationCheck") { try observableIsolationCheck() },
             CheckCase(parallel: "pageStateChecks") { try pageStateChecks() },
+            CheckCase(parallel: "commandResultsCheck") { try commandResultsCheck() },
+            CheckCase("commandMenuLibraryCheck") { try await commandMenuLibraryCheck(origin) },
             CheckCase(parallel: "homePageConcurrentRefreshCheck") { try await homePageConcurrentRefreshCheck() },
             CheckCase(parallel: "artistDirectoryUnitAndPropertyChecks") { try artistDirectoryUnitAndPropertyChecks() },
             CheckCase(parallel: "sliderFocusVisualCheck") { try sliderFocusVisualCheck() },
@@ -3001,6 +3003,96 @@ func release(_ origin: URL, route: String) async throws {
         try require(!incomplete.isScanning && incomplete.isIncomplete && incomplete.progress == nil,
                     "Idle incomplete phase must not report scanning or progress.")
         print("Fine-grained @Observable store isolation and phase enums passed.")
+    }
+
+    static func commandResultsCheck() throws {
+        func song(_ id: String, _ title: String, artist: String = "Band", album: String = "Record") -> Track {
+            Track(id: id, title: title, artist: artist, album: album)
+        }
+        func artist(_ id: String, _ name: String) -> Artist {
+            Artist(id: id, name: name, coverArt: nil, albumCount: nil, musicBrainzId: nil)
+        }
+        let playlist = MusicPlaylist(id: "p1", name: "Late Night Tea", owner: nil)
+        let catalog = [
+            CommandItem(song("s1", "Steam")), CommandItem(song("s2", "Tea")), CommandItem(song("s3", "Teardrop")),
+            CommandItem(playlist), CommandItem(artist("a1", "Tea")), CommandItem(song("s4", "Kettle", artist: "Teal Room")),
+            CommandItem(song("s5", "Unrelated")), CommandItem(song("s6", "Días – Uno"))
+        ]
+        func ids(_ query: String) -> [CommandItem.ID] { CommandItem.ranked(catalog, for: query).map(\.id) }
+
+        // 1. Exact, prefix, word-prefix, credited name, then mid-word; artists before songs on a tie.
+        try require(ids("tea") == [.artist("a1"), .song("s2"), .song("s3"), .playlist("p1"), .song("s4"), .song("s1")],
+                    "Command ranking order mismatch: \(ids("tea")).")
+        try require(ids("DIAS uno") == [.song("s6")], "Ranking must ignore case, accents and punctuation.")
+        try require(ids("teal kettle") == [.song("s4")], "Words may match across the title and the credit.")
+
+        // 2. Suggestions show before typing; typing selects the best match.
+        var results = CommandResults()
+        let home = CommandItem(.page(.home), title: "Home", symbol: "house")
+        let queue = CommandItem(.action(.queue), title: "Show Queue", symbol: "list.bullet", keywords: "up next")
+        results.setSources(suggestions: [queue, home], catalog: catalog)
+        try require(results.items.map(\.id) == [.action(.queue), .page(.home)] && results.selection == .action(.queue),
+                    "An empty query must list only the suggestions.")
+        results.moveSelection(by: -1)
+        try require(results.selection == .action(.queue), "Selection must stop at the first row.")
+        results.moveSelection(by: 9)
+        try require(results.selection == .page(.home), "Selection must stop at the last row.")
+        results.search("up next")
+        try require(results.selected?.id == .action(.queue), "Keywords must find an action.")
+
+        // 3. Server results land below, without duplicates, and never move the selection.
+        results.search("tea")
+        results.moveSelection(by: 1)
+        let before = results.local.map(\.id)
+        try require(results.selection == .song("s2"), "Arrow must select the second match.")
+        results.receive(SearchResults(songs: [song("s2", "Tea"), song("s9", "Tea for Two")]), for: "tea")
+        try require(results.local.map(\.id) == before && results.server.map(\.id) == [.song("s9")]
+                    && results.selection == .song("s2"), "Server results must be appended without moving the selection.")
+
+        // 4. A reply for an earlier query is dropped; still-matching rows stay up while the next reply loads.
+        results.search("tea f")
+        try require(results.server.map(\.id) == [.song("s9")], "Rows that still match must survive the next keystroke.")
+        results.receive(SearchResults(songs: [song("s10", "Tea Party")]), for: "tea")
+        try require(!results.items.contains { $0.id == .song("s10") }, "A stale reply must be ignored.")
+
+        // 5. With no local match, the first server result is selected; clearing drops server rows.
+        results.search("zither")
+        try require(results.items.isEmpty && results.selected == nil, "Nothing should be selected without matches.")
+        results.receive(SearchResults(artists: [artist("a9", "Zither Trio")]), for: "zither")
+        try require(results.selection == .artist("a9"), "The first server result must be selected when it is the only match.")
+        results.search("")
+        try require(results.server.isEmpty && results.items.count == 2, "Clearing the query must return to the suggestions.")
+        results.receive(SearchResults(artists: [artist("a9", "Zither Trio")]), for: "")
+        try require(results.server.isEmpty, "An empty query must never list server results.")
+
+        // 6. Names arriving late from the catalog keep the chosen item selected.
+        results.setSources(suggestions: [], catalog: [CommandItem(song("s3", "Teardrop"))])
+        results.search("tea")
+        results.setSources(suggestions: [], catalog: catalog)
+        try require(results.selection == .song("s3") && results.local.first?.id == .artist("a1"),
+                    "A late catalog must not change what Return opens.")
+        print("Command menu ranking and stale-result checks passed.")
+    }
+
+    @MainActor static func commandMenuLibraryCheck(_ origin: URL) async throws {
+        let library = Library()
+        try require(library.commandSuggestions(playerOpen: false, macOutput: "This Mac").contains { $0.id == .action(.connectServer) },
+                    "Offline suggestions must offer to connect a server.")
+        try require(try await library.searchServer("tea").isEmpty, "Searching without a server must return nothing.")
+        library.toggleCommandMenu()
+        try require(library.navigation.commandMenuOpen && library.playbackShortcutsSuspended,
+                    "Playback shortcuts must suspend while the command menu is open.")
+        library.navigation.playerOpen = true
+        library.jump(to: .home)
+        try require(!library.navigation.commandMenuOpen && !library.navigation.playerOpen && !library.playbackShortcutsSuspended,
+                    "Jumping to the current page must still uncover it.")
+        library.modalSheetActive = true
+        library.toggleCommandMenu(); library.jump(to: .albums)
+        try require(!library.navigation.commandMenuOpen && library.route == .page(.home), "A sheet must block the Go commands.")
+        library.modalSheetActive = false
+        library.toggleCommandMenu(); library.navigate(.page(.albums))
+        try require(!library.navigation.commandMenuOpen, "Navigating must close the command menu.")
+        print("Command menu navigation and shortcut suspension passed.")
     }
 
     static func pageStateChecks() throws {
