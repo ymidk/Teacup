@@ -3180,6 +3180,62 @@ func release(_ origin: URL, route: String) async throws {
         reconnecting.receive(SearchResults(albums: [albumB]), for: "Shared Album", revision: 1)
         try require(reconnecting.selected?.id == .album("b-album-1"),
                     "Results arriving after reconnect must populate and select the matching item.")
+
+        // 10. Reconnecting keeps a chosen page or local Files song selected even when Play appears at row 0.
+        let play = CommandItem(.action(.playPause), title: "Play", subtitle: "Saved Track", symbol: "play.fill")
+        let albumsPage = CommandItem(.page(.albums), title: "Albums", symbol: "square.stack")
+        let decadesPage = CommandItem(.page(.decades), title: "Decades", symbol: "calendar")
+        let addFiles = CommandItem(.action(.addFiles), title: "Add Files…", symbol: "folder.badge.plus")
+        let connectServer = CommandItem(.action(.connectServer), title: "Connect Server…", symbol: "network")
+        let offlineSuggestions = [queue, home, albumsPage, decadesPage, addFiles, connectServer]
+        let onlineSuggestions = [play, queue, home, albumsPage, decadesPage, addFiles]
+
+        var pageReconnect = CommandResults()
+        pageReconnect.setSuggestions(offlineSuggestions)
+        pageReconnect.moveSelection(by: 2)
+        try require(pageReconnect.selected?.id == .page(.albums), "Arrow keys should select Albums before reconnect.")
+        pageReconnect.syncRevision(1, suggestions: onlineSuggestions)
+        try require(pageReconnect.selected?.id == .page(.albums) && pageReconnect.items.first?.id == .action(.playPause),
+                    "Reconnecting with Play at row 0 must keep the chosen page selected.")
+
+        var filteredReconnect = CommandResults()
+        filteredReconnect.setSuggestions(offlineSuggestions)
+        filteredReconnect.search("a")
+        while filteredReconnect.selected?.id != .page(.decades) {
+            let beforeID = filteredReconnect.selection
+            filteredReconnect.moveSelection(by: 1)
+            if filteredReconnect.selection == beforeID { break }
+        }
+        try require(filteredReconnect.selected?.id == .page(.decades), "Arrow keys should select Decades while filtered on 'a'.")
+        filteredReconnect.syncRevision(1, suggestions: onlineSuggestions)
+        try require(filteredReconnect.selected?.id == .page(.decades),
+                    "Reconnecting while filtered must keep Decades selected instead of jumping to Albums.")
+
+        let localFile = Track(id: "file:///tmp/amber-demo.flac", title: "Amber Demo", artist: "Local Band", album: "Local Tape")
+        let remoteSong = song("remote-amber", "Amber Remote")
+        var filesReconnect = CommandResults()
+        filesReconnect.setSuggestions(offlineSuggestions)
+        filesReconnect.setCatalog([CommandItem(localFile), CommandItem(remoteSong), CommandItem(artist("a-amber", "Amber Artist"))])
+        filesReconnect.search("amber")
+        while filesReconnect.selected?.id != .song(localFile.id) {
+            let beforeID = filesReconnect.selection
+            filesReconnect.moveSelection(by: 1)
+            if filesReconnect.selection == beforeID { break }
+        }
+        try require(filesReconnect.selected?.id == .song(localFile.id), "Should select the local Files song before reconnect.")
+        filesReconnect.syncRevision(1, suggestions: onlineSuggestions)
+        try require(filesReconnect.selected?.id == .song(localFile.id)
+                    && !filesReconnect.items.contains { $0.id == .song(remoteSong.id) || $0.id == .artist("a-amber") },
+                    "Reconnecting must keep a selected local Files song while dropping server-bound catalog items.")
+
+        var connectActionDrop = CommandResults()
+        connectActionDrop.setSuggestions(offlineSuggestions)
+        connectActionDrop.moveSelection(by: 9)
+        try require(connectActionDrop.selected?.id == .action(.connectServer), "Should select Connect Server while offline.")
+        connectActionDrop.syncRevision(1, suggestions: onlineSuggestions)
+        try require(connectActionDrop.selected?.id == .action(.playPause)
+                    && !connectActionDrop.items.contains { $0.id == .action(.connectServer) },
+                    "Connecting must drop Connect Server… when it is no longer offered.")
         print("Command menu ranking and stale-result checks passed.")
     }
 

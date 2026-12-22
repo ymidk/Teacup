@@ -69,6 +69,14 @@ struct CommandItem: Identifiable, Sendable {
         }
     }
 
+    var isServerBound: Bool {
+        switch target {
+        case .favorite, .songRadio, .newReleases, .playlist, .artist, .album: true
+        case .song(let song): song.isRemote
+        case .action, .page, .output: false
+        }
+    }
+
     var kind: String {
         switch target {
         case .action, .favorite, .songRadio: "Action"
@@ -142,15 +150,17 @@ struct CommandResults {
     var items: [CommandItem] { local + server }
     var selected: CommandItem? { items.first { $0.id == selection } }
 
-    /// Drops server-bound results, catalog and selection when the connected server changes while keeping the typed query.
+    /// Drops server-bound catalog and results when the connected server changes while keeping the typed query and any surviving local selection.
     mutating func syncRevision(_ revision: Int, suggestions: [CommandItem]) {
         guard revision != self.revision else { return }
+        let chosenLocalIndex = local.firstIndex { $0.id == selection }
         self.revision = revision
         self.suggestions = suggestions
-        catalog = []
+        catalog.removeAll(where: \.isServerBound)
         server = []
-        selection = nil
-        refresh()
+        let pool = query.isEmpty ? self.suggestions : self.suggestions + catalog
+        let surviving = selection.flatMap { id in pool.first { $0.id == id } }
+        refresh(preserving: surviving, at: chosenLocalIndex)
         repairSelection()
     }
 
