@@ -283,8 +283,8 @@ struct AirPlayPicker: NSViewRepresentable {
     let expanded: Bool
     var details: String? = nil
     var detailsHelp = ""
-    var showsDetails = false
     @State private var movingPlayhead = false
+    @State private var hovered = false
     @State private var playhead = 0.0
 
     var body: some View {
@@ -298,16 +298,19 @@ struct AirPlayPicker: NSViewRepresentable {
                         Spacer(minLength: 8)
                         if library.preparingCast {
                             Text("Preparing audio…")
-                        } else if showsDetails, let details {
+                        } else if let details {
                             Text(library.streamDetails?.text == nil ? "Source \(details)" : details)
                                 .font(.system(size: 10.5, weight: .medium)).padding(.horizontal, 8).padding(.vertical, 2)
                                 .background(.white.opacity(0.08), in: Capsule()).lineLimit(1).help(detailsHelp)
+                                .opacity(hovered ? 1 : 0).motion(.quick, value: hovered)
                         }
                         Spacer(minLength: 8)
                         Text(clock(library.length > 0 ? library.length : nil))
                     }
                     .font(.caption.monospacedDigit()).foregroundStyle(mutedText)
                 }
+                .contentShape(Rectangle())
+                .onHover { hovered = $0 }
             } else {
                 HStack(spacing: 8) {
                     Text(clock(movingPlayhead ? playhead : position)).frame(width: 44, alignment: .trailing)
@@ -329,6 +332,9 @@ struct AirPlayPicker: NSViewRepresentable {
             movingPlayhead = editing
         }
         .id(library.current?.id)
+        // The visible label only appears on hover, so VoiceOver reads the details from the slider.
+        .accessibilityCustomContent(AccessibilityCustomContentKey(Text("Audio Quality"), id: "audio-quality"),
+                                    details.map { _ in Text(detailsHelp) })
         .disabled(library.length <= 0 || (library.outputBusy && !library.outputCommandQuiet))
     }
 }
@@ -363,13 +369,6 @@ struct AirPlayPicker: NSViewRepresentable {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var colorContrast
-    @AppStorage(Settings.Key.expandedPlayerVolume) private var showsVolume = true
-    @AppStorage(Settings.Key.expandedPlayerDetails) private var showsDetails = true
-    @AppStorage(Settings.Key.expandedPlayerFavorite) private var showsFavorite = true
-    @AppStorage(Settings.Key.expandedPlayerLyrics) private var showsLyricsButton = true
-    @AppStorage(Settings.Key.expandedPlayerQueue) private var showsQueueButton = true
-    @AppStorage(Settings.Key.expandedPlayerOutput) private var showsOutput = true
-    @AppStorage(Settings.Key.expandedPlayerArtwork) private var showsArtworkBackdrop = true
     @AppStorage(Settings.Key.expandedPlayerPanel) private var panelRaw = ExpandedPlayerPanel.lyrics.rawValue
     private var panel: ExpandedPlayerPanel { ExpandedPlayerPanel(rawValue: panelRaw) ?? .lyrics }
     @State private var lyricsResult: LyricsCatalog.Result?
@@ -416,15 +415,12 @@ struct AirPlayPicker: NSViewRepresentable {
                         }
                         let details = library.streamDetails?.text ?? library.sourceDetails?.text
                         PlaybackScrubber(library: library, expanded: true, details: details,
-                                         detailsHelp: showsDetails && details != nil ? audioDetails(song) : "",
-                                         showsDetails: showsDetails)
+                                         detailsHelp: details == nil ? "" : audioDetails(song))
                         PlayerTransport(library: library, expanded: true)
-                        if showsVolume {
-                            HStack(spacing: 10) {
-                                Image(systemName: "speaker.fill"); PlayerVolume(library: library); Image(systemName: "speaker.wave.3.fill")
-                            }
-                            .font(.caption).foregroundStyle(mutedText).frame(maxWidth: 245)
+                        HStack(spacing: 10) {
+                            Image(systemName: "speaker.fill"); PlayerVolume(library: library); Image(systemName: "speaker.wave.3.fill")
                         }
+                        .font(.caption).foregroundStyle(mutedText).frame(maxWidth: 245)
                         if panel == .controls { Spacer(minLength: 0) }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -433,10 +429,8 @@ struct AirPlayPicker: NSViewRepresentable {
                 .background {
                     ZStack {
                         surface
-                        if showsArtworkBackdrop {
-                            RecordArt(id: song.coverArt, server: library.server, pixels: 120)
-                                .scaleEffect(1.18).blur(radius: 52).opacity(0.28).drawingGroup()
-                        }
+                        RecordArt(id: song.coverArt, server: library.server, pixels: 120)
+                            .scaleEffect(1.18).blur(radius: 52).opacity(0.28).drawingGroup()
                         LinearGradient(colors: [canvas.opacity(0.18), canvas.opacity(0.85)], startPoint: .topLeading, endPoint: .bottomTrailing)
                     }.accessibilityHidden(true)
                 }
@@ -481,44 +475,23 @@ struct AirPlayPicker: NSViewRepresentable {
         let canSave = song.localURL == nil && library.server != nil
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 3) {
-                if showsLyricsButton || panel == .lyrics {
-                    icon("quote.bubble", panel == .lyrics ? "Hide Lyrics" : "Show Lyrics", active: panel == .lyrics) { toggle(.lyrics) }
-                }
-                if showsQueueButton || panel == .queue {
-                    icon("list.bullet", panel == .queue ? "Hide Queue" : "Show Queue", active: panel == .queue) { toggle(.queue) }
-                        .keyboardShortcut("k")
-                }
+                icon("quote.bubble", panel == .lyrics ? "Hide Lyrics" : "Show Lyrics", active: panel == .lyrics) { toggle(.lyrics) }
+                icon("list.bullet", panel == .queue ? "Hide Queue" : "Show Queue", active: panel == .queue) { toggle(.queue) }
+                    .keyboardShortcut("k")
                 icon("slider.horizontal.3", panel == .equalizer ? "Hide Equalizer" : "Show Equalizer", active: panel == .equalizer) { toggle(.equalizer) }
                 QueueModeControls(library: library)
                 Spacer(minLength: 4)
-                if showsFavorite && canSave {
+                if canSave {
                     icon(favorite ? "heart.fill" : "heart", favorite ? "Remove from Favorites" : "Add to Favorites", active: favorite) {
                         Task { await library.setFavorite(song, to: !favorite) }
                     }
                 }
-                if showsOutput {
-                    icon(selectedOutput.symbol, "Audio Output: \(selectedOutput.name)") { choosingOutput.toggle() }
-                        .popover(isPresented: $choosingOutput) { outputPicker { choosingOutput = false } }
-                }
+                icon(selectedOutput.symbol, "Audio Output: \(selectedOutput.name)") { choosingOutput.toggle() }
+                    .popover(isPresented: $choosingOutput) { outputPicker { choosingOutput = false } }
                 IconMenu(label: "Player Options", width: 30, height: 32, font: .system(size: 15, weight: .medium), tooltip: true) {
                     Button("Add to Playlist…") { choosingPlaylist = true }.disabled(!canSave)
                     Button("New Playlist…") { newPlaylist(song) }.disabled(!canSave)
                     Button("Song Radio") { library.startRadio(song) }.disabled(!canSave || !library.canRequestPlayback)
-                    Button(panel == .lyrics ? "Hide Lyrics" : "Show Lyrics") { toggle(.lyrics) }
-                    if showsQueueButton || panel == .queue {
-                        Button(panel == .queue ? "Hide Queue" : "Show Queue") { toggle(.queue) }
-                    } else {
-                        Button("Show Queue") { toggle(.queue) }.keyboardShortcut("k")
-                    }
-                    Menu("Show in Player") {
-                        Toggle("Volume Slider", isOn: $showsVolume)
-                        Toggle("Audio Quality Info", isOn: $showsDetails)
-                        Toggle("Favorite Button", isOn: $showsFavorite)
-                        Toggle("Lyrics Button", isOn: $showsLyricsButton)
-                        Toggle("Queue Button", isOn: $showsQueueButton)
-                        Toggle("Output Button", isOn: $showsOutput)
-                        Toggle("Artwork Backdrop", isOn: $showsArtworkBackdrop)
-                    }
                 }
                 .popover(isPresented: $choosingPlaylist) {
                     PlaylistChooser(library: library, song: song) { name in
