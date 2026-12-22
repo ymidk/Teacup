@@ -3071,6 +3071,36 @@ func release(_ origin: URL, route: String) async throws {
         results.setSources(suggestions: [], catalog: catalog)
         try require(results.selection == .song("s3") && results.local.first?.id == .artist("a1"),
                     "A late catalog must not change what Return opens.")
+
+        // 7. Broadening a query replaces retained server results with fresh matches while preserving any selected row.
+        let fullTea = (1...CommandResults.serverLimit).map { song("tea-\($0)", "Tea Song \($0)") }
+        let freshTe = [song("te-exact", "Te")] + (1...CommandResults.serverLimit).map { song("te-\($0)", "Tempo \($0)") }
+        results.setSources(suggestions: [], catalog: [CommandItem(song("local-te", "Teacup"))])
+        results.search("tea")
+        results.receive(SearchResults(songs: fullTea), for: "tea")
+        try require(results.server.count == CommandResults.serverLimit, "Initial server reply must fill the limit.")
+        results.search("te")
+        try require(results.selection == .song("local-te") && results.server.count == CommandResults.serverLimit,
+                    "Still-matching server results stay up while the broadened query loads.")
+        results.receive(SearchResults(songs: freshTe), for: "te")
+        try require(results.server.count == CommandResults.serverLimit
+                    && results.server.first?.id == .song("te-exact")
+                    && results.selection == .song("local-te"),
+                    "Fresh results for a broadened query must replace retained rows instead of being discarded.")
+
+        // When the user selected a retained server item, keep it selected while filling remaining slots with fresh matches.
+        results.setSources(suggestions: [], catalog: [])
+        results.search("tea")
+        results.receive(SearchResults(songs: fullTea), for: "tea")
+        results.search("te")
+        results.moveSelection(by: 2)
+        try require(results.selection == .song("tea-3"), "Arrow keys should select a retained server row.")
+        results.receive(SearchResults(songs: freshTe), for: "te")
+        try require(results.selection == .song("tea-3")
+                    && results.server.contains { $0.id == .song("tea-3") }
+                    && results.server.contains { $0.id == .song("te-exact") }
+                    && results.server.count == CommandResults.serverLimit,
+                    "A selected retained server row must stay selected while fresh results fill the remaining slots.")
         print("Command menu ranking and stale-result checks passed.")
     }
 
@@ -3092,6 +3122,26 @@ func release(_ origin: URL, route: String) async throws {
         library.modalSheetActive = false
         library.toggleCommandMenu(); library.navigate(.page(.albums))
         try require(!library.navigation.commandMenuOpen, "Navigating must close the command menu.")
+
+        // Favorite and Song Radio commands bind directly to the displayed track, not a later library.current.
+        let authed = Library()
+        authed.server = try Server(address: origin.absoluteString, username: "tester", password: "fixture-password",
+                                   allowLocalHTTP: true)
+        let first = Track(id: "remote-1", title: "First Song")
+        let second = Track(id: "remote-2", title: "Second Song")
+        authed.playbackUI.queue.replace(with: [first, second], startingAt: 0, shuffle: false)
+        let firstSuggestions = authed.commandSuggestions(playerOpen: false, macOutput: "This Mac")
+        authed.playbackUI.queue.replace(with: [first, second], startingAt: 1, shuffle: false)
+        let favoriteTarget = firstSuggestions.first {
+            if case .favorite(let track, let flag) = $0.target { return track.id == first.id && flag }
+            return false
+        }
+        let radioTarget = firstSuggestions.first {
+            if case .songRadio(let track) = $0.target { return track.id == first.id }
+            return false
+        }
+        try require(favoriteTarget != nil && radioTarget != nil,
+                    "Favorite and Song Radio commands must carry the displayed song even if playback advances.")
         print("Command menu navigation and shortcut suspension passed.")
     }
 

@@ -4,12 +4,14 @@ import SwiftUI
 /// One thing the command menu can open, play or do.
 struct CommandItem: Identifiable, Sendable {
     enum ID: Hashable, Sendable {
-        case action(CommandAction), page(Library.Page), newReleases, output(URL?)
+        case action(CommandAction), favorite(String, Bool), songRadio(String)
+        case page(Library.Page), newReleases, output(URL?)
         case playlist(String), artist(String), album(String), song(String)
     }
 
     enum Target: Sendable {
-        case action(CommandAction), page(Library.Page), newReleases, output(DLNARenderer?)
+        case action(CommandAction), favorite(Track, Bool), songRadio(Track)
+        case page(Library.Page), newReleases, output(DLNARenderer?)
         case playlist(MusicPlaylist), artist(Artist), album(Album), song(Track)
     }
 
@@ -55,6 +57,8 @@ struct CommandItem: Identifiable, Sendable {
     var id: ID {
         switch target {
         case .action(let action): .action(action)
+        case .favorite(let song, let favorite): .favorite(song.id, favorite)
+        case .songRadio(let song): .songRadio(song.id)
         case .page(let page): .page(page)
         case .newReleases: .newReleases
         case .output(let device): .output(device?.id)
@@ -67,7 +71,7 @@ struct CommandItem: Identifiable, Sendable {
 
     var kind: String {
         switch target {
-        case .action: "Action"
+        case .action, .favorite, .songRadio: "Action"
         case .page, .newReleases: "Go to"
         case .output: "Audio Output"
         case .playlist: "Playlist"
@@ -81,7 +85,7 @@ struct CommandItem: Identifiable, Sendable {
     private var precedence: Int {
         switch target {
         case .page, .newReleases: 0
-        case .action: 1
+        case .action, .favorite, .songRadio: 1
         case .output: 2
         case .playlist: 3
         case .artist: 4
@@ -113,7 +117,7 @@ struct CommandItem: Identifiable, Sendable {
 }
 
 enum CommandAction: Hashable, Sendable {
-    case playPause, nextTrack, songRadio, favorite, unfavorite, lyrics, queue
+    case playPause, nextTrack, lyrics, queue
     case chooseOutput, addFiles, buildPlaylist, connectServer
 }
 
@@ -144,6 +148,12 @@ struct CommandResults {
         repairSelection()
     }
 
+    mutating func setSuggestions(_ suggestions: [CommandItem]) {
+        self.suggestions = suggestions
+        refresh()
+        repairSelection()
+    }
+
     mutating func search(_ text: String) {
         let next = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard next != query else { return }
@@ -158,9 +168,17 @@ struct CommandResults {
         guard !query.isEmpty, text == query else { return }
         let found = results.artists.map(CommandItem.init) + results.albums.map(CommandItem.init)
             + results.songs.map(CommandItem.init)
-        var known = Set(items.map(\.id))
-        let fresh = CommandItem.ranked(found, for: query, keepingUnmatched: true).filter { known.insert($0.id).inserted }
-        server = Array((server + fresh).prefix(Self.serverLimit))
+        var known = Set(local.map(\.id))
+        var fresh = Array(
+            CommandItem.ranked(found, for: query, keepingUnmatched: true)
+                .filter { known.insert($0.id).inserted }
+                .prefix(Self.serverLimit)
+        )
+        if let selected = server.first(where: { $0.id == selection }),
+           !fresh.contains(where: { $0.id == selected.id }) {
+            fresh = [selected] + fresh.prefix(max(0, Self.serverLimit - 1))
+        }
+        server = fresh
         repairSelection()
     }
 
@@ -239,12 +257,12 @@ extension Library {
             }
             if song.isRemote && server != nil {
                 let favorite = favoriteOverrides[song.id] ?? (song.starred != nil)
-                items.append(CommandItem(.action(favorite ? .unfavorite : .favorite),
+                items.append(CommandItem(.favorite(song, !favorite),
                                          title: favorite ? "Remove from Favorites" : "Add to Favorites",
                                          subtitle: song.title, symbol: favorite ? "heart.slash" : "heart",
                                          keywords: "love like star"))
                 if canRequestPlayback {
-                    items.append(CommandItem(.action(.songRadio), title: "Song Radio", subtitle: song.title,
+                    items.append(CommandItem(.songRadio(song), title: "Song Radio", subtitle: song.title,
                                              symbol: "dot.radiowaves.left.and.right", keywords: "similar mix"))
                 }
             }
@@ -355,6 +373,9 @@ extension Library {
         }
         .task { await loadCatalog() }
         .onChange(of: text) { results.search(text) }
+        .onChange(of: library.current?.id) { results.setSuggestions(suggestions) }
+        .onChange(of: library.playing) { results.setSuggestions(suggestions) }
+        .onChange(of: library.favoriteRevision) { results.setSuggestions(suggestions) }
         .task(id: results.query) { await searchServer(results.query) }
     }
 

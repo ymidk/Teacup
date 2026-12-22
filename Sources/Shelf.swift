@@ -786,6 +786,8 @@ import UniformTypeIdentifiers
             }
             library.play([song])
         case .output(let device): library.selectOutput(device)
+        case .favorite(let song, let favorite): Task { await library.setFavorite(song, to: favorite) }
+        case .songRadio(let song): library.startRadio(song)
         case .action(let action): performCommand(action)
         }
     }
@@ -794,10 +796,6 @@ import UniformTypeIdentifiers
         switch action {
         case .playPause: library.toggle()
         case .nextTrack: library.next()
-        case .songRadio: if let song = library.current { library.startRadio(song) }
-        case .favorite, .unfavorite:
-            guard let song = library.current else { return }
-            Task { await library.setFavorite(song, to: action == .favorite) }
         case .lyrics: openPlayer(openingLyrics: true)
         case .queue:
             if showingNowPlaying { library.settings.expandedPlayerPanel = .queue }
