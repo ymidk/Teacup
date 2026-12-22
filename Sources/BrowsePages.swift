@@ -262,7 +262,7 @@ private let browseBatchSize = 60
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
-                    .modifier(SubtleRow(cornerRadius: 11))
+                    .modifier(SubtleRow(cornerRadius: Radius.card))
                     .modifier(PrefetchAlbumOnHover(server: library.server, albumID: album.id))
                     .onTapGesture { library.navigate(.album(album)) }
                     .contextMenu { AlbumContextMenu(library: library, album: album) }

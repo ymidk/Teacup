@@ -262,7 +262,7 @@ extension Server {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(idx.isMultiple(of: 2) ? Color.white.opacity(0.035) : .clear,
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
                     }
                     if !draft.unmatched.isEmpty {
                         DisclosureGroup("Unmatched Songs") {

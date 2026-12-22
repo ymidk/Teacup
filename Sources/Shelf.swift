@@ -69,7 +69,7 @@ import UniformTypeIdentifiers
                         .transition(.opacity)
                 }
             }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.19), value: library.route.key)
+            .motion(.standard, value: library.route.key)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .top) { header }
             .padding(.leading, railWidth + railInset * 2)
@@ -97,7 +97,7 @@ import UniformTypeIdentifiers
         .overlay(alignment: .trailing) {
             ZStack(alignment: .trailing) {
                 if library.showQueue {
-                    let shape = RoundedRectangle(cornerRadius: 22)
+                    let shape = RoundedRectangle(cornerRadius: Radius.panel)
                     queuePanel(expanded: false) { library.showQueue = false }
                         .frostedSurface(in: shape, shade: chrome.opacity(0.55))
                         .shadow(color: .black.opacity(0.24), radius: 13, y: 5)
@@ -109,7 +109,7 @@ import UniformTypeIdentifiers
             }
             .allowsHitTesting(library.showQueue)
             .accessibilityHidden(!library.showQueue)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.19), value: library.showQueue)
+            .motion(.standard, value: library.showQueue)
         }
         .allowsHitTesting(!showingNowPlaying)
         .disabled(showingNowPlaying)
@@ -164,7 +164,7 @@ import UniformTypeIdentifiers
                 .transition(.opacity)
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: showingNowPlaying)
+        .motion(.standard, value: showingNowPlaying)
         .controlTooltipLayer()
         // The window has no title bar: everything runs to the top edge and the header shares the row with the window buttons.
         .ignoresSafeArea(.container, edges: .top)
@@ -252,12 +252,12 @@ import UniformTypeIdentifiers
         .padding(.vertical, 12)
         .padding(.horizontal, 8)
         .frame(width: railHovered ? expandedRailWidth : railWidth, alignment: .leading)
-        .clipShape(.rect(cornerRadius: 19))
+        .clipShape(.rect(cornerRadius: Radius.panel))
         .background {
-            RoundedRectangle(cornerRadius: 19, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
                 .fill(chrome)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 19, style: .continuous)
+                    RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
                         .stroke(
                             LinearGradient(colors: [.white.opacity(0.12), .white.opacity(0.04)],
                                            startPoint: .top, endPoint: .bottom),
@@ -266,9 +266,9 @@ import UniformTypeIdentifiers
                 }
                 .shadow(color: .black.opacity(0.35), radius: 13, y: 5)
         }
-        .contentShape(.rect(cornerRadius: 19))
+        .contentShape(.rect(cornerRadius: Radius.panel))
         .onHover { railHovered = $0 }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: railHovered)
+        .motion(.standard, value: railHovered)
     }
 
     /// The rail entry to light up. Pages without an entry of their own light up the one that leads to them.
@@ -366,11 +366,11 @@ import UniformTypeIdentifiers
             }
             .frame(width: railHovered ? expandedRailWidth - 16 : 40, alignment: .leading)
             .foregroundStyle(textColor)
-            .background(selected ? selection.opacity(0.18) : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(selected ? selection.opacity(0.18) : .clear, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(SubtleButton(row: true))
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selected)
+        .motion(.quick, value: selected)
         .accessibilityLabel(page.rawValue)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help(railHovered ? "" : page.rawValue)
@@ -387,7 +387,7 @@ import UniformTypeIdentifiers
                     .keyboardShortcut("]")
                 Text(library.route.title)
                     .contentTransition(.opacity)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: library.route.title)
+                    .motion(.standard, value: library.route.title)
                     .font(.headline)
                     .lineLimit(1)
                     .padding(.leading, 4)
@@ -421,7 +421,7 @@ import UniformTypeIdentifiers
         .buttonStyle(SubtleButton())
         .padding(.horizontal, 24)
         .padding(.leading, railHovered ? expandedRailWidth - railWidth : 0)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: railHovered)
+        .motion(.standard, value: railHovered)
         .frame(height: navigationHeight)
     }
 
@@ -615,7 +615,7 @@ import UniformTypeIdentifiers
                     .overlay {
                         if current {
                             ZStack {
-                                RoundedRectangle(cornerRadius: 9).fill(.black.opacity(0.59))
+                                RoundedRectangle(cornerRadius: Radius.control).fill(.black.opacity(0.59))
                                 PlayingIndicator(playing: library.playing,
                                                  visible: focus.expanded
                                                     ? windowActive && !showingPlaylistBuilder
@@ -663,7 +663,7 @@ import UniformTypeIdentifiers
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
         .opacity(played ? 0.55 : 1)
-        .modifier(SubtleRow(cornerRadius: 12))
+        .modifier(SubtleRow(cornerRadius: Radius.card))
         .onTapGesture {
             if library.canRequestPlayback { play() }
         }
@@ -807,8 +807,8 @@ import UniformTypeIdentifiers
         .padding(.vertical, 9)
         .frame(minWidth: 650, maxWidth: 820)
         .padding(.horizontal, 20)
-        .frostedSurface(in: RoundedRectangle(cornerRadius: 23), shade: chrome.opacity(0.22))
-        .contentShape(RoundedRectangle(cornerRadius: 23))
+        .frostedSurface(in: RoundedRectangle(cornerRadius: Radius.panel), shade: chrome.opacity(0.22))
+        .contentShape(RoundedRectangle(cornerRadius: Radius.panel))
     }
 }
 
@@ -837,8 +837,8 @@ struct QueueRowHoverContainer<Content: View>: View {
                 .opacity(rowHovered ? 1 : 0)
                 .allowsHitTesting(rowHovered)
                 .onHover { removeHovered = $0 }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: rowHovered)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: removeHovered)
+                .motion(.quick, value: rowHovered)
+                .motion(.quick, value: removeHovered)
                 .accessibilityLabel("Remove \(trackTitle) from Queue")
                 .help("Remove from Queue")
             }
@@ -1136,7 +1136,7 @@ enum AlphabeticalIndex {
                             let letter = AlphabeticalIndex.alphabet[index]
                             let available = letters.contains(letter)
                             Button {
-                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.30)) {
+                                withAnimation(Motion.slow.animation(reduceMotion: reduceMotion)) {
                                     proxy.scrollTo(letter, anchor: .top)
                                 }
                             } label: {
@@ -1147,7 +1147,7 @@ enum AlphabeticalIndex {
                                     .contentShape(Rectangle())
                             }
                             // Kept to the letter's own slot so it never spills onto the letters above and below.
-                            .buttonStyle(SubtleButton(highlight: AnyShape(RoundedRectangle(cornerRadius: 7))))
+                            .buttonStyle(SubtleButton(highlight: AnyShape(RoundedRectangle(cornerRadius: Radius.control))))
                             .disabled(!available)
                             .accessibilityLabel(letter == "#" ? "Jump to numbers and symbols" : "Jump to \(letter)")
                         }
@@ -1170,7 +1170,7 @@ enum AlphabeticalIndex {
                             }
                             .onEnded { _ in hoveringLetter = nil }
                     )
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: effectiveHover)
+                    .motion(.quick, value: effectiveHover)
                 }
                 .frame(width: 40)
                 .padding(.bottom, playerClearance)
