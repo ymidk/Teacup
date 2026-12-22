@@ -71,27 +71,28 @@ enum Motion {
 
     /// `c` is porcelain and `s` its shaded side. The rows above are left for the steam.
     private static let cup = [
-        "cccccccccccc....",
-        "ccccccccccsscc..",
-        "ccccccccccss..c.",
-        "ccccccccccss..c.",
-        ".ccccccccssccc..",
-        ".cccccccsss.....",
-        "..ccccssss......"
+        "..ccccccccccc...",
+        "..cccccccccsscc.",
+        "..cccccccccss.c.",
+        "..cccccccccss.c.",
+        "...cccccccsscc..",
+        "...ccccccsss....",
+        "....ccccsss....."
     ]
     private static let cupTop = 8
-    /// Each wisp's column, top row and place in the sway, so the three never move as one.
-    private static let wisps = [(x: 2, top: 2, phase: 0), (x: 5, top: 0, phase: 3), (x: 8, top: 1, phase: 1)]
-    private static let sway = [0, 0, 1, 1]
+    /// Straight wisps, evenly spaced about the middle of the cup, with the center one half a beat apart.
+    private static let wisps = [(x: 4, phase: 0), (x: 7, phase: 2), (x: 10, phase: 0)]
+    /// Every fourth pixel of a wisp is a gap.
+    private static let period = 4
 
     var body: some View {
         ZStack {
             cup("c").fill(textColor)
             cup("s").fill(mutedText)
             // Steam thins out in steps as it rises.
-            steam(rows: 0..<2).fill(selection.opacity(0.4))
-            steam(rows: 2..<4).fill(selection.opacity(0.7))
-            steam(rows: 4..<7).fill(selection)
+            steam(rows: 1..<3).fill(selection.opacity(0.4))
+            steam(rows: 3..<5).fill(selection.opacity(0.7))
+            steam(rows: 5..<7).fill(selection)
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
@@ -99,7 +100,7 @@ enum Motion {
             guard steaming, !reduceMotion else { return }
             while !Task.isCancelled {
                 do { try await clock.sleep(for: .milliseconds(240)) } catch { return }
-                frame = (frame + 1) % Self.sway.count
+                frame = (frame + 1) % Self.period
             }
         }
     }
@@ -110,12 +111,10 @@ enum Motion {
         })
     }
 
-    /// The sway moves up one row per frame, which reads as the steam climbing.
+    /// The gaps move up one row per frame, which reads as the steam climbing.
     private func steam(rows: Range<Int>) -> Path {
         pixels(Self.wisps.flatMap { wisp in
-            rows.filter { $0 >= wisp.top }.map { y in
-                (x: wisp.x + Self.sway[(y + frame + wisp.phase) % Self.sway.count], y: y)
-            }
+            rows.filter { ($0 + frame + wisp.phase) % Self.period != 0 }.map { (x: wisp.x, y: $0) }
         })
     }
 
