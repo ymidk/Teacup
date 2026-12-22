@@ -108,13 +108,42 @@ if matches="$(grep -rn '\bObservableObject\b\|@Published\b\|\bobjectWillChange\b
 fi
 
 # 8. Corner radii and animation timings come from Radius and Motion in Sources/Theme.swift
-if matches="$(grep -rnE 'cornerRadius:[[:space:]]*[0-9]|cornerRadius:[[:space:]]*CGFloat[[:space:]]*=' Sources/ || true)" && [[ -n "$matches" ]]; then
+if matches="$(grep -rnE 'cornerRadius:[^,)]*[0-9]|cornerRadius:[[:space:]]*CGFloat[[:space:]]*=' Sources/ | grep -vE '^Sources/Theme\.swift:[0-9]+:[[:space:]]*context\.fill\(Path\(roundedRect: rect, cornerRadius: width / 2\), with: \.foreground\)$' || true)" && [[ -n "$matches" ]]; then
   printf '%s\n' "$matches" >&2
   fail "Found a hard-coded corner radius; use Radius."
 fi
-if matches="$(grep -rnE '\((duration|response):[[:space:]]*[0-9.]' Sources/ | grep -vE 'Theme\.swift:[0-9]+:[[:space:]]+case \.(quick|standard|slow|spring): ' || true)" && [[ -n "$matches" ]]; then
-  printf '%s\n' "$matches" >&2
-  fail "Found a hard-coded animation duration; use Motion."
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+motion_case_re = re.compile(r'^\s*case \.(quick|standard|slow|spring):\s')
+player_smoothing_re = re.compile(r'^\s*withAnimation\(interpolate \? \.linear\(duration: smoothing\) : nil\) \{ position = clamped\(next\) \}$')
+anim_re = re.compile(
+    r'\.(easeIn|easeOut|easeInOut|linear|snappy|smooth|bouncy|spring|interactiveSpring|interpolatingSpring|timingCurve)\b'
+    r'|\bAnimation\.'
+    r'|\.(animation)\(\.'
+    r'|withAnimation\s*\{'
+    r'|withAnimation\s*\(\.'
+)
+errors = []
+
+for path in sorted(pathlib.Path("Sources").rglob("*.swift")):
+    rel = path.as_posix()
+    for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if rel == "Sources/Theme.swift" and motion_case_re.match(line):
+            continue
+        if rel == "Sources/PlayerBar.swift" and player_smoothing_re.match(line):
+            continue
+        cleaned = re.sub(r'\.motion\(\.spring\b', '.motion(.TOKEN', line)
+        if anim_re.search(cleaned):
+            errors.append(f"{rel}:{idx}: {line}")
+
+if errors:
+    for err in errors:
+        print(err, file=sys.stderr)
+    sys.exit(1)
+PY
+then
+  fail "Found a direct or hard-coded animation; use Motion in Sources/Theme.swift."
 fi
 
 if [[ "$failed" -ne 0 ]]; then

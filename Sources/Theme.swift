@@ -702,7 +702,6 @@ struct SubtleRow: ViewModifier {
     var pressed = false
     var showsKeyboardFocus = false
     var cornerRadius = Radius.card
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.isFocused) private var focused
     @State private var hovered = false
@@ -1054,7 +1053,7 @@ extension View {
             }
         }
         .padding(tinted ? 12 : 0)
-        .background(tinted ? selection.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: Radius.control))
+        .background(tinted ? selection.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: Radius.card))
     }
 }
 
