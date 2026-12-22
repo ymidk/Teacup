@@ -142,15 +142,19 @@ struct CommandResults {
     var selected: CommandItem? { items.first { $0.id == selection } }
 
     mutating func setSources(suggestions: [CommandItem], catalog: [CommandItem]) {
+        let chosen = selected
+        let chosenLocalIndex = local.firstIndex { $0.id == selection }
         self.suggestions = suggestions
         self.catalog = catalog
-        refresh()
+        refresh(preserving: chosen, at: chosenLocalIndex)
         repairSelection()
     }
 
     mutating func setSuggestions(_ suggestions: [CommandItem]) {
+        let chosen = selected
+        let chosenLocalIndex = local.firstIndex { $0.id == selection }
         self.suggestions = suggestions
-        refresh()
+        refresh(preserving: chosen, at: chosenLocalIndex)
         repairSelection()
     }
 
@@ -192,13 +196,19 @@ struct CommandResults {
         selection = items[min(items.count - 1, max(0, current + offset))].id
     }
 
-    private mutating func refresh() {
+    private mutating func refresh(preserving chosen: CommandItem? = nil, at chosenLocalIndex: Int? = nil) {
         if query.isEmpty {
             local = suggestions
+            if let chosen, let chosenLocalIndex, !local.contains(where: { $0.id == chosen.id }) {
+                local.insert(chosen, at: min(chosenLocalIndex, local.count))
+            }
         } else {
             var known = Set<CommandItem.ID>()
             let matches = CommandItem.ranked(suggestions + catalog, for: query).filter { known.insert($0.id).inserted }
             local = Array(matches.prefix(Self.localLimit))
+            if let chosen, chosenLocalIndex != nil, !local.contains(where: { $0.id == chosen.id }) {
+                local = Array(local.prefix(max(0, Self.localLimit - 1))) + [chosen]
+            }
         }
         let shown = Set(local.map(\.id))
         server.removeAll { shown.contains($0.id) }

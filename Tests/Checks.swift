@@ -3065,12 +3065,52 @@ func release(_ origin: URL, route: String) async throws {
         results.receive(SearchResults(artists: [artist("a9", "Zither Trio")]), for: "")
         try require(results.server.isEmpty, "An empty query must never list server results.")
 
-        // 6. Names arriving late from the catalog keep the chosen item selected.
+        // 6. Names arriving late from the catalog keep the chosen item selected, even when 8+ better matches arrive.
         results.setSources(suggestions: [], catalog: [CommandItem(song("s3", "Teardrop"))])
         results.search("tea")
         results.setSources(suggestions: [], catalog: catalog)
         try require(results.selection == .song("s3") && results.local.first?.id == .artist("a1"),
                     "A late catalog must not change what Return opens.")
+
+        var crowded = CommandResults()
+        let theEnd = song("the-end", "The End")
+        let manyArtists = (1...(CommandResults.localLimit + 2)).map { CommandItem(artist("the-band-\($0)", "The Band \($0)")) }
+        crowded.setSources(suggestions: [], catalog: [CommandItem(theEnd)])
+        crowded.search("the")
+        try require(crowded.selection == .song("the-end"), "The initial local song should be selected.")
+        crowded.setSources(suggestions: [], catalog: manyArtists + [CommandItem(theEnd)])
+        try require(crowded.selected?.id == .song("the-end")
+                    && crowded.local.count == CommandResults.localLimit
+                    && crowded.local.first?.id == .artist("the-band-1")
+                    && Set(crowded.items.map(\.id)).count == crowded.items.count,
+                    "A late artist directory filling all local slots must keep the chosen song selected.")
+
+        // 6b. Advancing playback while a track-bound suggestion is selected must not jump selection to Play/Pause.
+        var trackSuggestions = CommandResults()
+        let firstSong = song("first", "First")
+        let secondSong = song("second", "Second")
+        func playbackSuggestions(for track: Track) -> [CommandItem] {
+            [
+                CommandItem(.action(.playPause), title: "Pause", subtitle: track.title, symbol: "pause.fill"),
+                CommandItem(.favorite(track, true), title: "Add to Favorites", subtitle: track.title, symbol: "heart"),
+                CommandItem(.songRadio(track), title: "Song Radio", subtitle: track.title, symbol: "dot.radiowaves.left.and.right")
+            ]
+        }
+        trackSuggestions.setSources(suggestions: playbackSuggestions(for: firstSong), catalog: [])
+        trackSuggestions.moveSelection(by: 1)
+        try require(trackSuggestions.selected?.id == .favorite("first", true), "Arrow should select Add to Favorites for First.")
+        trackSuggestions.setSuggestions(playbackSuggestions(for: secondSong))
+        try require(trackSuggestions.selected?.id == .favorite("first", true)
+                    && Set(trackSuggestions.items.map(\.id)).count == trackSuggestions.items.count,
+                    "A track change must keep Add to Favorites · First selected instead of jumping to Play/Pause.")
+        trackSuggestions.search("radio")
+        try require(trackSuggestions.selected?.id == .songRadio("second"), "Typing a query should refresh to the current track.")
+        trackSuggestions.setSuggestions(playbackSuggestions(for: firstSong))
+        try require(trackSuggestions.selected?.id == .songRadio("second"),
+                    "A track change while filtered must keep Song Radio · Second selected.")
+        trackSuggestions.search("")
+        try require(!trackSuggestions.items.contains { $0.id == .songRadio("second") },
+                    "Clearing the query drops the previously retained stale-track row.")
 
         // 7. Broadening a query replaces retained server results with fresh matches while preserving any selected row.
         let fullTea = (1...CommandResults.serverLimit).map { song("tea-\($0)", "Tea Song \($0)") }
