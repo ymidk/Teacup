@@ -204,9 +204,7 @@ import SwiftUI
 
     var body: some View {
         HStack(alignment: .center, spacing: 21) {
-            TeacupMark()
-                .fill(selection)
-                .frame(width: 92, height: 92)
+            TeacupMark(size: 96)
                 .frame(width: 164, height: 164)
                 .background(LinearGradient(colors: [chrome, surface], startPoint: .topLeading, endPoint: .bottomTrailing),
                             in: RoundedRectangle(cornerRadius: Radius.control))

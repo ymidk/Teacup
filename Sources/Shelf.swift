@@ -243,11 +243,8 @@ import UniformTypeIdentifiers
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 4) {
-            TeacupMark()
-                .fill(selection)
-                .frame(width: 28, height: 28)
+            TeacupMark(size: 32, steaming: library.playing && !showingNowPlaying)
                 .frame(width: 40)
-                .accessibilityHidden(true)
                 .padding(.bottom, 8)
             link(.home)
             link(.search).keyboardShortcut("f")

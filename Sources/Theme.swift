@@ -60,26 +60,72 @@ enum Motion {
     }
 }
 
-/// The app icon's idea in one color, for small sizes: a teacup with a record rising out of it.
-struct TeacupMark: Shape {
-    func path(in rect: CGRect) -> Path {
-        func circle(_ x: CGFloat, _ y: CGFloat, _ radius: CGFloat) -> Path {
-            Path(ellipseIn: CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2))
+/// The app's mark as pixel art: a porcelain teacup with violet steam that rises while music plays.
+/// Give it a size that is a multiple of 16 so every pixel stays crisp.
+@MainActor struct TeacupMark: View {
+    let size: CGFloat
+    var steaming = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appClock) private var clock
+    @State private var frame = 0
+
+    /// `c` is porcelain and `s` its shaded side. The rows above are left for the steam.
+    private static let cup = [
+        "cccccccccccc....",
+        "ccccccccccsscc..",
+        "ccccccccccss..c.",
+        "ccccccccccss..c.",
+        ".ccccccccssccc..",
+        ".cccccccsss.....",
+        "..ccccssss......"
+    ]
+    private static let cupTop = 8
+    /// Each wisp's column, top row and place in the sway, so the three never move as one.
+    private static let wisps = [(x: 2, top: 2, phase: 0), (x: 5, top: 0, phase: 3), (x: 8, top: 1, phase: 1)]
+    private static let sway = [0, 0, 1, 1]
+
+    var body: some View {
+        ZStack {
+            cup("c").fill(textColor)
+            cup("s").fill(mutedText)
+            // Steam thins out in steps as it rises.
+            steam(rows: 0..<2).fill(selection.opacity(0.4))
+            steam(rows: 2..<4).fill(selection.opacity(0.7))
+            steam(rows: 4..<7).fill(selection)
         }
-        let bowl = Path { path in
-            path.move(to: CGPoint(x: 6, y: 51))
-            path.addLine(to: CGPoint(x: 76, y: 51))
-            path.addCurve(to: CGPoint(x: 52, y: 90), control1: CGPoint(x: 76, y: 77), control2: CGPoint(x: 67, y: 90))
-            path.addLine(to: CGPoint(x: 30, y: 90))
-            path.addCurve(to: CGPoint(x: 6, y: 51), control1: CGPoint(x: 15, y: 90), control2: CGPoint(x: 6, y: 77))
-            path.closeSubpath()
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+        .task(id: steaming && !reduceMotion) {
+            guard steaming, !reduceMotion else { return }
+            while !Task.isCancelled {
+                do { try await clock.sleep(for: .milliseconds(240)) } catch { return }
+                frame = (frame + 1) % Self.sway.count
+            }
         }
-        let handle = circle(77, 65, 17).subtracting(circle(77, 65, 9))
-        let record = circle(41, 44, 32).subtracting(circle(41, 44, 12)).union(circle(41, 44, 5))
-            .intersection(Path(CGRect(x: 0, y: 0, width: 100, height: 44)))
-        let unit = min(rect.width, rect.height) / 100
-        return bowl.union(handle).union(record)
-            .applying(CGAffineTransform(translationX: rect.midX - 50 * unit, y: rect.midY - 51 * unit).scaledBy(x: unit, y: unit))
+    }
+
+    private func cup(_ color: Character) -> Path {
+        pixels(Self.cup.enumerated().flatMap { y, row in
+            row.enumerated().filter { $0.element == color }.map { (x: $0.offset, y: Self.cupTop + y) }
+        })
+    }
+
+    /// The sway moves up one row per frame, which reads as the steam climbing.
+    private func steam(rows: Range<Int>) -> Path {
+        pixels(Self.wisps.flatMap { wisp in
+            rows.filter { $0 >= wisp.top }.map { y in
+                (x: wisp.x + Self.sway[(y + frame + wisp.phase) % Self.sway.count], y: y)
+            }
+        })
+    }
+
+    private func pixels(_ points: [(x: Int, y: Int)]) -> Path {
+        let unit = size / 16
+        return Path { path in
+            for point in points {
+                path.addRect(CGRect(x: CGFloat(point.x) * unit, y: CGFloat(point.y) * unit, width: unit, height: unit))
+            }
+        }
     }
 }
 
@@ -1183,7 +1229,7 @@ extension View {
         if let icon {
             Image(systemName: icon).font(.title2).accessibilityHidden(true)
         } else {
-            TeacupMark().frame(width: 32, height: 32).accessibilityHidden(true)
+            TeacupMark(size: 32)
         }
     }
 }
