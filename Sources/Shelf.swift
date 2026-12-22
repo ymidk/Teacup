@@ -243,7 +243,7 @@ import UniformTypeIdentifiers
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 4) {
-            TeacupMark(size: 32, steaming: library.playing && !showingNowPlaying)
+            TeacupMark(size: 32, steaming: library.playing && libraryMotionVisible)
                 .frame(width: 40)
                 .padding(.bottom, 8)
             link(.home)
