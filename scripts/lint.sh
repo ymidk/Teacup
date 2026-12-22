@@ -107,6 +107,16 @@ if matches="$(grep -rn '\bObservableObject\b\|@Published\b\|\bobjectWillChange\b
   fail "Use @Observable stores instead of ObservableObject, @Published, or objectWillChange."
 fi
 
+# 8. Corner radii and animation timings come from Radius and Motion in Sources/Theme.swift
+if matches="$(grep -rnE 'cornerRadius:[[:space:]]*[0-9]|cornerRadius:[[:space:]]*CGFloat[[:space:]]*=' Sources/ || true)" && [[ -n "$matches" ]]; then
+  printf '%s\n' "$matches" >&2
+  fail "Found a hard-coded corner radius; use Radius."
+fi
+if matches="$(grep -rnE '\((duration|response):[[:space:]]*[0-9.]' Sources/ | grep -vE 'Theme\.swift:[0-9]+:[[:space:]]+case \.(quick|standard|slow|spring): ' || true)" && [[ -n "$matches" ]]; then
+  printf '%s\n' "$matches" >&2
+  fail "Found a hard-coded animation duration; use Motion."
+fi
+
 if [[ "$failed" -ne 0 ]]; then
   exit 1
 fi
