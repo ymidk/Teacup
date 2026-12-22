@@ -60,6 +60,29 @@ enum Motion {
     }
 }
 
+/// The app icon's idea in one color, for small sizes: a teacup with a record rising out of it.
+struct TeacupMark: Shape {
+    func path(in rect: CGRect) -> Path {
+        func circle(_ x: CGFloat, _ y: CGFloat, _ radius: CGFloat) -> Path {
+            Path(ellipseIn: CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2))
+        }
+        let bowl = Path { path in
+            path.move(to: CGPoint(x: 6, y: 51))
+            path.addLine(to: CGPoint(x: 76, y: 51))
+            path.addCurve(to: CGPoint(x: 52, y: 90), control1: CGPoint(x: 76, y: 77), control2: CGPoint(x: 67, y: 90))
+            path.addLine(to: CGPoint(x: 30, y: 90))
+            path.addCurve(to: CGPoint(x: 6, y: 51), control1: CGPoint(x: 15, y: 90), control2: CGPoint(x: 6, y: 77))
+            path.closeSubpath()
+        }
+        let handle = circle(77, 65, 17).subtracting(circle(77, 65, 9))
+        let record = circle(41, 44, 32).subtracting(circle(41, 44, 12)).union(circle(41, 44, 5))
+            .intersection(Path(CGRect(x: 0, y: 0, width: 100, height: 44)))
+        let unit = min(rect.width, rect.height) / 100
+        return bowl.union(handle).union(record)
+            .applying(CGAffineTransform(translationX: rect.midX - 50 * unit, y: rect.midY - 51 * unit).scaledBy(x: unit, y: unit))
+    }
+}
+
 private struct MotionModifier<Value: Equatable>: ViewModifier {
     let motion: Motion
     let value: Value
@@ -1131,13 +1154,14 @@ extension View {
 @MainActor struct EmptyState: View {
     let title: String
     var text: String? = nil
-    let icon: String
+    /// Shows the teacup when nil.
+    var icon: String? = nil
     var card = true
 
     var body: some View {
         if card {
             VStack(alignment: .leading, spacing: 8) {
-                Image(systemName: icon).font(.title2).foregroundStyle(selection).accessibilityHidden(true)
+                symbol.foregroundStyle(selection)
                 Text(title).font(.headline)
                 if let text { Text(text).foregroundStyle(mutedText) }
             }
@@ -1146,12 +1170,20 @@ extension View {
             .background(surface, in: RoundedRectangle(cornerRadius: Radius.card))
         } else {
             VStack(spacing: 8) {
-                Image(systemName: icon).font(.title2).accessibilityHidden(true)
+                symbol
                 Text(title).font(.callout)
             }
             .foregroundStyle(mutedText)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 34)
+        }
+    }
+
+    @ViewBuilder private var symbol: some View {
+        if let icon {
+            Image(systemName: icon).font(.title2).accessibilityHidden(true)
+        } else {
+            TeacupMark().frame(width: 32, height: 32).accessibilityHidden(true)
         }
     }
 }

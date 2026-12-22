@@ -243,9 +243,9 @@ import UniformTypeIdentifiers
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Image(systemName: "waveform.circle.fill")
-                .font(.system(size: 25))
-                .foregroundStyle(selection)
+            TeacupMark()
+                .fill(selection)
+                .frame(width: 28, height: 28)
                 .frame(width: 40)
                 .accessibilityHidden(true)
                 .padding(.bottom, 8)
