@@ -119,13 +119,12 @@ exempt_lines = {
     ("Sources/PlayerBar.swift", "withAnimation(interpolate ? .linear(duration: smoothing) : nil) { position = clamped(next) }"),
 }
 motion_case_re = re.compile(r'^\s*case \.(quick|standard|slow|spring):\s')
-comment_or_string_re = re.compile(r'"(?:\\.|[^"\\])*"|/\*[\s\S]*?\*/|//[^\n]*')
 approved_motion_re = re.compile(
     r'\bMotion\s*\.\s*(?:quick|standard|slow|spring)\s*\.\s*animation\s*\(\s*reduceMotion:(?!\s*false\b)'
 )
 approved_modifier_re = re.compile(r'\.motion\s*\(\s*\.(?:quick|standard|slow|spring)\b')
 radius_re = re.compile(
-    r'\bcornerRadius\s*:(?!\s*Radius\.(?:small|control|card|panel)\s*[,)])'
+    r'\bcornerRadius\s*:(?!\s*(?:[^,():?]+\?\s*Radius\.(?:small|control|card|panel)\s*:\s*)?Radius\.(?:small|control|card|panel)\s*[,)])'
     r'|\.cornerRadius\s*\('
     r'|\bcornerSize\s*:'
     r'|\bcornerRadii\s*:'
@@ -137,15 +136,86 @@ anim_re = re.compile(
     r'|\bAnimation\s*\.'
     r'|\.animation\s*\(\s*(?!minimumInterval:)'
     r'|\bwithAnimation\b(?!\s*\(\s*APPROVED\b)'
+    r'|\bTransaction\s*\(\s*animation\s*:(?!\s*APPROVED\b)'
+    r'|\.animation\s*=(?!=)(?!\s*APPROVED\b)'
+    r'|\.(?:phaseAnimator|keyframeAnimator)\s*\('
+    r'|\bAPPROVED\b[^\n;{}]*\??\s*\.\s*(?:speed|delay|repeatCount|repeatForever)\s*\('
 )
 
-def strip_comments(text: str) -> str:
-    def repl(match: re.Match[str]) -> str:
-        s = match.group(0)
-        if s.startswith('"'):
-            return s
-        return re.sub(r'[^\n]', ' ', s)
-    return comment_or_string_re.sub(repl, text)
+def strip_comments_and_strings(text: str) -> str:
+    out = []
+    modes = [("code", 0)]
+    i, n = 0, len(text)
+    while i < n:
+        kind, param = modes[-1]
+        if kind == "code":
+            if text.startswith("//", i):
+                while i < n and text[i] != "\n":
+                    out.append(" ")
+                    i += 1
+            elif text.startswith("/*", i):
+                depth = 1
+                out.append("  ")
+                i += 2
+                while i < n and depth > 0:
+                    if text.startswith("/*", i):
+                        depth += 1
+                        out.append("  ")
+                        i += 2
+                    elif text.startswith("*/", i):
+                        depth -= 1
+                        out.append("  ")
+                        i += 2
+                    else:
+                        out.append("\n" if text[i] == "\n" else " ")
+                        i += 1
+            else:
+                h = 0
+                while i + h < n and text[i + h] == "#":
+                    h += 1
+                if i + h < n and text[i + h] == '"':
+                    if text.startswith('"""', i + h):
+                        modes.append(("multi", h))
+                        out.append(" " * (h + 3))
+                        i += h + 3
+                    else:
+                        modes.append(("single", h))
+                        out.append(" " * (h + 1))
+                        i += h + 1
+                else:
+                    ch = text[i]
+                    out.append(ch)
+                    if len(modes) > 1:
+                        if ch == "(":
+                            modes[-1] = ("code", param + 1)
+                        elif ch == ")":
+                            if param == 1:
+                                modes.pop()
+                            else:
+                                modes[-1] = ("code", param - 1)
+                    i += 1
+        else:
+            esc = "\\" + ("#" * param)
+            if text.startswith(esc + "(", i):
+                out.append(" " * len(esc) + "(")
+                i += len(esc) + 1
+                modes.append(("code", 1))
+            elif text.startswith(esc, i) and i + len(esc) < n:
+                nxt = text[i + len(esc)]
+                out.append(" " * len(esc) + ("\n" if nxt == "\n" else " "))
+                i += len(esc) + 1
+            elif kind == "multi" and text.startswith('"""' + ("#" * param), i):
+                out.append(" " * (3 + param))
+                i += 3 + param
+                modes.pop()
+            elif kind == "single" and text.startswith('"' + ("#" * param), i):
+                out.append(" " * (1 + param))
+                i += 1 + param
+                modes.pop()
+            else:
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+    return "".join(out)
 
 def preserve_newlines(token: str):
     def repl(match: re.Match[str]) -> str:
@@ -162,7 +232,7 @@ for path in sorted(pathlib.Path("Sources").rglob("*.swift")):
             masked_lines.append("")
         else:
             masked_lines.append(line)
-    cleaned = strip_comments("\n".join(masked_lines))
+    cleaned = strip_comments_and_strings("\n".join(masked_lines))
     cleaned = approved_motion_re.sub(preserve_newlines("APPROVED"), cleaned)
     cleaned = approved_modifier_re.sub(preserve_newlines(".motion(.APPROVED"), cleaned)
 
