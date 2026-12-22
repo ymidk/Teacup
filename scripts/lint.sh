@@ -108,42 +108,79 @@ if matches="$(grep -rn '\bObservableObject\b\|@Published\b\|\bobjectWillChange\b
 fi
 
 # 8. Corner radii and animation timings come from Radius and Motion in Sources/Theme.swift
-if matches="$(grep -rnE 'cornerRadius:[^,)]*[0-9]|cornerRadius:[[:space:]]*CGFloat[[:space:]]*=' Sources/ | grep -vE '^Sources/Theme\.swift:[0-9]+:[[:space:]]*context\.fill\(Path\(roundedRect: rect, cornerRadius: width / 2\), with: \.foreground\)$' || true)" && [[ -n "$matches" ]]; then
-  printf '%s\n' "$matches" >&2
-  fail "Found a hard-coded corner radius; use Radius."
-fi
 if ! python3 - <<'PY'
 import pathlib, re, sys
 
+exempt_lines = {
+    ("Sources/Theme.swift", "context.fill(Path(roundedRect: rect, cornerRadius: width / 2), with: .foreground)"),
+    ("Sources/Theme.swift", "RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(fill)"),
+    ("Sources/Theme.swift", "RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)"),
+    ("Sources/Theme.swift", "content.animation(motion.animation(reduceMotion: reduceMotion), value: value)"),
+    ("Sources/PlayerBar.swift", "withAnimation(interpolate ? .linear(duration: smoothing) : nil) { position = clamped(next) }"),
+}
 motion_case_re = re.compile(r'^\s*case \.(quick|standard|slow|spring):\s')
-player_smoothing_re = re.compile(r'^\s*withAnimation\(interpolate \? \.linear\(duration: smoothing\) : nil\) \{ position = clamped\(next\) \}$')
-anim_re = re.compile(
-    r'\.(easeIn|easeOut|easeInOut|linear|snappy|smooth|bouncy|spring|interactiveSpring|interpolatingSpring|timingCurve)\b'
-    r'|\bAnimation\.'
-    r'|\.(animation)\(\.'
-    r'|withAnimation\s*\{'
-    r'|withAnimation\s*\(\.'
+comment_or_string_re = re.compile(r'"(?:\\.|[^"\\])*"|/\*[\s\S]*?\*/|//[^\n]*')
+approved_motion_re = re.compile(
+    r'\bMotion\s*\.\s*(?:quick|standard|slow|spring)\s*\.\s*animation\s*\(\s*reduceMotion:(?!\s*false\b)'
 )
-errors = []
+approved_modifier_re = re.compile(r'\.motion\s*\(\s*\.(?:quick|standard|slow|spring)\b')
+radius_re = re.compile(
+    r'\bcornerRadius\s*:(?!\s*Radius\.(?:small|control|card|panel)\s*[,)])'
+    r'|\.cornerRadius\s*\('
+    r'|\bcornerSize\s*:'
+    r'|\bcornerRadii\s*:'
+    r'|\bRectangleCornerRadii\b'
+    r'|\b(?:top|bottom)(?:Leading|Trailing)Radius\s*:'
+)
+anim_re = re.compile(
+    r'\.(?:easeIn|easeOut|easeInOut|linear|snappy|smooth|bouncy|spring|interactiveSpring|interpolatingSpring|timingCurve)\b'
+    r'|\bAnimation\s*\.'
+    r'|\.animation\s*\(\s*(?!minimumInterval:)'
+    r'|\bwithAnimation\b(?!\s*\(\s*APPROVED\b)'
+)
 
+def strip_comments(text: str) -> str:
+    def repl(match: re.Match[str]) -> str:
+        s = match.group(0)
+        if s.startswith('"'):
+            return s
+        return re.sub(r'[^\n]', ' ', s)
+    return comment_or_string_re.sub(repl, text)
+
+def preserve_newlines(token: str):
+    def repl(match: re.Match[str]) -> str:
+        return "\n" * match.group(0).count("\n") + token
+    return repl
+
+errors = []
 for path in sorted(pathlib.Path("Sources").rglob("*.swift")):
     rel = path.as_posix()
-    for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        if rel == "Sources/Theme.swift" and motion_case_re.match(line):
-            continue
-        if rel == "Sources/PlayerBar.swift" and player_smoothing_re.match(line):
-            continue
-        cleaned = re.sub(r'\.motion\(\.spring\b', '.motion(.TOKEN', line)
-        if anim_re.search(cleaned):
-            errors.append(f"{rel}:{idx}: {line}")
+    raw_lines = path.read_text(encoding="utf-8").splitlines()
+    masked_lines = []
+    for line in raw_lines:
+        if (rel, line.strip()) in exempt_lines or (rel == "Sources/Theme.swift" and motion_case_re.match(line)):
+            masked_lines.append("")
+        else:
+            masked_lines.append(line)
+    cleaned = strip_comments("\n".join(masked_lines))
+    cleaned = approved_motion_re.sub(preserve_newlines("APPROVED"), cleaned)
+    cleaned = approved_modifier_re.sub(preserve_newlines(".motion(.APPROVED"), cleaned)
+
+    flagged = set()
+    for pattern in (radius_re, anim_re):
+        for m in pattern.finditer(cleaned):
+            line_no = cleaned.count("\n", 0, m.start()) + 1
+            if line_no not in flagged:
+                flagged.add(line_no)
+                errors.append((rel, line_no, raw_lines[line_no - 1].strip()))
 
 if errors:
-    for err in errors:
-        print(err, file=sys.stderr)
+    for rel, line_no, snippet in sorted(errors):
+        print(f"{rel}:{line_no}: {snippet}", file=sys.stderr)
     sys.exit(1)
 PY
 then
-  fail "Found a direct or hard-coded animation; use Motion in Sources/Theme.swift."
+  fail "Found a hard-coded corner radius or direct animation; use Radius and Motion in Sources/Theme.swift."
 fi
 
 if [[ "$failed" -ne 0 ]]; then
