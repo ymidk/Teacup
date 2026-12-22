@@ -320,6 +320,8 @@ class Fixture(BaseHTTPRequestHandler):
     waveform_requests = 0
     genre_requests = 0
     scrobbles = []
+    release_scan_503_artist_calls = 0
+    release_scan_503_album_calls = 0
 
     def do_HEAD(self):
         parsed = urlsplit(self.path)
@@ -375,11 +377,37 @@ class Fixture(BaseHTTPRequestHandler):
             endpoint = self.path.split("?", 1)[0]
             qs = parse_qs(parsed.query)
             if endpoint == "/rest/stream.view":
-                if qs.get("id", [""])[0] == "broken-fixture":
+                song_id = qs.get("id", [""])[0]
+                if song_id == "broken-fixture":
                     self.send_response(404)
                     self.send_header("Content-Length", "0")
                     self.send_header("Connection", "close")
                     self.end_headers()
+                elif song_id == "subsonic-missing":
+                    self.reply(json.dumps({"subsonic-response": {
+                        "status": "failed", "version": "1.16.1", "error": {"code": 70, "message": "MediaFile not found"}
+                    }}), "application/json; charset=utf-8")
+                elif song_id == "subsonic-auth":
+                    self.reply(json.dumps({"subsonic-response": {
+                        "status": "failed", "version": "1.16.1", "error": {"code": 40, "message": "Wrong username or password"}
+                    }}), "application/json")
+                elif song_id == "subsonic-forbidden":
+                    self.reply(json.dumps({"subsonic-response": {
+                        "status": "failed", "version": "1.16.1", "error": {"code": 50, "message": "Not authorized"}
+                    }}), "application/json")
+                elif song_id == "subsonic-generic":
+                    self.reply(json.dumps({"subsonic-response": {
+                        "status": "failed", "version": "1.16.1", "error": {"code": 0, "message": "I/O error"}
+                    }}), "application/json")
+                elif song_id == "http-500-audio":
+                    body = b"error"
+                    self.send_response(500)
+                    self.send_header("Content-Type", "audio/flac")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif song_id == "html-200":
+                    self.reply("<html><body>Sign in</body></html>", "text/html; charset=utf-8")
                 else:
                     data = Path(".build/tests/fixture.flac").read_bytes()
                     rng = self.headers.get("Range")
@@ -401,18 +429,25 @@ class Fixture(BaseHTTPRequestHandler):
                 type(self).scrobbles.append(self.path.split("?", 1)[1])
             repeat = {"id": "heard-sibling", "title": "Another Song", "albumId": "heard-album"}
             if endpoint == "/rest/getArtists.view":
-                artists = [
-                    {"id": str(number), "name": f"Artist {number:02}"} for number in range(1, 43)
-                ]
-                if qs.get("u", [""])[0] != "release-scan":
-                    artists.extend([
-                        {"id": "ar-deadmau5", "name": "Deadmau5", "coverArt": "ca-deadmau5", "albumCount": 2},
-                        {"id": "ar-deadmau5-lights", "name": "deadmau5 & Lights", "coverArt": "ca-dm-lights", "albumCount": 1},
-                        {"id": "ar-flume", "name": "Flume", "coverArt": "ca-flume", "albumCount": 2},
-                        {"id": "ar-emma-flume", "name": "Emma Louise & Flume", "coverArt": "ca-emma-flume", "albumCount": 1},
-                        {"id": "ar-simon-garfunkel", "name": "Simon & Garfunkel", "coverArt": "ca-sg", "albumCount": 2},
-                    ])
-                response["artists"] = {"index": [{"artist": artists}]}
+                if qs.get("u", [""])[0] == "release-scan-503":
+                    type(self).release_scan_503_artist_calls += 1
+                    artists = [{"id": "ar-national", "name": "The National"}]
+                    if type(self).release_scan_503_artist_calls >= 3:
+                        artists.append({"id": "ar-second", "name": "Second Artist"})
+                    response["artists"] = {"index": [{"artist": artists}]}
+                else:
+                    artists = [
+                        {"id": str(number), "name": f"Artist {number:02}"} for number in range(1, 43)
+                    ]
+                    if qs.get("u", [""])[0] != "release-scan":
+                        artists.extend([
+                            {"id": "ar-deadmau5", "name": "Deadmau5", "coverArt": "ca-deadmau5", "albumCount": 2},
+                            {"id": "ar-deadmau5-lights", "name": "deadmau5 & Lights", "coverArt": "ca-dm-lights", "albumCount": 1},
+                            {"id": "ar-flume", "name": "Flume", "coverArt": "ca-flume", "albumCount": 2},
+                            {"id": "ar-emma-flume", "name": "Emma Louise & Flume", "coverArt": "ca-emma-flume", "albumCount": 1},
+                            {"id": "ar-simon-garfunkel", "name": "Simon & Garfunkel", "coverArt": "ca-sg", "albumCount": 2},
+                        ])
+                    response["artists"] = {"index": [{"artist": artists}]}
             elif endpoint == "/rest/getArtist.view":
                 artist_id = qs.get("id", [""])[0]
                 catalog = {
@@ -578,7 +613,20 @@ class Fixture(BaseHTTPRequestHandler):
                     response["status"] = "failed"
                     response["error"] = {"code": 70, "message": "Top songs unavailable"}
             elif endpoint == "/rest/getAlbumList2.view":
-                if qs.get("type", [""])[0] == "newest":
+                if qs.get("u", [""])[0] == "release-scan-503":
+                    type(self).release_scan_503_album_calls += 1
+                    if type(self).release_scan_503_album_calls >= 2:
+                        self.send_response(503)
+                        self.send_header("Content-Length", "0")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        return
+                    prev_year = int(qs.get("toYear", ["2025"])[0])
+                    response["albumList2"] = {"album": [
+                        {"id": "al-prev-year", "name": "Late Year LP", "artist": "The National",
+                         "artistId": "ar-national", "year": prev_year, "releaseTypes": ["album"]},
+                    ]}
+                elif qs.get("type", [""])[0] == "newest":
                     response["albumList2"] = {"album": [
                         {"id": "al-dm-lights", "name": "When the Summer Dies", "artist": "deadmau5 & Lights", "artistId": "ar-deadmau5-lights", "year": 2021},
                         {"id": "al-sg-1", "name": "Bridge Over Troubled Water", "artist": "Simon & Garfunkel", "artistId": "ar-simon-garfunkel", "year": 1970},

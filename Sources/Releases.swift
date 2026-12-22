@@ -178,7 +178,8 @@ struct ArtistRelease: Codable, Identifiable, Sendable {
     struct AlbumIndex {
         struct Entry {
             let album: Album
-            let normalizedArtist: String?
+            let artistNames: Set<String>
+            let artistMBIDs: Set<UUID>
         }
         let byMBID: [UUID: Album]
         let byTitleYear: [String: [Entry]]
@@ -190,42 +191,77 @@ struct ArtistRelease: Codable, Identifiable, Sendable {
                 if let id = album.musicBrainzId.flatMap(UUID.init(uuidString:)), mbid[id] == nil {
                     mbid[id] = album
                 }
+                let rawNames = [album.artist].compactMap { $0 } + (album.artists ?? []).map(\.name)
+                let artistNames = Set(rawNames.flatMap { name -> [String] in
+                    let norm = ReleaseCatalog.normalizedName(name)
+                    let folded = ReleaseCatalog.normalizedTitle(name)
+                    return [norm, folded].filter { !$0.isEmpty }
+                })
+                let artistMBIDs = Set((album.artists ?? []).compactMap {
+                    $0.musicBrainzId.flatMap(UUID.init(uuidString:))
+                })
+                let entry = Entry(album: album, artistNames: artistNames, artistMBIDs: artistMBIDs)
                 let key = Self.key(title: album.name, year: album.releaseDate.year)
-                titleYear[key, default: []].append(Entry(
-                    album: album,
-                    normalizedArtist: album.artist.map(ReleaseCatalog.normalizedName)
-                ))
+                titleYear[key, default: []].append(entry)
             }
             byMBID = mbid
             byTitleYear = titleYear
         }
 
         static func key(title: String, year: Int?) -> String {
-            ReleaseCatalog.normalizedName(title) + "|" + (year.map(String.init) ?? "")
+            ReleaseCatalog.normalizedTitle(title) + "|" + (year.map(String.init) ?? "")
         }
     }
 
-    func libraryAlbum(in index: AlbumIndex, matchArtist: Bool = false) -> Album? {
+    func libraryAlbum(in index: AlbumIndex, matchArtist: Bool = false, allowNearbyYear: Bool = false) -> Album? {
+        if let tagged = index.byMBID[id] { return tagged }
         for edition in releases ?? [] {
             if let tagged = index.byMBID[edition.id] { return tagged }
         }
-        let key = AlbumIndex.key(title: title, year: date.year)
-        guard let bucket = index.byTitleYear[key], !bucket.isEmpty else { return nil }
-        let names: Set<String>
+        let creditNames: Set<String>
+        let creditArtistIDs: Set<UUID>
         if matchArtist {
-            names = Set(([artistName].compactMap { $0 } + (credits ?? []).map { $0.artist.name })
-                .map(ReleaseCatalog.normalizedName))
+            let rawNames = [artistName].compactMap { $0 }
+                + (credits ?? []).flatMap { [$0.artist.name, $0.name].compactMap { $0 } }
+            creditNames = Set(rawNames.flatMap { name -> [String] in
+                let norm = ReleaseCatalog.normalizedName(name)
+                let folded = ReleaseCatalog.normalizedTitle(name)
+                return [norm, folded].filter { !$0.isEmpty }
+            })
+            creditArtistIDs = Set((credits ?? []).map { $0.artist.id })
         } else {
-            names = []
+            creditNames = []
+            creditArtistIDs = []
         }
-        return bucket.first { entry in
-            (!entry.album.hasReleaseType || entry.album.isAlbum == isAlbum) &&
-                (!matchArtist || entry.normalizedArtist.map(names.contains) == true)
-        }?.album
+        func match(in bucket: [AlbumIndex.Entry]?, requireImpreciseDate: Bool = false) -> Album? {
+            bucket?.first { entry in
+                guard !entry.album.hasReleaseType || entry.album.isAlbum == isAlbum else { return false }
+                if requireImpreciseDate, entry.album.releaseDate.month != nil { return false }
+                guard matchArtist else { return true }
+                return !entry.artistMBIDs.isDisjoint(with: creditArtistIDs)
+                    || !entry.artistNames.isDisjoint(with: creditNames)
+            }?.album
+        }
+        if let exact = match(in: index.byTitleYear[AlbumIndex.key(title: title, year: date.year)]) {
+            return exact
+        }
+        if allowNearbyYear, let year = date.year, let month = date.month {
+            let adjacentYear: Int? = switch month {
+            case 1: year - 1
+            case 12: year + 1
+            default: nil
+            }
+            if let adjacentYear,
+               let nearby = match(in: index.byTitleYear[AlbumIndex.key(title: title, year: adjacentYear)],
+                                  requireImpreciseDate: true) {
+                return nearby
+            }
+        }
+        return nil
     }
 
-    func libraryAlbum(in albums: [Album], matchArtist: Bool = false) -> Album? {
-        libraryAlbum(in: AlbumIndex(albums), matchArtist: matchArtist)
+    func libraryAlbum(in albums: [Album], matchArtist: Bool = false, allowNearbyYear: Bool = false) -> Album? {
+        libraryAlbum(in: AlbumIndex(albums), matchArtist: matchArtist, allowNearbyYear: allowNearbyYear)
     }
 }
 
@@ -257,15 +293,19 @@ struct HomeRelease: Identifiable, Sendable {
         }
     }
 
-    static func refreshed(_ catalog: [ArtistRelease], saved: [Self], albums: [Album]) -> [Self] {
+    static func refreshed(_ catalog: [ArtistRelease], saved: [Self], albums: [Album],
+                          additionalLibraryAlbums: [Album] = [], asOf now: Date = .now) -> [Self] {
         let owned = albums + saved.compactMap(\.album)
-        let index = ArtistRelease.AlbumIndex(owned)
+        let ownedIndex = ArtistRelease.AlbumIndex(owned)
+        let additionalIndex = additionalLibraryAlbums.isEmpty ? nil : ArtistRelease.AlbumIndex(additionalLibraryAlbums)
         let releases = catalog.map { release in
-            Self(album: release.libraryAlbum(in: index), catalog: release)
+            let album = release.libraryAlbum(in: ownedIndex, allowNearbyYear: true)
+                ?? additionalIndex.flatMap { release.libraryAlbum(in: $0, matchArtist: true, allowNearbyYear: true) }
+            return Self(album: album, catalog: release)
         }
         var represented = Set(releases.compactMap { $0.album?.id })
         let localOnly = owned.filter {
-            $0.isAlbum && $0.releaseDate.isRecent() && represented.insert($0.id).inserted
+            $0.isAlbum && $0.releaseDate.isRecent(asOf: now) && represented.insert($0.id).inserted
         }.map { Self(album: $0, catalog: nil) }
         return (releases + localOnly)
             .map { ($0, $0.date, $0.title) }
@@ -276,16 +316,18 @@ struct HomeRelease: Identifiable, Sendable {
             .map(\.0)
     }
 
-    static func merge(albums: [Album], catalog: [ArtistRelease]) -> [Self] {
+    static func merge(albums: [Album], catalog: [ArtistRelease], asOf now: Date = .now) -> [Self] {
         let index = ArtistRelease.AlbumIndex(albums)
         var matchedAlbums = Set<String>()
         var seenReleases = Set<UUID>()
         var items = catalog.filter { $0.isAlbum && seenReleases.insert($0.id).inserted }.map { release in
-            let album = release.libraryAlbum(in: index, matchArtist: true)
+            let album = release.libraryAlbum(in: index, matchArtist: true, allowNearbyYear: true)
             if let album { matchedAlbums.insert(album.id) }
             return Self(album: album, catalog: release)
         }
-        items += albums.filter { $0.isAlbum && !matchedAlbums.contains($0.id) }.map { Self(album: $0, catalog: nil) }
+        items += albums.filter {
+            $0.isAlbum && $0.releaseDate.isRecent(asOf: now) && !matchedAlbums.contains($0.id)
+        }.map { Self(album: $0, catalog: nil) }
         return items
             .map { ($0, $0.date, $0.title, $0.id) }
             .sorted {
@@ -335,6 +377,14 @@ actor ReleaseCatalog {
     nonisolated static func normalizedName(_ name: String) -> String {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
             .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: posixLocale)
+    }
+
+    nonisolated static func normalizedTitle(_ title: String) -> String {
+        let folded = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: posixLocale)
+            .split { !$0.isLetter && !$0.isNumber }
+            .joined(separator: " ")
+        return folded.isEmpty ? normalizedName(title) : folded
     }
 
     private func quoted(_ name: String) -> String {
@@ -441,20 +491,29 @@ actor ReleaseCatalog {
             }.joined(separator: " OR ")
             let response = try await releaseGroups(query)
             for (ids, albums) in artists {
-                var evidence: [UUID: Set<String>] = [:]
-                for release in response where release.libraryAlbum(in: albums) != nil {
-                    let credited = Set((release.credits ?? []).map { $0.artist.id }).intersection(ids)
-                    if credited.count == 1, let id = credited.first {
-                        evidence[id, default: []].insert(Self.normalizedName(release.title))
-                    }
-                }
-                let ranked = evidence.sorted { $0.value.count > $1.value.count }
-                if let match = ranked.first, ranked.count == 1 || match.value.count > ranked[1].value.count {
-                    identifiers.insert(match.key)
+                if let match = Self.disambiguateArtistID(candidates: ids, albums: albums, response: response) {
+                    identifiers.insert(match)
                 }
             }
         }
         return identifiers
+    }
+
+    nonisolated static func disambiguateArtistID(candidates ids: Set<UUID>, albums: [Album],
+                                                 response: [ArtistRelease]) -> UUID? {
+        let index = ArtistRelease.AlbumIndex(albums)
+        var evidence: [UUID: Set<String>] = [:]
+        for release in response where release.libraryAlbum(in: index) != nil {
+            let credited = Set((release.credits ?? []).map { $0.artist.id }).intersection(ids)
+            if credited.count == 1, let id = credited.first {
+                evidence[id, default: []].insert(Self.normalizedName(release.title))
+            }
+        }
+        let ranked = evidence.sorted { $0.value.count > $1.value.count }
+        if let match = ranked.first, ranked.count == 1 || match.value.count > ranked[1].value.count {
+            return match.key
+        }
+        return nil
     }
 
     func recentReleases(artist name: String, id: String?) async throws -> Result {

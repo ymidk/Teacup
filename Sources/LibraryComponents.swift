@@ -339,8 +339,11 @@ import SwiftUI
             VStack(alignment: .leading, spacing: 6) {
                 if let album = item.album {
                     MediaCard(title: item.title, cover: album.coverArt, server: library.server, release: item,
-                              onOpen: { library.navigate(.album(album)) })
+                              canPlay: library.canRequestPlayback,
+                              onOpen: { library.navigate(.album(album)) },
+                              onPlay: { Task { await LibraryCollectionActions.playAlbum(album, in: library, shuffle: false) } })
                         .modifier(PrefetchAlbumOnHover(server: library.server, albumID: album.id))
+                        .contextMenu { AlbumContextMenu(library: library, album: album) }
                     ArtistCreditList(library: library, credits: album.creditedArtists(using: library.artistDirectory))
                         .font(.caption)
                 } else if let release = item.catalog {
