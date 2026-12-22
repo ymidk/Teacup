@@ -126,7 +126,7 @@ approved_modifier_re = re.compile(
     r'\.motion\s*\(\s*(?:[^,():?]+\?\s*(?:Motion\s*)?\.(?:quick|standard|slow|spring)\s*:\s*)?'
     r'(?:Motion\s*)?\.(?:quick|standard|slow|spring)\b'
 )
-regex_literal_re = re.compile(r'(#+)/[\s\S]*?/\1|(?<![^\s(,=:\[{])/(?![\s/*])(?:\\.|[^/\\\n])+/')
+regex_literal_re = re.compile(r'(#+)/[\s\S]*?/\1|(?<![^\s(,=:\[{])/(?![\s/*)])(?:\\.|[^/\\\n])+/')
 radius_re = re.compile(
     r'\bcornerRadius\s*:(?!\s*(?:[^,():?]+\?\s*Radius\.(?:small|control|card|panel)\s*:\s*)?Radius\.(?:small|control|card|panel)\s*[,)])'
     r'|\.cornerRadius\s*\('
@@ -138,8 +138,8 @@ radius_re = re.compile(
 anim_re = re.compile(
     r'\.(?:easeIn|easeOut|easeInOut|linear|snappy|smooth|bouncy|spring|interactiveSpring|interpolatingSpring|timingCurve)\b'
     r'|\bAnimation\s*\.'
-    r'|\.animation\s*\(\s*(?!minimumInterval:)'
-    r'|\bwithAnimation\b(?!\s*\(\s*APPROVED\b)'
+    r'|\.animation\s*\((?!\s*(?:minimumInterval:|nil\s*[,)]))'
+    r'|\bwithAnimation\b(?!\s*\(\s*(?:APPROVED\b|nil\s*[,)]))'
     r'|\bTransaction\s*\(\s*animation\s*:(?!\s*(?:APPROVED|nil)\b)'
     r'|\bwithTransaction\s*\(\s*\\\.animation\b(?!\s*,\s*(?:APPROVED|nil)\b)'
     r'|\.animation\s*=(?!=)(?!\s*(?:APPROVED|nil)\b)'
