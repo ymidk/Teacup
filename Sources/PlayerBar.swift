@@ -84,7 +84,7 @@ struct AirPlayPicker: NSViewRepresentable {
         let usingDLNA = library.renderer != nil
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Toggle("Equalizer", isOn: $library.equalizerEnabled).toggleStyle(.switch).controlSize(.small)
+                Toggle("Use Equalizer", isOn: $library.equalizerEnabled).toggleStyle(.switch).controlSize(.small)
                 Spacer()
                 Menu {
                     ForEach(EqualizerPreset.allCases) { preset in

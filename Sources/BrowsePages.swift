@@ -937,27 +937,58 @@ private let browseBatchSize = 60
 
     var body: some View {
         PageScrollScaffold(library: library, needsServer: false, failure: failure, onRetry: nil, connect: connect) {
-            VStack(alignment: .leading, spacing: 28) {
-                serverSection
-                VStack(alignment: .leading, spacing: 12) {
-                    Picker("Mac Track Transitions", selection: $library.macTransition) {
-                        ForEach(Library.MacTransition.allCases) { mode in Text(mode.rawValue).tag(mode) }
+            VStack(alignment: .leading, spacing: 34) {
+                section("Server") { serverSection }
+                section("Playback") {
+                    setting("Between Songs", detail: "Applies to this Mac and AirPlay; Crossfade plays as Gapless over AirPlay.") {
+                        Picker("Between Songs", selection: $library.macTransition) {
+                            ForEach(Library.MacTransition.allCases) { mode in Text(mode.rawValue).tag(mode) }
+                        }
+                        .fixedSize()
                     }
                     if library.macTransition == .crossfade {
-                        Slider(value: $library.crossfadeSeconds, in: 1...10, step: 1) {
-                            Text("Overlap: \(Int(library.crossfadeSeconds)) seconds")
+                        setting("Crossfade", detail: "\(Int(library.crossfadeSeconds)) seconds") {
+                            Slider(value: $library.crossfadeSeconds, in: 1...10, step: 1) { Text("Crossfade Seconds") }
+                                .frame(width: 180)
                         }
                     }
-                    EqualizerPanel(library: library)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Toggle("ReplayGain for Mac Playback", isOn: $library.replayGainEnabled)
-                        .help("Use track loudness tags for playback through this Mac, including AirPlay.")
-                    Toggle("Report Plays to the Music Server", isOn: $library.reportsPlays)
-                        .help("Updates play counts and recently played on your server. A server set up to forward plays, such as to Last.fm or ListenBrainz, passes these on.")
+                    setting("ReplayGain", detail: "Evens out loudness using your tracks’ tags, on this Mac and AirPlay.") {
+                        Toggle("ReplayGain", isOn: $library.replayGainEnabled)
+                    }
+                }
+                section("Equalizer") { EqualizerPanel(library: library) }
+                section("Listening History") {
+                    setting("Report Plays to the Music Server",
+                            detail: "Updates play counts, and Last.fm or ListenBrainz if your server forwards to them.") {
+                        Toggle("Report Plays to the Music Server", isOn: $library.reportsPlays)
+                    }
                 }
             }
-            .frame(maxWidth: 760, alignment: .leading)
+            .frame(maxWidth: 620, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func section(_ title: String, @ViewBuilder content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            SectionHeader(title)
+            content()
+        }
+    }
+
+    /// A named setting with one line of explanation and its control on the trailing edge.
+    private func setting(_ title: String, detail: String, @ViewBuilder control: () -> some View) -> some View {
+        HStack(spacing: 24) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                Text(detail).font(.callout).foregroundStyle(mutedText).fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityHidden(true)
+            Spacer(minLength: 0)
+            control()
+                .labelsHidden()
+                .toggleStyle(.switch).controlSize(.small)
+                .accessibilityHint(detail)
         }
     }
 
