@@ -243,11 +243,8 @@ import UniformTypeIdentifiers
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Image(systemName: "waveform.circle.fill")
-                .font(.system(size: 25))
-                .foregroundStyle(selection)
+            TeacupMark(size: 32, steaming: library.playing && libraryMotionVisible)
                 .frame(width: 40)
-                .accessibilityHidden(true)
                 .padding(.bottom, 8)
             link(.home)
             link(.search).keyboardShortcut("f")
@@ -369,14 +366,6 @@ import UniformTypeIdentifiers
                     .font(.system(size: 16, weight: selected ? .semibold : .medium))
                     .foregroundStyle(selected ? selection : textColor)
                     .frame(width: 40, height: 28)
-                    .overlay(alignment: .leading) {
-                        if selected {
-                            Capsule()
-                                .fill(selection)
-                                .frame(width: 3, height: 15)
-                                .padding(.leading, 2)
-                        }
-                    }
                 Text(page.rawValue)
                     .font(.system(size: 13, weight: selected ? .semibold : .medium))
                     .fixedSize()

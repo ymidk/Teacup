@@ -60,6 +60,74 @@ enum Motion {
     }
 }
 
+/// The app's mark as pixel art: a porcelain teacup with violet steam that rises while music plays.
+/// Give it a size that is a multiple of 16 so every pixel stays crisp.
+@MainActor struct TeacupMark: View {
+    let size: CGFloat
+    var steaming = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appClock) private var clock
+    @State private var frame = 0
+
+    /// `c` is porcelain and `s` its shaded side. The rows above are left for the steam.
+    private static let cup = [
+        "..ccccccccccc...",
+        "..cccccccccsscc.",
+        "..cccccccccss.c.",
+        "..cccccccccss.c.",
+        "...cccccccsscc..",
+        "...ccccccsss....",
+        "....ccccsss....."
+    ]
+    private static let cupTop = 8
+    /// Straight wisps, evenly spaced about the middle of the cup, with the center one half a beat apart.
+    private static let wisps = [(x: 4, phase: 0), (x: 7, phase: 2), (x: 10, phase: 0)]
+    /// Every fourth pixel of a wisp is a gap.
+    private static let period = 4
+
+    var body: some View {
+        ZStack {
+            cup("c").fill(textColor)
+            cup("s").fill(mutedText)
+            // Steam thins out in steps as it rises.
+            steam(rows: 1..<3).fill(selection.opacity(0.4))
+            steam(rows: 3..<5).fill(selection.opacity(0.7))
+            steam(rows: 5..<7).fill(selection)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+        .task(id: steaming && !reduceMotion) {
+            guard steaming, !reduceMotion else { return }
+            while !Task.isCancelled {
+                do { try await clock.sleep(for: .milliseconds(240)) } catch { return }
+                frame = (frame + 1) % Self.period
+            }
+        }
+    }
+
+    private func cup(_ color: Character) -> Path {
+        pixels(Self.cup.enumerated().flatMap { y, row in
+            row.enumerated().filter { $0.element == color }.map { (x: $0.offset, y: Self.cupTop + y) }
+        })
+    }
+
+    /// The gaps move up one row per frame, which reads as the steam climbing.
+    private func steam(rows: Range<Int>) -> Path {
+        pixels(Self.wisps.flatMap { wisp in
+            rows.filter { ($0 + frame + wisp.phase) % Self.period != 0 }.map { (x: wisp.x, y: $0) }
+        })
+    }
+
+    private func pixels(_ points: [(x: Int, y: Int)]) -> Path {
+        let unit = size / 16
+        return Path { path in
+            for point in points {
+                path.addRect(CGRect(x: CGFloat(point.x) * unit, y: CGFloat(point.y) * unit, width: unit, height: unit))
+            }
+        }
+    }
+}
+
 private struct MotionModifier<Value: Equatable>: ViewModifier {
     let motion: Motion
     let value: Value
@@ -1131,13 +1199,14 @@ extension View {
 @MainActor struct EmptyState: View {
     let title: String
     var text: String? = nil
-    let icon: String
+    /// Shows the teacup when nil.
+    var icon: String? = nil
     var card = true
 
     var body: some View {
         if card {
             VStack(alignment: .leading, spacing: 8) {
-                Image(systemName: icon).font(.title2).foregroundStyle(selection).accessibilityHidden(true)
+                symbol.foregroundStyle(selection)
                 Text(title).font(.headline)
                 if let text { Text(text).foregroundStyle(mutedText) }
             }
@@ -1146,12 +1215,20 @@ extension View {
             .background(surface, in: RoundedRectangle(cornerRadius: Radius.card))
         } else {
             VStack(spacing: 8) {
-                Image(systemName: icon).font(.title2).accessibilityHidden(true)
+                symbol
                 Text(title).font(.callout)
             }
             .foregroundStyle(mutedText)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 34)
+        }
+    }
+
+    @ViewBuilder private var symbol: some View {
+        if let icon {
+            Image(systemName: icon).font(.title2).accessibilityHidden(true)
+        } else {
+            TeacupMark(size: 32)
         }
     }
 }

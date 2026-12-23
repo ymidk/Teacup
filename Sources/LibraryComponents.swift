@@ -204,8 +204,11 @@ import SwiftUI
 
     var body: some View {
         HStack(alignment: .center, spacing: 21) {
-            RecordArt(id: nil, server: nil, pixels: 640)
+            TeacupMark(size: 96)
                 .frame(width: 164, height: 164)
+                .background(LinearGradient(colors: [chrome, surface], startPoint: .topLeading, endPoint: .bottomTrailing),
+                            in: RoundedRectangle(cornerRadius: Radius.control))
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 9) {
                 Text("Your music library")
                     .foregroundStyle(textColor)

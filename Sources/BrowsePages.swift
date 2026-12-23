@@ -921,7 +921,7 @@ private let browseBatchSize = 60
         PageScrollScaffold(library: library, needsServer: false, failure: nil, onRetry: nil, connect: connect) {
             if library.files.isEmpty {
                 EmptyState(title: "Your local library is empty",
-                           text: "Add audio files from this Mac to start listening.", icon: "folder")
+                           text: "Add audio files from this Mac to start listening.")
             } else {
                 TrackListView(library: library, items: library.files, motionVisible: motionVisible,
                               onAddToPlaylist: onAddToPlaylist)
